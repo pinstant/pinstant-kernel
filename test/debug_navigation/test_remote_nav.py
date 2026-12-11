@@ -32,7 +32,8 @@ static int loader_request_pending(void){return pending;}
 static int loader_overlay_active(void){return open;}
 static int sysui_active_(void){return open;}
 #define sysui_active sysui_active_
-void sysui_overlay_open(int p){open=1;opens++;lastpage=p;}
+void sysui_overlay_open(int p){(void)p;assert(!"a remote request opens the overlay without the opening-press guard");}
+void sysui_overlay_open_remote(int p){open=1;opens++;lastpage=p;}
 void sysui_overlay_close(void){open=0;closes++;}
 static int scrsave_running(void){return saver;}
 static void scrsave_wake_any(const char*b){assert(b);wakes++;front=SLOT_SHELL;saver=0;}

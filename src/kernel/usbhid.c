@@ -1230,6 +1230,7 @@ static void mouse_report(dev_t *dv, const u8 *r, u32 len)
     struct hid_mouse_state s;
     if (hid_mouse_decode(&dv->ml, r, len, &s)) return;
     dv->input_mouse=inputdev_lookup(dv->input_mouse_key);
+    inputdev_mouse_scale(dv->input_mouse,&s.dx,&s.dy);   // the device's pointer speed (Devices tab)
     inputdev_mouse(dv->input_mouse,s.dx,s.dy,s.wheel,s.buttons);
     mouse_reports++;
     mouse_btn_seen |= s.buttons;

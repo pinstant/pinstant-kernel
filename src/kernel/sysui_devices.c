@@ -149,7 +149,7 @@ static const char *message(char prompt[128]) {
   }
   return bt_pair_prompt(prompt, 128) ? prompt
          : note[0]                   ? note
-                   : "Left / Right assigns a player. A opens device actions.";
+                   : "A opens a device's settings: player, buttons, speed, layout.";
 }
 static unsigned mix(unsigned s, const char *t) {
   while (*t)
@@ -174,9 +174,11 @@ unsigned su_devices_sig(void) {
   }
   return s;
 }
+static void build_settings(void);
 static void open_options(void) {
   selected = rows[focus - 1];
   opt_focus = 0;
+  build_settings();
   su_push(&options);
 }
 void su_devices_input(unsigned nav) {
@@ -186,15 +188,6 @@ void su_devices_input(unsigned nav) {
   if (nav & SU_BACK) {
     su_pop();
     return;
-  }
-  if (focus > 0 && (nav & (SU_LEFT | SU_RIGHT)) && rows[focus - 1].d.id) {
-    int p = rows[focus - 1].d.player + (nav & SU_RIGHT ? 1 : -1);
-    if (p < 1)
-      p = 8;
-    if (p > 8)
-      p = 1;
-    inputdev_assign(rows[focus - 1].d.id, p);
-    su_dirty();
   }
   if (nav & SU_OK) {
     if (!focus) {
@@ -209,6 +202,16 @@ void su_devices_input(unsigned nav) {
                      ? "Bluetooth is not ready"
                      : "Scanning... put your device in pairing mode");
       }
+    } else if (rows[focus - 1].bluetooth && rows[focus - 1].state == DS_NEW) {
+      // A device found by the scan: OK pairs it at once (no menu, no
+      // confirmation); a passkey, if it needs one, still shows above.
+      const struct row *r = rows + focus - 1;
+      if (!r->bt.supported)
+        snprintf(note, sizeof note, "This Bluetooth input type is not supported yet");
+      else
+        snprintf(note, sizeof note, bt_device_action(r->bt.addr, BT_DEVICE_CONNECT)
+                                        ? "The device is no longer available"
+                                        : "Pairing...");
     } else
       open_options();
     su_dirty();
@@ -224,7 +227,7 @@ static uint32_t state_tint(int state) {
 }
 static const char *state_word(const struct row *r) {
   return r->state == DS_NEW          ? "New"
-         : r->state == DS_CONNECTING ? "Connecting"
+         : r->state == DS_CONNECTING ? (r->bluetooth && !r->bt.paired ? "Pairing..." : "Connecting")
          : r->state == DS_FAILED     ? "Couldn't connect"
          : r->state == DS_CONNECTED  ? "Connected"
          : r->bluetooth              ? "Not connected"
@@ -339,11 +342,103 @@ static int base_actions(void) {
   // a device that failed can be forgotten (taken off the list) although it was never paired
   return selected.bluetooth ? (selected.bt.paired || selected.bt.failed ? 2 : 1) : 1;
 }
-static int has_touchpad(void) {return selected.d.id && selected.d.kind==IDEV_PAD && selected.d.touch_speed>0;}
-static int action_count(void) {return base_actions()+has_touchpad();}
-static int touch_action(int n) {return has_touchpad() && n==base_actions();}
+// The device's settings, after its actions; only what applies to it.
+enum { SET_PLAYER = 1, SET_LAYOUT, SET_TOUCH, SET_SPEED, SET_KBD };
+static int settings[5], nsettings;
+static void build_settings(void) {
+  nsettings = 0;
+  if (!selected.d.id)
+    return; // a device never connected has no identity yet: nothing to set
+  settings[nsettings++] = SET_PLAYER;
+  if (selected.d.kind == IDEV_PAD) {
+    settings[nsettings++] = SET_LAYOUT;
+    if (selected.d.touch_speed > 0)
+      settings[nsettings++] = SET_TOUCH;
+  }
+  if (selected.d.kind == IDEV_MOUSE)
+    settings[nsettings++] = SET_SPEED;
+  if (selected.d.kind == IDEV_KEYBOARD && selected.d.source != IDEV_VIRTUAL)
+    settings[nsettings++] = SET_KBD;
+}
+static int action_count(void) { return base_actions() + nsettings; }
+static int setting_at(int n) { return n >= base_actions() && n - base_actions() < nsettings ? settings[n - base_actions()] : 0; }
+static const char *setting_value(int n, char *out, int len) {
+  struct input_device *d = &selected.d;
+  switch (setting_at(n)) {
+  case SET_PLAYER:
+    if (d->player_auto) snprintf(out, (size_t)len, "Auto (Player %d)", d->player);
+    else snprintf(out, (size_t)len, "Player %d", d->player);
+    return out;
+  case SET_LAYOUT:
+    return inputdev_button_layout(d->id) == INPUT_LAYOUT_NINTENDO ? "Nintendo (A right)" : "Xbox (A bottom)";
+  case SET_TOUCH:
+    snprintf(out, (size_t)len, "%d%%", d->touch_speed);
+    return out;
+  case SET_SPEED:
+    snprintf(out, (size_t)len, "%d%%", d->mouse_speed ? d->mouse_speed : INPUT_SPEED_DEFAULT);
+    return out;
+  case SET_KBD:
+    return keylayout_name(inputdev_kbd_layout(d->id));
+  }
+  return 0;
+}
+// One step of a setting: Right / OK forward, Left back (wrapping, but a slider stops).
+static int step(int cur, const int *seq, int n, int dir, int wrap) {
+  int at = 0;
+  for (int i = 0; i < n; i++)
+    if (seq[i] == cur) at = i;
+  at += dir;
+  if (at < 0) at = wrap ? n - 1 : 0;
+  if (at >= n) at = wrap ? 0 : n - 1;
+  return seq[at];
+}
+static void change_setting(int what, int dir, int wrap) {
+  struct input_device *d = &selected.d;
+  switch (what) {
+  case SET_PLAYER: { // Auto, then players 1-4 (a fixed 5-8 set elsewhere steps from Auto / 4)
+    static const int seq[] = {0, 1, 2, 3, 4};
+    int virt = d->source == IDEV_VIRTUAL;
+    int cur = d->player_auto ? 0 : d->player > 4 ? (dir > 0 ? 4 : virt ? 1 : 0) : d->player;
+    if (d->player > 4 && !d->player_auto) {
+      inputdev_set_player(d->id, dir > 0 ? (virt ? 1 : 0) : 4);
+      break;
+    }
+    inputdev_set_player(d->id, step(cur, seq + virt, 5 - virt, dir, 1));
+    break;
+  }
+  case SET_LAYOUT:
+    inputdev_set_button_layout(d->id, inputdev_button_layout(d->id) == INPUT_LAYOUT_NINTENDO ? INPUT_LAYOUT_XBOX : INPUT_LAYOUT_NINTENDO);
+    break;
+  case SET_TOUCH: {
+    int v = d->touch_speed + dir * INPUT_TOUCH_STEP;
+    if (v < INPUT_TOUCH_MIN) v = INPUT_TOUCH_MIN;
+    if (v > INPUT_TOUCH_MAX) v = wrap ? INPUT_TOUCH_MIN : INPUT_TOUCH_MAX;
+    inputdev_set_touch_speed(d->id, v);
+    break;
+  }
+  case SET_SPEED:
+    inputdev_set_mouse_speed(d->id, step(d->mouse_speed ? d->mouse_speed : INPUT_SPEED_DEFAULT, input_speed_steps, INPUT_SPEED_STEPS, dir, wrap));
+    break;
+  case SET_KBD: {
+    static const int seq[] = {INPUT_KBD_UK, INPUT_KBD_US, INPUT_KBD_DE, INPUT_KBD_FR};
+    inputdev_set_kbd_layout(d->id, step(inputdev_kbd_layout(d->id), seq, 4, dir, 1));
+    break;
+  }
+  }
+  struct input_device now;
+  if (!inputdev_get(d->id, &now)) { // the stored values, as applied
+    d->player = now.player; d->player_auto = now.player_auto; d->touch_speed = now.touch_speed;
+    d->mouse_speed = now.mouse_speed; d->pad_layout = now.pad_layout; d->kbd_layout = now.kbd_layout;
+  }
+}
 static const char *action_name(int n) {
-  if (touch_action(n)) return "Touchpad sensitivity";
+  switch (setting_at(n)) {
+  case SET_PLAYER: return "Player";
+  case SET_LAYOUT: return "Button layout";
+  case SET_TOUCH: return "Touchpad sensitivity";
+  case SET_SPEED: return "Pointer speed";
+  case SET_KBD: return "Keyboard layout";
+  }
   if (selected.bluetooth) {
     if (n == 1)
       return "Forget device";
@@ -381,12 +476,10 @@ static void opt_input(unsigned nav, int ch) {
     su_pop();
     return;
   }
-  if (touch_action(opt_focus)) {
-    if(nav & (SU_LEFT|SU_RIGHT|SU_OK)) {
-      int v=selected.d.touch_speed+(nav&SU_LEFT?-INPUT_TOUCH_STEP:INPUT_TOUCH_STEP);
-      if (v<INPUT_TOUCH_MIN) v=INPUT_TOUCH_MIN;
-      if (v>INPUT_TOUCH_MAX) v=(nav&SU_OK)?INPUT_TOUCH_MIN:INPUT_TOUCH_MAX;
-      if(!inputdev_set_touch_speed(selected.d.id,v)) selected.d.touch_speed=v;
+  if (setting_at(opt_focus)) {
+    // Left / Right change the focused setting; OK steps it on (and wraps)
+    if (nav & (SU_LEFT | SU_RIGHT | SU_OK)) {
+      change_setting(setting_at(opt_focus), nav & SU_LEFT ? -1 : 1, (nav & SU_OK) != 0);
       su_dirty();
     }
     return;
@@ -414,8 +507,7 @@ static void opt_draw(struct surf *s, long t) {
   int y = SU_TOP;
   if (selected.d.id) {
     char text[80];
-    snprintf(text, sizeof text, "Player %d / Device ID %u", selected.d.player,
-             selected.d.id);
+    snprintf(text, sizeof text, "Device ID %u", selected.d.id);
     y = su_para(s, &sysui_f_small, SU_MX, y, SU_PW - 2 * SU_MX, 24, text,
                 SU_MIST) +
         24;
@@ -435,11 +527,10 @@ static void opt_draw(struct surf *s, long t) {
     y = su_para(s, &sysui_f_small, SU_MX, y, SU_PW - 2 * SU_MX, 24, raw, SU_MIST) + 22;
   }
   for (int i = 0; i < action_count(); i++) {
-    char value[16];const char *v=0;
-    if(touch_action(i)){snprintf(value,sizeof value,"%d%%",selected.d.touch_speed);v=value;}
-    y = su_row(s, y, action_name(i), v, opt_focus == i, 0);
+    char value[40];
+    y = su_row(s, y, action_name(i), setting_value(i, value, sizeof value), opt_focus == i, 0);
   }
-  su_hints(s, has_touchpad()?"[A|Enter] Select [<>|<>] Adjust [B|Esc] Back":"[A|Enter] Select [B|Esc] Back");
+  su_hints(s, nsettings ? "[A|Enter] Select [<>|<>] Change [B|Esc] Back" : "[A|Enter] Select [B|Esc] Back");
 }
 static void confirm_input(unsigned nav, int ch) {
   (void)ch;

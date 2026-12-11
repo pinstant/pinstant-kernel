@@ -126,7 +126,7 @@ int main(void)
     setvbuf(stdout, 0, _IONBF, 0);
     struct hci_io io = { hsend, hevent, 0 };
     hci_init(&H, &io);
-    struct bt_sink s = { kget, kput, found, 0, paired, hup, hin, hdown, lg, 0 };
+    struct bt_sink s = { kget, kput, found, 0, paired, hup, hin, hdown, lg, 0, 0, 0, 0, 0, 0 };
     bt_host_init(&B, &H, &s, aout, 0);
     bt_host_start(&B);
     pump();
@@ -176,6 +176,28 @@ int main(void)
     uint8_t out[] = { 0xA2, 0x11 };
     check(bt_host_hid_send(&B, 0, 1, out, 2) == 0, "output report sent");
 
+    // A Switch-mode pad (GameSir Nova Lite) browses our SDP records itself and
+    // hangs up when nothing answers: it opens its own SDP channel to us.
+    {
+        uint8_t cr[4] = { 0x01, 0x00, 0x90, 0x00 };
+        peer_sig(2, 0x60, cr, 4);
+        struct l2_ch *in = 0;
+        for (int i = 0; i < L2_MAX_CH; i++) if (B.l2.ch[i].state != L2_CLOSED && B.l2.ch[i].psm == 1 && B.l2.ch[i].rcid == 0x90) in = &B.l2.ch[i];
+        check(in != 0, "the device's own SDP channel is accepted");
+        if (in) {
+            uint8_t cq[4] = { (uint8_t)in->lcid, (uint8_t)(in->lcid >> 8), 0, 0 }; peer_sig(4, 0x61, cq, 4);
+            uint8_t cs[6] = { (uint8_t)in->lcid, (uint8_t)(in->lcid >> 8), 0, 0, 0, 0 }; peer_sig(5, in->ident, cs, 6);
+            int a0 = nacl;
+            uint8_t q[] = { 20, 0, (uint8_t)in->lcid, (uint8_t)(in->lcid >> 8), 0x06, 0x00, 0x01, 0x00, 0x0F,
+                            0x35, 0x03, 0x19, 0x12, 0x00, 0x02, 0x40, 0x35, 0x05, 0x0A, 0x00, 0x00, 0xFF, 0xFF, 0x00 };
+            peer_acl(q, sizeof q);
+            const uint8_t *r = acl_sent[(nacl - 1) % 32] + 5;
+            check(in->state == L2_OPEN && nacl == a0 + 1 && r[2] == 0x90 && r[4] == 0x07 && r[6] == 0x01 && r[11] == 0x35 && r[12] == 0,
+                  "its SDP query gets an empty answer (no silence)");
+            check(B.dev[0].state == BD_UP, "our HID link is untouched by it");
+        }
+    }
+
     // disconnect
     e[0] = 0x05; e[1] = 4; e[2] = 0; e[3] = 0x40; e[4] = 0; e[5] = 0x13; ev(e, 6);
     check(ndown == 1 && B.dev[0].state == BD_FREE, "link down: HID down, device freed");
@@ -192,6 +214,10 @@ int main(void)
     B.pairing = 0; keyed = 0;
     e[0] = 0x04; e[1] = 10; memcpy(e + 2, other, 6); e[8] = 0; e[9] = 0; e[10] = 0; e[11] = 1; ev(e, 12);
     check(ops[(nops - 1) % 64] == 0x040A, "unknown device, not pairing: rejected");
+    e[0] = 0x16; e[1] = 6; memcpy(e + 2, pad, 6); ev(e, 8);
+    int pin_i = sent_op(0x040D);
+    check(pin_i && opp[pin_i - 1][6] == 4 && !memcmp(opp[pin_i - 1] + 7, "0000", 4) && !strstr(logs, "30303030"),
+          "legacy PIN pairing answered with 0000");
 
     // A manual pairing window accepts only the device selected on screen.
     uint8_t chosen[6]={8,7,6,5,4,3};B.pairing=1;B.targeted_pairing=1;memcpy(B.pairing_addr,chosen,6);

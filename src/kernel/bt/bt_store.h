@@ -14,7 +14,9 @@ struct bts_dev {
     uint8_t addr[6];
     char name[49];
     char kind[12];                // "ds4", "switch", "keyboard", "mouse", "pad", ...
-    uint8_t key[16], key_type;
+    uint8_t key[16], key_type;    // Classic: link key; LE: the LTK (key_type = its size)
+    uint8_t le;                   // 0 Classic; LE: 1 + address type (1 public, 2 random)
+    uint8_t ediv[2], rnd[8];      // LE: the LTK's EDIV and Rand
     int64_t last;                 // seconds (wall clock if known, else 0)
 };
 

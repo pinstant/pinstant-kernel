@@ -96,4 +96,7 @@ struct hid_map {
 int hid_parse_pad(const uint8_t *rdesc, unsigned len, struct hid_map *m);   // -> fields mapped
 void hid_decode_pad(const struct hid_map *m, const uint8_t *r, unsigned len, struct pad_state *s);
 
+// Nintendo button layout (Devices tab) in effect: A/B and X/Y swapped.
+int gamepad_swapped(int slot);
+int gamepad_last_swapped(void);   // of the pad used last
 #endif

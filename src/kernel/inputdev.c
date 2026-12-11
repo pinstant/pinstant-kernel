@@ -2,6 +2,7 @@
 // All writers/readers inherit USB; callers must not acquire NET underneath it.
 // GPL-2.0-or-later.
 #include "inputdev.h"
+#include "gamepad.h"
 #include "subsystem_guard.h"
 #include <stdio.h>
 #include <string.h>
@@ -15,12 +16,14 @@ struct entry {
   uint32_t blocked_axes;
   int kind, mouse_capable;
   int64_t x, y, wheel;
+  int rx, ry; // pointer speed remainders (1/100 counts)
 };
 static struct entry E[INPUTDEV_MAX];
 static int64_t motion[INPUT_PLAYERS][3];
 static uint32_t player_epoch[INPUT_PLAYERS];
 static uint32_t pad_id[INPUT_PLAYERS], next_id = 1, generation,
-                                       settings_generation = 1;
+                                       settings_generation = 1, last_keyboard;
+const int input_speed_steps[INPUT_SPEED_STEPS] = {25, 50, 75, 100, 125, 150, 200, 250, 300};
 static struct entry *find(uint32_t id) {
   if (!id)
     return 0;
@@ -61,9 +64,11 @@ uint32_t inputdev_connect(const char *key, int kind, int source, int backend,
     e->d.id = next_id++;
     snprintf(e->d.key, sizeof e->d.key, "%s", key);
     e->d.player = player >= 1 && player <= 8 ? player : 1;
+    e->d.player_auto = source != IDEV_VIRTUAL;
     if (source != IDEV_VIRTUAL && strncmp(key, "pad:", 4))
       settings_generation++;
-  }
+  } else if (!e->d.connected && e->d.player_auto && player >= 1 && player <= 8)
+    e->d.player = player; // Auto: the caller's choice (first free) at each connect
   if (!e->d.connected) {
     generation++;
     if (kind == IDEV_PAD) player_epoch[e->d.player-1]++;
@@ -125,11 +130,21 @@ int inputdev_get(uint32_t id, struct input_device *out) {
   *out = e->d;
   return 0;
 }
+static int assign(struct entry *e, int player);
+// A player chosen for a device fixes it there (Auto is off from then on).
 int inputdev_assign(uint32_t id, int player) {
   USB_GUARD;
   struct entry *e = find(id);
   if (!e || player < 1 || player > 8)
     return -1;
+  if (e->d.player_auto) {
+    e->d.player_auto = 0;
+    if (e->d.source != IDEV_VIRTUAL)
+      settings_generation++;
+  }
+  return assign(e, player);
+}
+static int assign(struct entry *e, int player) {
   if (e->d.player != player) {
     if (e->d.connected && e->d.kind == IDEV_PAD) {
       player_epoch[e->d.player-1]++; player_epoch[player-1]++;
@@ -180,6 +195,9 @@ void inputdev_keys(uint32_t id, const uint8_t input[32]) {
   // The OS's synthetic media usages and reserved byte range never reach games.
   for (int u = 232; u < 256; u++)
     keys[u / 8] &= ~(1u << (u % 8));
+  for (int i = 0; i < 32; i++)
+    if (keys[i] & ~e->keys[i])
+      last_keyboard = id; // text entry follows the keyboard typed on last
   for (int i = 0; i < 32; i++) {
     e->tap[i] |= keys[i] & ~e->keys[i];
     e->legacy_tap[i] |= keys[i] & ~e->keys[i];
@@ -295,6 +313,110 @@ int inputdev_set_touch_speed(uint32_t id, int percent) {
   }
   return 0;
 }
+// ---- per-device settings (the Devices tab) ----
+static void setting_changed(struct entry *e) {
+  generation++;
+  if (e->d.source != IDEV_VIRTUAL)
+    settings_generation++;
+}
+static int free_pad_player(const struct entry *self) {
+  unsigned used = 0;
+  for (int i = 0; i < INPUTDEV_MAX; i++)
+    if (E + i != self && E[i].d.connected && E[i].d.kind == IDEV_PAD && E[i].d.source != IDEV_VIRTUAL)
+      used |= 1u << (E[i].d.player - 1);
+  for (int p = 0; p < 8; p++)
+    if (!(used & (1u << p)))
+      return p + 1;
+  return 1;
+}
+int inputdev_set_player(uint32_t id, int player) {
+  USB_GUARD;
+  struct entry *e = find(id);
+  if (!e || player < 0 || player > 8 || (!player && e->d.source == IDEV_VIRTUAL))
+    return -1;
+  int was = e->d.player_auto;
+  e->d.player_auto = !player;
+  if (!player)
+    player = e->d.kind == IDEV_PAD ? free_pad_player(e) : 1;
+  if (was != e->d.player_auto)
+    setting_changed(e);
+  return assign(e, player);
+}
+int inputdev_set_mouse_speed(uint32_t id, int percent) {
+  USB_GUARD;
+  struct entry *e = find(id);
+  if (!e || percent < input_speed_steps[0] || percent > input_speed_steps[INPUT_SPEED_STEPS - 1])
+    return -1;
+  if (percent == INPUT_SPEED_DEFAULT)
+    percent = 0;
+  if (percent != e->d.mouse_speed) {
+    e->d.mouse_speed = percent;
+    e->rx = e->ry = 0;
+    setting_changed(e);
+  }
+  return 0;
+}
+static int scale(int v, int pc, int *rem) {
+  int64_t t = (int64_t)v * pc + *rem, q = t / 100;
+  *rem = (int)(t - q * 100);
+  return (int)q;
+}
+void inputdev_mouse_scale(uint32_t id, int *dx, int *dy) {
+  USB_GUARD;
+  struct entry *e = find(id);
+  if (!e || !e->d.mouse_speed || !dx || !dy)
+    return;
+  *dx = scale(*dx, e->d.mouse_speed, &e->rx);
+  *dy = scale(*dy, e->d.mouse_speed, &e->ry);
+}
+static int layout_of(const struct entry *e, int pad_kind) {
+  if (e && e->d.pad_layout)
+    return e->d.pad_layout;
+  if (!pad_kind && e)
+    pad_kind = e->kind ? e->kind : e->d.vid == 0x057e ? PAD_KIND_SWITCH : 0;
+  return pad_kind == PAD_KIND_SWITCH ? INPUT_LAYOUT_NINTENDO : INPUT_LAYOUT_XBOX;
+}
+int inputdev_button_layout(uint32_t id) {
+  USB_GUARD;
+  return layout_of(find(id), 0);
+}
+int inputdev_set_button_layout(uint32_t id, int layout) {
+  USB_GUARD;
+  struct entry *e = find(id);
+  if (!e || e->d.kind != IDEV_PAD || (layout != INPUT_LAYOUT_XBOX && layout != INPUT_LAYOUT_NINTENDO))
+    return -1;
+  if (layout != e->d.pad_layout) {
+    e->d.pad_layout = layout;
+    setting_changed(e);
+  }
+  return 0;
+}
+int inputdev_pad_swap(int slot, int pad_kind) {
+  USB_GUARD;
+  if (slot < 0 || slot >= INPUT_PLAYERS)
+    return 0;
+  struct entry *e = find(pad_id[slot]);
+  return layout_of(e, pad_kind) == INPUT_LAYOUT_NINTENDO;
+}
+int inputdev_kbd_layout(uint32_t id) {
+  USB_GUARD;
+  struct entry *e = find(id);
+  if (e && e->d.source == IDEV_VIRTUAL)
+    return INPUT_KBD_US;
+  return e && e->d.kbd_layout ? e->d.kbd_layout : INPUT_KBD_UK;
+}
+int inputdev_set_kbd_layout(uint32_t id, int layout) {
+  USB_GUARD;
+  struct entry *e = find(id);
+  if (!e || e->d.kind != IDEV_KEYBOARD || e->d.source == IDEV_VIRTUAL || layout <= 0 || layout >= INPUT_KBD_N)
+    return -1;
+  if (layout != e->d.kbd_layout) {
+    e->d.kbd_layout = layout;
+    setting_changed(e);
+  }
+  return 0;
+}
+int inputdev_text_layout(void) { return inputdev_kbd_layout(last_keyboard); }
 uint32_t inputdev_pad_id(int slot) {
   USB_GUARD;
   return slot >= 0 && slot < 8 ? pad_id[slot] : 0;
@@ -416,6 +538,7 @@ int inputdev_restore(const struct input_device *saved) {
     target->d = *saved;
     if (saved->kind != IDEV_PAD || saved->touch_speed < INPUT_TOUCH_MIN || saved->touch_speed > INPUT_TOUCH_MAX) target->d.touch_speed=0;
     target->d.connected = target->d.present = 0;
+    target->d.mouse_speed = target->d.pad_layout = target->d.kbd_layout = 0;
   } else {
     uint32_t old = target->d.id;
     target->d.id = saved->id;
@@ -424,6 +547,15 @@ int inputdev_restore(const struct input_device *saved) {
     if (saved->touch_speed >= INPUT_TOUCH_MIN && saved->touch_speed <= INPUT_TOUCH_MAX && saved->kind == IDEV_PAD)
       target->d.touch_speed = saved->touch_speed;
   }
+  // Settings a saved file may not have (older files): absent means off/default.
+  target->d.player_auto = !!saved->player_auto;
+  if (saved->mouse_speed >= input_speed_steps[0] && saved->mouse_speed <= input_speed_steps[INPUT_SPEED_STEPS - 1] &&
+      saved->mouse_speed != INPUT_SPEED_DEFAULT)
+    target->d.mouse_speed = saved->mouse_speed;
+  if (saved->kind == IDEV_PAD && (saved->pad_layout == INPUT_LAYOUT_XBOX || saved->pad_layout == INPUT_LAYOUT_NINTENDO))
+    target->d.pad_layout = saved->pad_layout;
+  if (saved->kind == IDEV_KEYBOARD && saved->kbd_layout > 0 && saved->kbd_layout < INPUT_KBD_N)
+    target->d.kbd_layout = saved->kbd_layout;
   if (next_id <= saved->id)
     next_id = saved->id + 1;
   generation++;

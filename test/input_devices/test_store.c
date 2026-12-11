@@ -1,4 +1,5 @@
 #include "inputdev.h"
+#include "gamepad.h"
 #include "storage_int.h"
 #include <assert.h>
 #include <stdio.h>
@@ -59,6 +60,11 @@ int main(int argc, char **argv) {
     assert(!inputdev_set_touch_speed(a,50)&&!inputdev_set_touch_speed(b,125));
     assert(inputdev_set_touch_speed(a,24)<0&&inputdev_set_touch_speed(b,151)<0&&inputdev_set_touch_speed(k,50)<0);
     assert(!inputdev_assign(a,2)&&!inputdev_assign(b,4));
+    // Devices tab settings: pointer speed, keyboard layout, button layout
+    assert(!inputdev_set_mouse_speed(m,200)&&inputdev_set_mouse_speed(m,301)<0);
+    assert(!inputdev_set_kbd_layout(k,INPUT_KBD_DE)&&inputdev_set_kbd_layout(m,INPUT_KBD_DE)<0);
+    assert(inputdev_button_layout(a)==INPUT_LAYOUT_XBOX&&!inputdev_set_button_layout(a,INPUT_LAYOUT_NINTENDO));
+    assert(inputdev_pad_swap(0,0)&&!inputdev_pad_swap(1,0));
     inputdev_settings_poll();
   } else {
     m = inputdev_connect("usb:mouse", IDEV_MOUSE, IDEV_USB, 1, 2, 3, "Mouse",
@@ -83,6 +89,23 @@ int main(int argc, char **argv) {
     inputdev_pad_gone(1);
     assert(inputdev_pad_bind(2,"usb:ds4",IDEV_USB,0x054c,0x05c4,"USB DS4")==3);
     assert(inputdev_pad_touch_speed(2)==50);
+    assert(!inputdev_get(2,&d)&&d.mouse_speed==200&&!d.player_auto);
+    assert(inputdev_kbd_layout(1)==INPUT_KBD_DE&&inputdev_button_layout(3)==INPUT_LAYOUT_NINTENDO&&inputdev_pad_swap(2,0));
+    assert(inputdev_button_layout(4)==INPUT_LAYOUT_XBOX);
+    // Auto: a new pad takes the first free player, and again at each connect
+    uint32_t c=inputdev_pad_bind(3,"usb:new",IDEV_USB,1,2,"New pad");
+    assert(!inputdev_get(c,&d)&&d.player_auto&&d.player==1);
+    inputdev_pad_gone(3);
+    assert(!inputdev_get(inputdev_pad_bind(4,"usb:other",IDEV_USB,1,3,"Other pad"),&d)&&d.player==1);
+    assert(inputdev_pad_bind(3,"usb:new",IDEV_USB,1,2,"New pad")==c&&!inputdev_get(c,&d)&&d.player==3);
+    assert(!inputdev_set_player(c,1)&&!inputdev_get(c,&d)&&!d.player_auto&&d.player==1);
+    assert(!inputdev_set_player(c,0)&&!inputdev_get(c,&d)&&d.player_auto&&d.player==3);
+    // a Switch pad defaults to Nintendo (A on the right)
+    uint32_t sw=inputdev_pad_bind(5,"bt:pro",IDEV_BT,0x057e,0x2009,"Pro Controller");
+    assert(inputdev_button_layout(sw)==INPUT_LAYOUT_NINTENDO&&inputdev_pad_swap(5,PAD_KIND_SWITCH));
+    // pointer speed carries its remainders
+    int dx=1,dy=1,sx=0;for(int i=0;i<4;i++){dx=1;dy=0;inputdev_mouse_scale(2,&dx,&dy);sx+=dx;}
+    assert(sx==8);
   }
   puts("production settings: player assignments, touchpad sensitivities and stable IDs survive process "
        "reboot with reversed enumeration order");

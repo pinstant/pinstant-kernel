@@ -1,17 +1,13 @@
 // sysui_test.c - host harness for the mini-dash (src/kernel/sysui*.c): drives
 // the pages with fake Wi-Fi state and key presses and writes the panel over a
 // stand-in game frame as PPMs, so the layout can be checked without a Pi.
-// Build + run (from the repo root; one line):
-//   gcc -O2 -Wall -Wno-format-truncation -DHOST -DGUEST_HOST -Isrc/kernel -o build/sysui_test
-//       test/sysui_test.c src/kernel/sysui.c src/kernel/sysui_wifi.c src/kernel/sysui_osk.c
-//       src/kernel/sysui_draw.c src/kernel/sysui_font.c src/kernel/sysui_media.c
-//       src/kernel/media.c src/kernel/guest.c src/lib/json.c src/ui/ui_atlas.c -lm
-//       && ./build/sysui_test
+// Build + run (from the repo root): sh test/sysui/run.sh
 // Writes build/sysui_*.ppm. Exit code 0 = all checks passed.
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "../src/kernel/sysui.h"
+#include "../src/kernel/engset.h"
 #include "../src/kernel/inputdev.h"
 #include "../src/kernel/bt_manage.h"
 #include "../src/kernel/wifi.h"
@@ -388,6 +384,41 @@ int main(void)
     act = sysui_frame(t, K_ESC, none);
     CHECK(act == SYSUI_ACT_CLOSED && !sysui_active(), "B on the home page closes it (resume)");
 
+    // Opened by Home: a key down at the first frame is the opening press's
+    // company and does nothing until everything is released.
+    sysui_open(SYSUI_PAGE_HOME, "Doom", SYSUI_CAN_QUIT);
+    act = sysui_frame(t, K_ESC, none); t += 16;
+    CHECK(act == SYSUI_ACT_NONE && sysui_active(), "Home open: a key down at the first frame does not act");
+    sysui_frame(t, 0, none); t += 16;
+    sysui_close();
+    // Opened by a remote request (pinctl ui overlay.*): no key opened it, so a
+    // key pressed since (down at the first frame) is a press...
+    sysui_open_unpressed(SYSUI_PAGE_HOME, "Doom", SYSUI_CAN_QUIT, 0);
+    act = sysui_frame(t, K_ESC, none); t += 16;
+    CHECK(act == SYSUI_ACT_CLOSED && !sysui_active(), "remote open: B down at the first frame closes it");
+    // ... but a key already held when the request came stays ignored until released
+    sysui_open_unpressed(SYSUI_PAGE_HOME, "Doom", SYSUI_CAN_QUIT, K_ESC);
+    act = sysui_frame(t, K_ESC, none); t += 16;
+    CHECK(act == SYSUI_ACT_NONE && sysui_active(), "remote open: a key held since before the request is not a press");
+    sysui_frame(t, 0, none); t += 16;
+    act = sysui_frame(t, K_ESC, none); t += 16;
+    CHECK(act == SYSUI_ACT_CLOSED && !sysui_active(), "remote open: that key acts once released and pressed again");
+    // a direction held since before the request does not auto-repeat either
+    sysui_open_unpressed(SYSUI_PAGE_GAME, "Doom", SYSUI_CAN_QUIT | SYSUI_CAN_SUSPEND | SYSUI_CAN_DASHBOARD, K_DOWN);
+    for (int k = 0; k < 40; k++) { sysui_frame(t, K_DOWN, none); t += 16; }   // 640 ms > the repeat delay
+    sysui_frame(t, 0, none); t += 16;
+    act = sysui_frame(t, K_USE, none); t += 16;
+    CHECK(act == SYSUI_ACT_DASHBOARD, "remote open: a held direction did not move the focus off Dashboard");
+    sysui_close();
+    // and a direction pressed after the request moves it at once
+    sysui_open_unpressed(SYSUI_PAGE_GAME, "Doom", SYSUI_CAN_QUIT | SYSUI_CAN_SUSPEND | SYSUI_CAN_DASHBOARD, 0);
+    sysui_frame(t, K_DOWN, none); t += 16;
+    sysui_frame(t, 0, none); t += 16;
+    act = sysui_frame(t, K_USE, none); t += 16;
+    CHECK(act != SYSUI_ACT_DASHBOARD, "remote open: Down at the first frame moves the focus");
+    sysui_frame(t, 0, none); t += 16;
+    sysui_close();
+
     // ---- Now Playing (sysui_media.c): the OS media session's card on Home ----
     {
         static int player;                                // the session's owner (a struct prog on the Pi)
@@ -482,15 +513,40 @@ int main(void)
     strcpy(fake_bt[0].name,"Saved Switch Pro");fake_bt[0].paired=fake_bt[0].supported=1;fake_bt[0].addr[0]=1;
     strcpy(fake_bt[1].name,"Nearby controller");fake_bt[1].supported=1;fake_bt[1].addr[0]=2;
     bt_scans=0;sysui_open(SYSUI_PAGE_HOME,"Devices test",0);press(0);press(K_TAB_NEXT);press(K_TAB_NEXT);press(K_TAB_NEXT);shot("devices");
-    press(K_USE);CHECK(bt_scans==1,"Add Bluetooth device starts scan");press(K_DOWN);press(K_DOWN);press(K_RIGHT);   // the new device is listed first, then the keyboard
-    struct input_device device;inputdev_get(device_id,&device);CHECK(device.player==2&&device.id==device_id,"Left/Right changes player without identity change");
+    press(K_USE);CHECK(bt_scans==1,"Add Bluetooth device starts scan");press(K_DOWN);press(K_DOWN);   // the new device is listed first, then the keyboard
+    // The device's page: its actions, then its settings (player, keyboard layout).
+    struct input_device device;
+    press(K_USE);press(K_DOWN);press(K_RIGHT);press(K_RIGHT);shot("device_settings_keyboard");
+    inputdev_get(device_id,&device);CHECK(device.player==2&&!device.player_auto&&device.id==device_id,"Player setting fixes a player without identity change");
+    press(K_LEFT);press(K_LEFT);inputdev_get(device_id,&device);CHECK(device.player_auto&&device.player==1,"Player setting steps back to Auto");
+    CHECK(inputdev_kbd_layout(device_id)==INPUT_KBD_UK,"keyboards default to the UK layout");
+    press(K_DOWN);press(K_RIGHT);{uint8_t k[32]={0};k[0]=1u<<4;inputdev_keys(device_id,k);k[0]=0;inputdev_keys(device_id,k);}   // typed on it
+    CHECK(inputdev_kbd_layout(device_id)==INPUT_KBD_US&&inputdev_text_layout()==INPUT_KBD_US,"Keyboard layout setting applies to the keyboard typed on");
+    press(K_RIGHT);CHECK(inputdev_kbd_layout(device_id)==INPUT_KBD_DE,"Keyboard layout steps on to German");
+    CHECK(keylayout_char(INPUT_KBD_UK,0x1F,0x02)=='"'&&keylayout_char(INPUT_KBD_UK,0x34,0x02)=='@'&&keylayout_char(INPUT_KBD_US,0x1F,0x02)=='@'&&
+          keylayout_char(INPUT_KBD_DE,0x1C,0)=='z'&&keylayout_char(INPUT_KBD_DE,0x14,0x40)=='@'&&keylayout_char(INPUT_KBD_FR,0x04,0)=='q'&&
+          keylayout_char(INPUT_KBD_FR,0x1E,0)=='&'&&keylayout_char(INPUT_KBD_FR,0x1E,0x20)=='1'&&keylayout_char(INPUT_KBD_UK,0x20,0x02)==0,"layouts type their own characters");
+    press(K_ESC);
     press(K_USE);shot("device_actions");press(K_USE);inputdev_get(device_id,&device);CHECK(!device.connected&&device.present,"Disable releases one wired input function");
     press(K_USE);press(K_USE);inputdev_get(device_id,&device);CHECK(device.connected,"Enable input restores device");
-    for(int i=0;i<9;i++)press(K_DOWN);
+    // Mouse: pointer speed. Pad: button layout (A/B, X/Y swapped for Nintendo).
+    press(K_DOWN);press(K_USE);press(K_DOWN);press(K_DOWN);press(K_RIGHT);shot("device_settings_mouse");
+    uint32_t mouse_id=inputdev_lookup("ui:mouse");inputdev_get(mouse_id,&device);CHECK(device.mouse_speed==125,"Pointer speed steps up");
+    {int dx=4,dy=-8;inputdev_mouse_scale(mouse_id,&dx,&dy);CHECK(dx==5&&dy==-10,"pointer speed scales motion");}
+    press(K_ESC);press(K_DOWN);press(K_USE);press(K_DOWN);press(K_DOWN);
+    uint32_t pad_id0=inputdev_lookup("ui:pad:0");CHECK(inputdev_button_layout(pad_id0)==INPUT_LAYOUT_XBOX,"a PlayStation-type pad defaults to A at the bottom");
+    press(K_RIGHT);shot("device_settings_pad");CHECK(inputdev_button_layout(pad_id0)==INPUT_LAYOUT_NINTENDO,"Button layout switches to Nintendo");
+    press(K_RIGHT);CHECK(inputdev_button_layout(pad_id0)==INPUT_LAYOUT_XBOX,"and back");
+    press(K_ESC);
+    for(int i=0;i<7;i++)press(K_DOWN);
     shot("devices_player8");press(K_DOWN);shot("devices_scrolled");press(K_USE);shot("device_saved_actions");press(K_DOWN);press(K_USE);shot("device_forget_confirm");press(K_DOWN);press(K_USE);CHECK(bt_actions==BT_DEVICE_FORGET,"Forget is confirmed before queued action");
-    for(int i=0;i<11;i++)press(K_UP);press(K_USE);shot("device_pair_actions");   // the new device: the first row under the scan button
-press(K_USE);shot("device_pair_confirm");press(K_DOWN);press(K_USE);CHECK(bt_actions==BT_DEVICE_CONNECT,"New device pairs only after explicit confirmation");
+    for(int i=0;i<11;i++)press(K_UP);
+    bt_actions=0;press(K_USE);shot("device_pairing");   // the new device: the first row under the scan button
+    CHECK(bt_actions==BT_DEVICE_CONNECT,"OK on a newly found device starts pairing at once (no menu, no confirmation)");
     f_pair_prompt=1;press(0);shot("device_pair_pin");f_pair_prompt=0;
+    // Left / Right change tabs here as on every other tab (the Devices tab used to keep them)
+    {int sc=bt_scans;press(K_RIGHT);press(K_LEFT);press(K_USE);CHECK(bt_scans==sc+1,"Right leaves Devices, Left comes back to its first row");
+     f_busy=0;f_state=WIFI_READY;f_enabled=1;press(K_LEFT);press(K_USE);CHECK(f_busy&&bt_scans==sc+1,"Left from Devices is the Status tab");}
     sysui_close();
 
     // Exact debug destinations, without simulated tab navigation.
@@ -502,6 +558,46 @@ press(K_USE);shot("device_pair_confirm");press(K_DOWN);press(K_USE);CHECK(bt_act
     sysui_open(SYSUI_PAGE_APPS,"Doom",SYSUI_CAN_QUIT);press(0);shot("debug_apps");sysui_close();
     sysui_open(SYSUI_PAGE_GAME,"Doom",SYSUI_CAN_QUIT);press(0);shot("debug_game");
     CHECK(quit_game()==SYSUI_ACT_QUIT,"direct Game overrides remembered tab");sysui_close();
+
+    // Engine settings: a row on the Game tab when the engine declares settings.
+    {
+        extern int engset_load_text(const char *, const char *, const char *);
+        extern char engset_host_saved[];
+        engset_load_text("org.pinstant.engine.pico8",
+            "{\"settings\":[{\"id\":\"scale\",\"label\":\"Scaling\",\"type\":\"choice\",\"options\":["
+            "{\"value\":\"pixel\",\"label\":\"Pixel perfect\"},{\"value\":\"fit\",\"label\":\"Fit screen\"}],\"default\":\"pixel\"},"
+            "{\"id\":\"show_fps\",\"label\":\"Show FPS\",\"type\":\"toggle\"},"
+            "{\"id\":\"volume\",\"label\":\"Volume\",\"type\":\"range\",\"min\":0,\"max\":10,\"default\":8}]}", 0);
+        char v[24];
+        sysui_open(SYSUI_PAGE_GAME, "celeste", SYSUI_CAN_QUIT | SYSUI_CAN_DASHBOARD | SYSUI_CAN_ENGSET);
+        press(0);
+        shot("engset_row");
+        press(K_DOWN); press(K_USE);                      // Dashboard, Engine settings
+        CHECK(sysui_engset_open(), "Engine settings opens its page");
+        shot("engset_page");
+        press(K_RIGHT);                                   // Scaling: Pixel perfect -> Fit screen
+        CHECK(engset_get("org.pinstant.engine.pico8", "scale", v, sizeof v) == 3 && !strcmp(v, "fit"), "Right moves a choice on");
+        press(K_USE);                                     // the chooser
+        shot("engset_choice");
+        press(K_UP); press(K_USE);
+        CHECK(engset_get("org.pinstant.engine.pico8", "scale", v, sizeof v) > 0 && !strcmp(v, "pixel"), "the chooser sets the value");
+        press(K_DOWN); press(K_USE);                      // Show FPS on
+        CHECK(engset_get("org.pinstant.engine.pico8", "show_fps", v, sizeof v) > 0 && !strcmp(v, "true"), "A flips a toggle");
+        press(K_DOWN); press(K_LEFT); press(K_LEFT);      // Volume 8 -> 6
+        CHECK(engset_get("org.pinstant.engine.pico8", "volume", v, sizeof v) > 0 && !strcmp(v, "6"), "Left steps a range down");
+        shot("engset_changed");
+        press(K_ESC);
+        CHECK(sysui_active() && !sysui_engset_open(), "B goes back to the Game tab");
+        sysui_close();
+        engset_poll();
+        CHECK(strstr(engset_host_saved, "\"scale\": \"pixel\"") && strstr(engset_host_saved, "\"show_fps\": true") &&
+              strstr(engset_host_saved, "\"volume\": 6"), "the values are saved");
+        engset_unload();
+        sysui_open(SYSUI_PAGE_GAME, "celeste", SYSUI_CAN_QUIT);
+        press(0);
+        CHECK(quit_game() == SYSUI_ACT_QUIT, "no Engine settings row without CAN_ENGSET");
+        sysui_close();
+    }
 
     for (int state = 0; state <= 2; state++) {
         int nw, nh;

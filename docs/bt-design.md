@@ -121,6 +121,46 @@ using the existing `wifi: link rx` statistics.
 - **Xbox One S (BT):** plain HID with a report descriptor; goes through
   gamepad.c's generic HID path.
 
+## Bluetooth Low Energy HID (`bt_le.c`, 2026-12-11)
+
+For LE-only keyboards and remotes (first device: the M3 air-mouse QWERTY
+remote), and LE pads.
+
+- **Scan.** Every Devices scan also runs an active LE scan for about 11 s.
+  An advertiser that lists the HID service (0x1812), or advertises directed
+  at us, becomes a row. Its scan response brings the name. Its class of
+  device is made up from the appearance: 0x03C1 keyboard, 0x03C2 mouse,
+  0x03C3/0x03C4 pad, anything else keyboard + pointer.
+- **Connect.** We are the central. LE Create Connection goes to the
+  selected address. A pending background connection is cancelled first,
+  and the scan stops.
+- **Pairing.** LE legacy, "just works": NoInputNoOutput, bonding, no MITM
+  and no Secure Connections. c1/s1 use our own AES-128 (`bt_aes.c`). We
+  ask for the device's encryption and identity keys. The LTK, EDIV and Rand
+  go into `bt.json` (`"le": 1 + address type`, `"ediv"`, `"rand"`; the
+  LTK goes in `"key"`), and they are never logged.
+- **Reconnect.** Bonded LE devices go into the controller's accept list,
+  with a standing LE Create Connection (filter policy 1). A remote that
+  wakes and advertises is connected and encrypted with its stored LTK. If
+  that fails, the remote is paired again.
+- **HOGP.** After encryption the GATT client runs these steps:
+  1. find the primary services and pick the HID one;
+  2. find its characteristics, then its descriptors;
+  3. read the report map (Read, then Read Blob);
+  4. read each Report characteristic's Report Reference;
+  5. write 0x0001 to the CCCD of each input report.
+
+  Notifications are then passed up as `A1 <report id> data`, the same frame
+  a Classic interrupt channel carries, so `bt_hid` and `hidkeys` decode them
+  unchanged. ATT MTU stays 23. Our own GATT server is empty: MTU exchange
+  is answered, every other request is refused.
+- **LE signalling.** Connection parameter updates are accepted (LE
+  Connection Update follows); anything else is refused.
+
+Host tests: `test/bt_host/test_bt_le.c` covers the AES, c1 and s1 vectors,
+a scripted M3-like pairing with discovery and notifications, and a bonded
+reconnect through the accept list.
+
 ## Storage: `bt.json`
 
 ```json

@@ -15,6 +15,7 @@
 #include "kernel.h"
 #include "dbg.h"
 #include "sysui.h"
+#include "engset.h"                 // engine settings (the mini-dash row)
 #include "mmu.h"
 #include "suspend.h"
 #include "liveview.h"
@@ -917,9 +918,11 @@ const char *sysui_program_title(void)
 unsigned sysui_program_caps(void)
 {
     if (!cur || cur->slot != SLOT_GAME) return 0;                    // shells can't be quit from here
-    if (appthreads_owned(cur)) return SYSUI_CAN_QUIT;
+    // CAN_ENGSET: its engine declares settings (engset.c loads them once per engine)
+    unsigned es = cur->app_type == PIN_APP_ENGINE && engset_load(cur->id, cur->engine_dir) > 0 ? SYSUI_CAN_ENGSET : 0;
+    if (appthreads_owned(cur)) return SYSUI_CAN_QUIT | es;
     // CAN_SUSPEND: a resume point can be written (the Quit and Shut down screens say what is kept)
-    return SYSUI_CAN_QUIT | SYSUI_CAN_DASHBOARD | (cur->susp_mode != PIN_SUSPEND_NONE ? SYSUI_CAN_SUSPEND : 0);
+    return SYSUI_CAN_QUIT | SYSUI_CAN_DASHBOARD | es | (cur->susp_mode != PIN_SUSPEND_NONE ? SYSUI_CAN_SUSPEND : 0);
 }
 void sysui_on_change(int open)
 {
@@ -956,6 +959,15 @@ void loader_request_suspend_ram(void)
 void loader_home_hold(void)
 {
     if (scrsave_wake_home()) return;                 // a hold wakes a screensaver, like a press
+    if (cur && cur->slot == SLOT_GAME && appthreads_owned(cur)) {
+        // agent D: a game with worker threads (every Vulkan game) cannot be
+        // frozen under the dashboard yet, and the suspend request below is
+        // dropped for it. Say so instead of doing nothing: the mini-dash
+        // opens (it offers Quit).
+        st_log("loader: Home held: %s uses worker threads and cannot go to the dashboard while it runs; the mini-dash opens", cur->id);
+        if (!sysui_active()) sysui_overlay_toggle();
+        return;
+    }
     if (sysui_active()) sysui_overlay_close();
     if (cur && cur->slot == SLOT_GAME) { st_log("loader: Home held: %s to the dashboard", cur->id); loader_request_suspend_ram(); return; }
     guest_home();                                    // a modal app / microapp closes; the dashboard stays

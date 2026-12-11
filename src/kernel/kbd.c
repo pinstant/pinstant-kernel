@@ -125,6 +125,15 @@ const unsigned char *kbd_report(void)
 #endif
 }
 
+unsigned kbd_held(void)
+{
+#ifdef HOST
+    return host_keys;
+#else
+    return serial_keys | hid_keys;
+#endif
+}
+
 // 1 if HID usage `u` is held in the latest report (e.g. 0x14 = Q).
 int kbd_key_held(unsigned u) {
 #ifndef HOST

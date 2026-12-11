@@ -21,6 +21,7 @@ static struct {int st;} B={1};static struct bt_host HOST;static struct bts STORE
 static struct {int slot,kind;} hp[BT_MAX_DEV];static struct bt_hid standard_hid[BT_MAX_DEV];
 static int host_on=1,scans,connects,disconnects,saves,send_fail,sends,last_op;static uint64_t tm=1000;static uint8_t last_addr[6],sent[96],sw_counter;
 static uint64_t now_us(void){return tm;}
+int bt_host_connect_le(struct bt_host*b,const uint8_t a[6],uint8_t at){(void)at;return bt_host_connect(b,a);}
 static int store_save(void){saves++;return 0;}
 static void store_forget_backup(void){}
 void bt_host_tick(struct bt_host*b,uint64_t now){assert(b==&HOST&&now==tm);}

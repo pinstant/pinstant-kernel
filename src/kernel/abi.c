@@ -39,6 +39,8 @@
 #include "native_ui_render.h"
 #include "native_ui_text.h"
 #include "context_tab.h"
+#include "engset.h"                    // engine settings (PES1, docs/engine-settings.md)
+#include "pin_engine_settings.h"
 #if USE_AUDIO
 #include "audio.h"             // agent F: kernel mixer -> HDMI audio
 #endif
@@ -400,6 +402,13 @@ static void ps_report(void)
 // presence, overlay pause, lifecycle requests.
 void view_foreground(void) __attribute__((weak));
 
+// A game whose engine settings page is open runs on like a live tab: the
+// player sees a change behind the panel (sysui_engset.c, overlay_live below).
+static int engset_live_owner(struct prog *p)
+{
+    return p && p->slot==SLOT_GAME && p->app_type==PIN_APP_ENGINE && sysui_engset_open();
+}
+
 /* A PCT1 LIVE owner can continue its own cooperative session while the OS
  * exclusively services the overlay. Other programs retain the blocking loop.
  * Keep the original mute/worker pause across pump returns until closure. */
@@ -413,9 +422,13 @@ static void live_overlay_end(struct prog *p)
     audio_overlay_resume(p);                        // audio_mute(0), or the owner filter opens (audio_filter_ctl.c)
 #endif
 }
+static int overlay_live(struct prog *p)
+{
+    return context_tab_live(p) || engset_live_owner(p);
+}
 static int live_overlay_input_owned(struct prog *p)
 {
-    return loader_overlay_active() && (live_overlay_owner==p || context_tab_live(p));
+    return loader_overlay_active() && (live_overlay_owner==p || overlay_live(p));
 }
 
 static void pump(struct prog *p)
@@ -424,6 +437,7 @@ static void pump(struct prog *p)
     touchpad_foreground_frame();                   // no FS/USB/NET lock held here
     inputdev_settings_poll();                     // defer identity/assignment I/O to foreground
     os_settings_poll();                           // mini-dash > Settings: load once, save after a change
+    engset_poll();                                // mini-dash > Engine settings: save after a change
 #if USE_REMOTE
     remote_foreground_poll(0);                       // queued input before poll_input; never holds L_NET
 #endif
@@ -488,7 +502,7 @@ static void pump(struct prog *p)
     if (view_foreground && !bgsched_is_bg(p)) view_foreground();
     if (loader_overlay_active()) {
         if(live_overlay_owner!=p)appthreads_pause(p);
-        if(context_tab_live(p))live_overlay_owner=p;
+        if(overlay_live(p))live_overlay_owner=p;
         // cooperative pause: the program's present/vsync/yield call doesn't
         // return while the mini-dash (sysui.c) is open. It owns the keyboard
         // meanwhile (poll_input would drain the same reports), draws its own
@@ -521,7 +535,7 @@ static void pump(struct prog *p)
             /* Only the opted-in foreground owner gets one step back to its
              * main loop. Keep worker pause, audio mute and input isolation.
              * The parent must keep yielding/presenting; watchdog still runs. */
-            if(loader_overlay_active() && context_tab_live(p)) {
+            if(loader_overlay_active() && overlay_live(p)) {
                 if(p->kill_req || p->suspend_req || p->susp_phase || p->quit_deadline){
                     sysui_overlay_close(); // lifecycle request takes priority
                     break;
@@ -2578,6 +2592,30 @@ static const struct pin_live_view_api live_view_api = {
     a_live_info, a_live_place, a_live_audio, a_live_focus, a_live_checkpoint, a_live_still_info, a_live_still_read,
 };
 
+// ------------------------------------------- engine settings (PES1) ---
+static struct prog *engset_caller(void)
+{
+    struct prog *p=P();                              // the game slot's main thread on the foreground core (file I/O)
+    if(!native_ui_foreground(p)||p->slot!=SLOT_GAME||p->app_type!=PIN_APP_ENGINE)return 0;
+    engset_load(p->id,p->engine_dir);                // once per engine; also after a resume from the card
+    return p;
+}
+static int a_engset_get(const char *id,char *buf,uint32_t len)
+{
+    struct prog *p=engset_caller();if(!p)return PIN_E_ACCES;
+    if(!prog_range_ok(p,id,1)||(len&&!prog_range_ok(p,buf,len)))return PIN_E_INVAL;
+    char k[ENGSET_ID_MAX];size_t n=0;
+    while(n<sizeof k&&prog_range_ok(p,id+n,1)&&id[n])n++;
+    if(n==0||n>=sizeof k||!prog_range_ok(p,id+n,1))return PIN_E_NOENT;
+    memcpy(k,id,n);k[n]=0;
+    char v[ENGSET_ID_MAX];
+    int r=engset_get(p->id,k,v,sizeof v);
+    if(r<0)return r;
+    if(len){size_t c=(size_t)r<len?(size_t)r:len-1;memcpy(buf,v,c);buf[c]=0;}
+    return r;
+}
+static uint32_t a_engset_generation(void){return engset_caller()?engset_generation():0;}
+static const struct pin_engine_settings_api engset_api={PIN_ENGINE_SETTINGS_ABI,0,sizeof engset_api,0,a_engset_get,a_engset_generation};
 _Static_assert(sizeof(struct pin_context_row)==140,"PCT1 row layout");
 _Static_assert(sizeof(struct pin_context_tab)==2276,"PCT1 tab layout");
 _Static_assert(sizeof(struct pin_context_event)==12,"PCT1 event layout");
@@ -2615,6 +2653,7 @@ static int a_context_tab_is_open(void)
 static const struct pin_context_tab_api context_tab_api={PIN_CONTEXT_TAB_ABI,1,sizeof context_tab_api,0,a_context_tab_publish,a_context_tab_take,a_context_tab_clear,a_context_tab_is_open};
 const struct pin_abi *abi_get_abi(uint32_t major, uint32_t min_size)
 {
+    if(major==PIN_ENGINE_SETTINGS_ABI)return min_size<=sizeof engset_api?(const struct pin_abi *)&engset_api:0;
     if(major==PIN_CONTEXT_TAB_ABI)return min_size<=sizeof context_tab_api?(const struct pin_abi *)&context_tab_api:0;
     if (major == PIN_LIVE_VIEW_ABI)                  // agent D: shells only; anything else is told it does not exist
         return P() && P()->slot == SLOT_SHELL && min_size <= sizeof live_view_api ? (const struct pin_abi *)&live_view_api : 0;
@@ -2842,6 +2881,7 @@ void abi_teardown(struct prog *p)
     }
     p->evh = p->evt = 0;
     free(p->emanifest); p->emanifest = 0;
+    if (p->slot == SLOT_GAME && p->app_type == PIN_APP_ENGINE) engset_unload();   // writes a change still pending
     if (p->ov) { for (int i = 0; i < PIN_OVERLAY_MAX_ITEMS * 16; i++) free(p->ov->thumb[i]); free(p->ov); p->ov = 0; }
     netabi_release(p);                                // sockets + lookups it left open
     aac_abi_release(p);                               // AAC decoders it left open (agent E)

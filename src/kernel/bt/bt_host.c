@@ -11,6 +11,7 @@
 #define OP_ACCEPT_CONN      0x0409
 #define OP_LINK_KEY_REPLY   0x040B
 #define OP_LINK_KEY_NEG     0x040C
+#define OP_PIN_REPLY        0x040D
 #define OP_PIN_NEG          0x040E
 #define OP_AUTH_REQ         0x0411
 #define OP_SET_ENCRYPT      0x0413
@@ -57,6 +58,9 @@ static struct bt_dev *new_dev(struct bt_host *b, const uint8_t *a)
     return 0;
 }
 static int idx(struct bt_host *b, struct bt_dev *d) { return (int)(d - b->dev); }
+struct bt_dev *bth_by_addr(struct bt_host *b, const uint8_t *a) { return by_addr(b, a); }
+struct bt_dev *bth_new_dev(struct bt_host *b, const uint8_t *a) { return new_dev(b, a); }
+void bth_say(struct bt_host *b, const char *fmt, const uint8_t *a, int v) { say(b, fmt, a, v); }
 
 static void cmd(struct bt_host *b, uint16_t op, const void *p, uint8_t n) { hci_cmd(b->hci, op, p, n, 0, 0); }
 static void cmd_addr(struct bt_host *b, uint16_t op, const uint8_t *a) { cmd(b, op, a, 6); }
@@ -144,12 +148,44 @@ static void sdp_result(struct bt_host *b, struct bt_dev *d)
     hid_ready(b, d);
 }
 
+// We publish no records: every query gets an empty answer rather than
+// silence (a device waiting on its query hangs up after ~20 s).
+static void sdp_serve(struct bt_host *b, struct l2_ch *c, const uint8_t *p, size_t n)
+{
+    if (n < 5) return;
+    uint8_t r[10] = { 0, p[1], p[2], 0, 0 };
+    size_t rn;
+    if (p[0] == 0x02) { r[0] = 0x03; r[4] = 5; rn = 10; }                          // search: 0 of 0 records
+    else if (p[0] == 0x06) { r[0] = 0x07; r[4] = 5; r[6] = 2; r[7] = 0x35; rn = 10; }   // search+attributes: seq {}
+    else { r[0] = 0x01; r[4] = 2; r[6] = p[0] == 0x04 ? 0x02 : 0x03; rn = 7; }     // error: bad handle / bad syntax
+    l2_send(&b->l2, c, r, rn);
+    say(b, "bt: answered a device SDP query (pdu %02x)", 0, p[0]);
+}
+
+// A device that never answers our SDP queries: carry on to HID without
+// its records (no descriptor, no VID/PID) rather than stall until it hangs up.
+static void sdp_give_up(struct bt_host *b, struct bt_dev *d)
+{
+    say(b, "bt: ..%02x:%02x SDP gave no answer (phase %d): HID without it", d->addr, d->sdp_phase);
+    struct l2_ch *c = d->sdp;
+    d->sdp = 0; d->sdp_since = 0;
+    if (c) l2_disconnect(&b->l2, c);
+    d->sdp_phase = 2;
+    if (d->drive_setup) drive_hid(b, d);
+    hid_ready(b, d);
+}
+
 static void l2_opened(void *ctx, struct l2_ch *c)
 {
     struct bt_host *b = ctx;
     struct bt_dev *d = by_acl(b, c->acl);
     if (!d || d->closing) return;
-    if (c->psm == L2_PSM_SDP) { d->sdp_phase = 0; sdp_next(b, d); return; }
+    if (c->psm == L2_PSM_SDP) {
+        // Ours: start the queries. Else the device browsing our records (a
+        // Switch Pro clone does): sdp_serve answers it, our client goes on.
+        if (c == d->sdp) { d->sdp_phase = 0; sdp_next(b, d); }
+        return;
+    }
     if (c->psm == L2_PSM_HID_CTRL) {
         d->ctrl = c;
         if (d->drive_setup && d->sdp_phase >= 2) drive_hid(b,d);
@@ -181,6 +217,7 @@ static void l2_data(void *ctx, struct l2_ch *c, const uint8_t *p, size_t n)
     struct bt_host *b = ctx;
     struct bt_dev *d = by_acl(b, c->acl);
     if (!d) return;
+    if (c->psm == L2_PSM_SDP && c != d->sdp) { sdp_serve(b, c, p, n); return; }
     if (c == d->sdp) {
         uint8_t q[64]; size_t qn;
         int r = sdp_on_pdu(&b->sdp, p, n, q, sizeof q, &qn);
@@ -196,7 +233,9 @@ static int l2_accept(void *ctx, uint16_t acl, uint16_t psm)
 {
     struct bt_host *b = ctx;
     struct bt_dev *d = by_acl(b, acl);
-    return d && !d->closing && !l2_find_psm(&b->l2,acl,psm) && (psm == L2_PSM_HID_CTRL || psm == L2_PSM_HID_INTR || psm == L2_PSM_SDP);
+    // A second SDP channel is the device's own client (ours runs beside it).
+    return d && !d->closing && (psm == L2_PSM_SDP || !l2_find_psm(&b->l2,acl,psm)) &&
+           (psm == L2_PSM_HID_CTRL || psm == L2_PSM_HID_INTR || psm == L2_PSM_SDP);
 }
 
 // ---- public -----------------------------------------------------------
@@ -217,6 +256,13 @@ static void buf_size_done(void *ctx, uint16_t op, int st, const uint8_t *r, size
     if (!st && n >= 7) { b->acl_max = r[3] | r[4] << 8; b->acl_credits = b->acl_max; }
 }
 
+static void addr_done(void *ctx, uint16_t op, int st, const uint8_t *r, size_t n)
+{
+    (void)op;
+    struct bt_host *b = ctx;
+    if (!st && n >= 6) memcpy(b->le_addr, r, 6);
+}
+
 void bt_host_start(struct bt_host *b)
 {
     hci_cmd(b->hci, OP_READ_BUF_SIZE, 0, 0, buf_size_done, b);
@@ -229,6 +275,8 @@ void bt_host_start(struct bt_host *b)
     cmd(b, OP_WRITE_COD, cod, 3);
     uint8_t scan = 0x02;                                // page scan: paired devices can reconnect
     cmd(b, OP_WRITE_SCAN, &scan, 1);
+    hci_cmd(b->hci, 0x1009, 0, 0, addr_done, b);        // our address, for LE pairing's c1
+    ble_start(b);
 }
 
 void bt_host_scan(struct bt_host *b, int seconds)
@@ -238,6 +286,7 @@ void bt_host_scan(struct bt_host *b, int seconds)
     if (len > 0x30) len = 0x30;
     uint8_t p[5] = { 0x33, 0x8B, 0x9E, (uint8_t)len, 0 };   // GIAC, unlimited responses
     cmd(b, OP_INQUIRY, p, 5);
+    ble_scan(b, 1);                                     // LE HID devices (keyboards, remotes) only advertise
     b->pairing = 1;
     b->scanning = 1;
 }
@@ -261,6 +310,7 @@ int bt_host_connect(struct bt_host *b, const uint8_t addr[6])
 void bt_host_disconnect(struct bt_host *b, int i)
 {
     if (i < 0 || i >= BT_MAX_DEV || b->dev[i].state == BD_FREE) return;
+    if (ble_cancel(b, &b->dev[i])) return;
     if(b->dev[i].state==BD_CONNECTING){cmd_addr(b,0x0408,b->dev[i].addr);b->dev[i].state=BD_FREE;return;}
     if (b->dev[i].closing) return;
     b->dev[i].closing = 1;
@@ -270,7 +320,7 @@ void bt_host_disconnect(struct bt_host *b, int i)
 
 int bt_host_hid_send(struct bt_host *b, int i, int intr, const uint8_t *p, size_t n)
 {
-    if (i < 0 || i >= BT_MAX_DEV || b->dev[i].state != BD_UP) return -1;
+    if (i < 0 || i >= BT_MAX_DEV || b->dev[i].state != BD_UP || b->dev[i].le) return -1;
     return l2_send(&b->l2, intr ? b->dev[i].intr : b->dev[i].ctrl, p, n);
 }
 
@@ -279,6 +329,8 @@ void bt_host_acl(struct bt_host *b, const uint8_t *pkt, size_t n)
     if (n < 4) return;
     uint16_t hf = (uint16_t)(pkt[0] | pkt[1] << 8), len = (uint16_t)(pkt[2] | pkt[3] << 8);
     if ((size_t)len + 4 > n) return;
+    struct bt_dev *d = by_acl(b, hf & 0x0FFF);
+    if (d && d->le) { if (((hf >> 12) & 3) != 1) ble_acl(b, d, pkt + 4, len); return; }
     l2_on_acl(&b->l2, hf, pkt + 4, len);
 }
 
@@ -289,7 +341,9 @@ static void link_gone(struct bt_host *b, struct bt_dev *d)
     d->state = BD_FREE;
 }
 
-static void failed(struct bt_host *b, const uint8_t *addr, int code, int stage)
+void bth_failed(struct bt_host *b, const uint8_t *addr, int code, int stage);
+static void failed(struct bt_host *b, const uint8_t *addr, int code, int stage) { bth_failed(b, addr, code, stage); }
+void bth_failed(struct bt_host *b, const uint8_t *addr, int code, int stage)
 {
     memcpy(b->fail.addr, addr, 6);
     b->fail.code = (uint8_t)code; b->fail.stage = (uint8_t)stage;
@@ -356,6 +410,7 @@ void bt_host_event(struct bt_host *b, uint8_t code, const uint8_t *p, size_t n)
         if (n < 4) return;
         d = by_acl(b, (uint16_t)((p[1] | p[2] << 8) & 0x0FFF));
         if (!d) return;
+        if (d->le) { ble_encrypted(b, d, p[0], p[3]); return; }
         if (p[0] || !p[3]) { say(b, "bt: ..%02x:%02x encryption failed (%d)", d->addr, p[0]); bt_host_disconnect(b, idx(b, d)); return; }
         d->encrypted = 1;
         if (d->state == BD_ENCRYPT && !d->closing) {
@@ -365,12 +420,22 @@ void bt_host_event(struct bt_host *b, uint8_t code, const uint8_t *p, size_t n)
         return;
     case 0x13: {                                         // Number Of Completed Packets
         if (n < 1) return;
-        for (int i = 0; i < p[0] && 1 + 4 * (size_t)i + 4 <= n; i++) b->acl_credits += p[1 + 4 * i + 2] | p[1 + 4 * i + 3] << 8;
+        for (int i = 0; i < p[0] && 1 + 4 * (size_t)i + 4 <= n; i++) {
+            struct bt_dev *x = by_acl(b, (uint16_t)((p[1 + 4 * i] | p[2 + 4 * i] << 8) & 0x0FFF));
+            int k = p[1 + 4 * i + 2] | p[1 + 4 * i + 3] << 8;
+            if (x && x->le && b->le_max) b->le_credits += k; else b->acl_credits += k;
+        }
         if (b->acl_max && b->acl_credits > b->acl_max) b->acl_credits = b->acl_max;
+        if (b->le_max && b->le_credits > b->le_max) b->le_credits = b->le_max;
         return;
     }
-    case 0x16:                                           // PIN Code Request (legacy pairing): not supported
-        if (n >= 6) cmd_addr(b, OP_PIN_NEG, p);
+    case 0x16:                                           // PIN Code Request (legacy pairing, no SSP)
+        if (n >= 6) {                                    // "0000", as hosts use for pads and remotes
+            uint8_t r[23] = { 0 };
+            memcpy(r, p, 6); r[6] = 4; memcpy(r + 7, "0000", 4);
+            cmd(b, OP_PIN_REPLY, r, 23);
+            say(b, "bt: ..%02x:%02x legacy PIN pairing (0000)%.0d", p, 0);
+        }
         return;
     case 0x17: {                                         // Link Key Request
         if (n < 6) return;
@@ -421,6 +486,9 @@ void bt_host_event(struct bt_host *b, uint8_t code, const uint8_t *p, size_t n)
         if (b->sink.found) b->sink.found(b->sink.ctx, r, cls, rssi, name);
         return;
     }
+    case 0x3E:                                           // LE Meta
+        ble_meta(b, p, n);
+        return;
     case 0x01:                                           // Inquiry Complete
         b->pairing = 0;
         b->scanning = 0;
@@ -432,15 +500,25 @@ void bt_host_event(struct bt_host *b, uint8_t code, const uint8_t *p, size_t n)
 
 void bt_host_tick(struct bt_host *b, uint64_t now_us)
 {
+    ble_tick(b, now_us);
     for (int i=0;i<BT_MAX_DEV;i++) {
         struct bt_dev *d=&b->dev[i];
         if (d->state == BD_FREE || d->state == BD_UP) { d->setup_since=0; continue; }
         if (d->closing) continue;
+        if (d->le) {                                     // LE: the set-up bound only
+            if (!d->setup_since) d->setup_since = now_us + 1;
+            else if (now_us + 1 - d->setup_since >= 40000000) { say(b, "bt: ..%02x:%02x LE setup timed out state%d", d->addr, d->state); bt_host_disconnect(b, i); }
+            continue;
+        }
         if (!d->setup_since) d->setup_since = now_us + 1;
+        if (!d->sdp) d->sdp_since = 0;
+        else if (!d->sdp_since) d->sdp_since = now_us + 1;
         uint64_t elapsed = now_us + 1 - d->setup_since;
         if (elapsed >= 40000000) {
             say(b, "bt: ..%02x:%02x setup timed out state%d", d->addr, d->state);
             bt_host_disconnect(b,i);
+        } else if (d->sdp && d->sdp_phase < 2 && d->sdp_since && now_us + 1 - d->sdp_since >= 8000000) {
+            sdp_give_up(b, d);
         } else if (d->known && !d->drive_setup && d->state == BD_HID && !d->sdp && d->sdp_phase < 2 && elapsed >= 2000000) {
             say(b, "bt: ..%02x:%02x host reconnect setup (%d)", d->addr, (d->ctrl!=0)+(d->intr!=0));
             start_auth(b,d);

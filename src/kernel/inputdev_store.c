@@ -66,6 +66,11 @@ void inputdev_settings_poll(void) {
             int64_t speed=0;
             if (kind == IDEV_PAD && !json_get_int(js,tok,n,obj,"touch_speed",&speed) && speed>=INPUT_TOUCH_MIN && speed<=INPUT_TOUCH_MAX)
               d.touch_speed=(int)speed;
+            int64_t v = 0;
+            if (!json_get_int(js, tok, n, obj, "auto", &v)) d.player_auto = v == 1;
+            if (!json_get_int(js, tok, n, obj, "mouse_speed", &v) && v >= 0 && v <= 1000) d.mouse_speed = (int)v;
+            if (!json_get_int(js, tok, n, obj, "button_layout", &v) && v >= 0 && v <= 2) d.pad_layout = (int)v;
+            if (!json_get_int(js, tok, n, obj, "kbd_layout", &v) && v >= 0 && v < INPUT_KBD_N) d.kbd_layout = (int)v;
             inputdev_restore(&d);
           }
         free(tok);
@@ -89,9 +94,11 @@ void inputdev_settings_poll(void) {
         json_escape(key, sizeof key, dev[i].key);
         n += snprintf(
             js + n, SETTINGS_MAX - (size_t)n,
-            "%s{\"key\":%s,\"id\":%u,\"player\":%d,\"kind\":%d,\"source\":%d,\"touch_speed\":%d}",
+            "%s{\"key\":%s,\"id\":%u,\"player\":%d,\"kind\":%d,\"source\":%d,\"touch_speed\":%d,"
+            "\"auto\":%d,\"mouse_speed\":%d,\"button_layout\":%d,\"kbd_layout\":%d}",
             first ? "" : ",", key, dev[i].id, dev[i].player, dev[i].kind,
-            dev[i].source,dev[i].touch_speed);
+            dev[i].source,dev[i].touch_speed,dev[i].player_auto,dev[i].mouse_speed,
+            dev[i].pad_layout,dev[i].kbd_layout);
         first = 0;
         if (n >= SETTINGS_MAX - 320)
           break;

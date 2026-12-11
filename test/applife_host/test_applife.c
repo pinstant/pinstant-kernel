@@ -55,10 +55,17 @@ static void t_suspend_list(void)
     CHECK(out[0].id[0], 0);
     it[0] = card("a", 1, 0, 100);
     CHECK(applife_suspend_list(it, 1, "z", 0, 0, 0), 2);
-    // the saves-changed flag travels with its entry (merged with the RAM copy too)
+    // the saves-changed flag travels with a card entry
     it[0] = card("a", 1, 0, 100); it[1] = card("c", 1, 0, 200); it[0].saves_changed = 1;
+    CHECK(applife_suspend_list(it, 2, 0, 0, out, 4), 2);
+    CHECK(strcmp(out[1].id, "a"), 0); CHECK(out[1].saves_changed, 1); CHECK(out[0].saves_changed, 0);
+    // ... but not to the game held in RAM: the card's flag compares the saves with
+    // the older snapshot it was resumed from (and games write settings as they stop);
+    // the RAM copy is the newest state, so no "saves changed" question for it
+    it[0] = card("a", 1, 0, 100); it[1] = card("c", 1, 0, 200); it[0].saves_changed = 1; it[1].saves_changed = 1;
     CHECK(applife_suspend_list(it, 2, "a", 0, out, 4), 2);
-    CHECK(strcmp(out[0].id, "a"), 0); CHECK(out[0].saves_changed, 1); CHECK(out[1].saves_changed, 0);
+    CHECK(strcmp(out[0].id, "a"), 0); CHECK(out[0].in_ram, 1); CHECK(out[0].saves_changed, 0);
+    CHECK(strcmp(out[1].id, "c"), 0); CHECK(out[1].saves_changed, 1);
     // equal times keep the card's order
     it[0] = card("p", 1, 0, 50); it[1] = card("q", 1, 0, 50);
     CHECK(applife_suspend_list(it, 2, 0, 0, out, 4), 2);

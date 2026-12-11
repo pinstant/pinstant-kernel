@@ -17,7 +17,7 @@ static size_t build(struct sdp_client *c, uint8_t *o, size_t cap)
     o[0] = PDU_SSA_REQ; be16(o + 1, ++c->tid); be16(o + 3, (uint16_t)plen);
     uint8_t *q = o + 5;
     q[0] = 0x35; q[1] = 3; q[2] = 0x19; be16(q + 3, c->uuid);          // seq { UUID16 }
-    be16(q + 5, 0x0400);                                                // max attribute bytes per response
+    be16(q + 5, 0x0240);   // max attribute bytes per response: the PDU fits our 672-byte MTU even if the server ignores it
     q[7] = 0x35; q[8] = 5; q[9] = 0x0A; be16(q + 10, c->alo); be16(q + 12, c->ahi);   // seq { uint32 range }
     memcpy(q + 14, c->cont, cl);
     return 5 + plen;

@@ -335,7 +335,7 @@ int main(void){
   // failure -> the reason -> Try again -> success
   {BT(0,1,"DualShock 4",1,1,0,0,0,0,0,bp);BT(1,4,"Pro Controller",0,0,0,0,0,0,1,0);BT(2,2,"Old headset pad",1,0,0,0,0,0,0,0);fake_bt_n=3;f_scanning=0;
    sysui_open(SYSUI_PAGE_DEVICES,"Doom",SYSUI_CAN_QUIT);press(0);press(K_USE);press(0);press(K_DOWN);panelshot("devlist_flow_0_new",1080);
-   press(K_USE);panelshot("devlist_flow_1_pair",1080);press(K_USE);press(K_DOWN);bt_actions=0;press(K_USE);CHECK(bt_actions==BT_DEVICE_CONNECT&&bt_action_addr[0]==4,"pairing the new device is asked for");
+   bt_actions=0;press(K_USE);panelshot("devlist_flow_1_pair",1080);CHECK(bt_actions==BT_DEVICE_CONNECT&&bt_action_addr[0]==4,"pairing the new device is asked for (OK pairs at once)");
    fake_bt[1].state=1;press(0);panelshot("devlist_flow_2_connecting",1080);
    {unsigned long a=panel_hash_h(1080);(void)a;}
    fake_bt[1].state=0;fake_bt[1].failed=1;fake_bt[1].fail_stage=BT_FAIL_CONNECT;fake_bt[1].fail_code=0x04;press(0);panelshot("devlist_flow_3_failed",1080);

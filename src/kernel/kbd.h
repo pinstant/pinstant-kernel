@@ -30,6 +30,9 @@ void kbd_poll(unsigned int *keys);
 // Latest raw 8-byte HID boot report (modifiers, 0, six usages); NULL on
 // host builds. The dashboard UI reads it for text entry.
 const unsigned char *kbd_report(void);
+// The kbd_poll() mask of the keys held as last read, without reading
+// further reports (the mini-dash's opening guard, sysui_overlay_open_remote).
+unsigned kbd_held(void);
 int  kbd_key_held(unsigned usage);   // raw HID usage held (latest report)   // *keys = bitmask of currently-held keys
 
 // Host build (-DHOST): kbd_poll() just returns host_keys, so a test harness

@@ -95,6 +95,22 @@ int main(void) {
   }
   assert(inputdev_assign(k, 0) < 0 && inputdev_assign(k, 9) < 0 &&
          inputdev_player(8, &p) < 0);
+  // Button layout: a Switch pad is Nintendo by default (its A, on the right, is A);
+  // set to Xbox, the right button is B again. Apps and players see the swap.
+  for (int i = 0; i < PAD_MAX; i++)
+    gamepad_detach(i);
+  int sw = gamepad_attach_src(PAD_KIND_SWITCH, 0x057e, 0x2009, 0, 0, PAD_SRC_BLUETOOTH);
+  uint8_t rep[12] = {0x30, 0, 0, 0x08}; // Nintendo A (the east button)
+  struct pad_state ps;
+  assert(sw >= 0);
+  gamepad_report(sw, rep, sizeof rep);
+  assert(!gamepad_state(sw, &ps) && (ps.buttons & (1u << PAD_A)) && !(ps.buttons & (1u << PAD_B)) && gamepad_swapped(sw));
+  rep[3] = 0;
+  gamepad_report(sw, rep, sizeof rep);
+  assert(!inputdev_set_button_layout(inputdev_pad_id(sw), INPUT_LAYOUT_XBOX));
+  rep[3] = 0x08;
+  gamepad_report(sw, rep, sizeof rep);
+  assert(!gamepad_state(sw, &ps) && (ps.buttons & (1u << PAD_B)) && !(ps.buttons & (1u << PAD_A)) && !gamepad_swapped(sw));
   puts("input registry: 8 real pad slots, per-player isolation, shared "
        "keyboard/mouse, reassignment, stable IDs, hotplug and tap/release "
        "passed");

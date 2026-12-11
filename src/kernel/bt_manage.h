@@ -24,5 +24,6 @@ int bt_device_action(const uint8_t addr[6],
 uint32_t bt_devices_notice(char *out,int max);
 int bt_pair_prompt(char *out, int max); // screen only, never log
 void bt_manage_found(const uint8_t addr[6], uint32_t cls, const char *name);
+void bt_manage_found_le(const uint8_t addr[6], uint8_t atype, unsigned appearance, int hid, const char *name);
 void bt_manage_tick(void);
 #endif

@@ -27,16 +27,17 @@ int bts_addr_parse(const char *s, uint8_t a[6])
     return 0;
 }
 
-static int key_parse(const char *s, uint8_t k[16])
+static int hex_parse(const char *s, uint8_t *k, int n)
 {
-    if (strlen(s) != 32) return -1;
-    for (int i = 0; i < 16; i++) {
+    if (strlen(s) != (size_t)(2 * n)) return -1;
+    for (int i = 0; i < n; i++) {
         int h = hexv(s[2 * i]), l = hexv(s[2 * i + 1]);
         if (h < 0 || l < 0) return -1;
         k[i] = (uint8_t)(h << 4 | l);
     }
     return 0;
 }
+static int key_parse(const char *s, uint8_t k[16]) { return hex_parse(s, k, 16); }
 
 int bts_parse(struct bts *s, const char *js, size_t n)
 {
@@ -55,16 +56,22 @@ int bts_parse(struct bts *s, const char *js, size_t n)
             if (o < 0 || t[o].type != JSON_OBJ) continue;
             struct bts_dev *d = &s->d[s->n];
             char as[24] = "", ks[40] = "";
-            int64_t kt = 0, last = 0;
+            int64_t kt = 0, last = 0, le = 0;
             wipe(d, sizeof *d);
             if (json_get_str(js, t, nt, o, "addr", as, sizeof as) || bts_addr_parse(as, d->addr) ||
                 json_get_str(js, t, nt, o, "key", ks, sizeof ks) || key_parse(ks, d->key) ||
-                json_get_int(js, t, nt, o, "key_type", &kt) || kt < 0 || kt > 8) {
+                json_get_int(js, t, nt, o, "key_type", &kt) || kt < 0 || kt > 16) {
                 wipe(d, sizeof *d); wipe(ks, sizeof ks);
                 continue;
             }
             wipe(ks, sizeof ks);
             d->key_type = (uint8_t)kt;
+            if (json_get_int(js, t, nt, o, "le", &le) == 0 && le >= 1 && le <= 2) {   // LE: EDIV and Rand too
+                char es[8] = "", rs[24] = "";
+                if (json_get_str(js, t, nt, o, "ediv", es, sizeof es) || hex_parse(es, d->ediv, 2) ||
+                    json_get_str(js, t, nt, o, "rand", rs, sizeof rs) || hex_parse(rs, d->rnd, 8)) { wipe(d, sizeof *d); continue; }
+                d->le = (uint8_t)le;
+            } else if (kt > 8) { wipe(d, sizeof *d); continue; }
             json_get_str(js, t, nt, o, "name", d->name, sizeof d->name);
             json_get_str(js, t, nt, o, "kind", d->kind, sizeof d->kind);
             if (json_get_int(js, t, nt, o, "last", &last) == 0) d->last = last;
@@ -90,7 +97,15 @@ size_t bts_format(const struct bts *s, char *out, size_t cap)
         json_escape(tmp, sizeof tmp, d->name);
         PUT("\"name\":%s,", tmp);
         json_escape(tmp, sizeof tmp, d->kind);
-        PUT("\"kind\":%s,\"key\":\"%s\",\"key_type\":%u,\"last\":%lld}", tmp, ks, d->key_type, (long long)d->last);
+        PUT("\"kind\":%s,\"key\":\"%s\",\"key_type\":%u,", tmp, ks, d->key_type);
+        if (d->le) {
+            char es[5], rs[17];
+            for (int j = 0; j < 2; j++) snprintf(es + 2 * j, 3, "%02x", d->ediv[j]);
+            for (int j = 0; j < 8; j++) snprintf(rs + 2 * j, 3, "%02x", d->rnd[j]);
+            PUT("\"le\":%u,\"ediv\":\"%s\",\"rand\":\"%s\",", d->le, es, rs);
+            wipe(es, sizeof es); wipe(rs, sizeof rs);
+        }
+        PUT("\"last\":%lld}", (long long)d->last);
         wipe(ks, sizeof ks);
     }
     PUT("]}\n");
@@ -123,6 +138,7 @@ struct bts_dev *bts_remember(struct bts *s, const uint8_t addr[6], const uint8_t
     }
     memcpy(d->key, key, 16);
     d->key_type = key_type;
+    d->le = 0;                    // Classic; the LE glue fills le / ediv / rnd after this
     to_front(s, (int)(d - s->d));
     return &s->d[0];
 }

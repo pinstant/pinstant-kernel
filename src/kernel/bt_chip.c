@@ -27,6 +27,7 @@
 #include "bt_manage.h"
 #include "inputdev.h"
 #include "chore.h"
+#include "rng.h"
 #include "../net/net_guard.h"
 
 #ifndef USE_BT
@@ -73,6 +74,7 @@ static void bt_manage_passkey(const uint8_t a[6],uint32_t pk);
 static void standard_key(int dev,const char *type,char key[64])
 {char address[18];bts_addr_str(HOST.dev[dev].addr,address);snprintf(key,64,"bt:%s:%s",address,type);}
 static void host_start(void);
+static void trace_cmd(const uint8_t *p, size_t n);
 static void autopair_tick(void);
 static void pad_stats(void);
 
@@ -119,13 +121,99 @@ static int tx_put(const uint8_t *p, size_t n)
     return 0;
 }
 static void set_baud(uint32_t baud) { tx_drain(50000); bt_uart_set_baud(baud); }  // the ring goes out at the old rate
-static int tx(void *ctx, const uint8_t *p, size_t n) { (void)ctx; return tx_put(p, n); }
+static int tx(void *ctx, const uint8_t *p, size_t n)
+{
+    (void)ctx;
+    int r = tx_put(p, n);
+    if (!r && n && p[0] == 0x01) trace_cmd(p, n);
+    return r;
+}
 static void on_event(void *ctx, uint8_t code, const uint8_t *p, size_t n) { (void)ctx; (void)code; (void)p; (void)n; }
+
+// ---- BT_HCITRACE (test images only): HCI commands and events, L2CAP
+// signalling, SDP and HID control traffic, the first HID input reports of a
+// link. Link keys and PINs are never printed; keyboard reports are skipped.
+#ifndef BT_HCITRACE
+#define BT_HCITRACE 0
+#endif
+static uint32_t bt_manage_class(const uint8_t a[6]);
+static void trace_hex(const char *tag, const uint8_t *p, size_t n)
+{
+    char b[80];
+    size_t shown = n < 40 ? n : 40, o = 0;
+    do {
+        int m = snprintf(b, sizeof b, "%s", o ? "    " : tag);
+        for (size_t i = o; i < shown && i < o + 20; i++) m += snprintf(b + m, sizeof b - (size_t)m, "%02x", p[i]);
+        if (o + 20 >= shown && n > shown) snprintf(b + m, sizeof b - (size_t)m, " +%u", (unsigned)(n - shown));
+        dbg_log(b);
+        o += 20;
+    } while (o < shown);
+}
+static void trace_cmd(const uint8_t *p, size_t n)        // H4 command: 01 op op len params
+{
+    if (!BT_HCITRACE || B.st != B_UP || n < 4) return;
+    uint16_t op = (uint16_t)(p[1] | p[2] << 8);
+    char t[48];
+    if (op == 0x040B || op == 0x040D || op == 0x2019 || op == 0x201A) {   // keys, PINs: the address only
+        snprintf(t, sizeof t, "bt> %04x (secret) ..%02x:%02x", op, n > 5 ? p[5] : 0, n > 4 ? p[4] : 0);
+        dbg_log(t); return;
+    }
+    snprintf(t, sizeof t, "bt> %04x ", op);
+    trace_hex(t, p + 4, n - 4);
+}
+static void trace_evt(const uint8_t *p, size_t n)        // event: code len params
+{
+    if (!BT_HCITRACE || B.st != B_UP || n < 2) return;
+    uint8_t c = p[0];
+    if (c == 0x13 || c == 0x02 || c == 0x22 || c == 0x2F || (c == 0x3E && n > 2 && p[2] == 0x02)) return;   // credits, scan results
+    char t[48];
+    if (c == 0x18) {
+        snprintf(t, sizeof t, "bt< ev18 link key ..%02x:%02x type %u", n > 3 ? p[3] : 0, p[2], n > 24 ? p[24] : 0);
+        dbg_log(t); return;
+    }
+    snprintf(t, sizeof t, "bt< ev%02x ", c);
+    trace_hex(t, p + 2, n - 2);
+}
+static uint16_t intr_seen[16];
+static void trace_acl(int out, const uint8_t *p, size_t n)   // ACL: handle len, L2CAP len cid ...
+{
+    if (!BT_HCITRACE || n < 4) return;
+    uint16_t acl = (uint16_t)((p[0] | p[1] << 8) & 0x0FFF);
+    int pb = (p[1] >> 4) & 3;
+    char t[48];
+    if (pb == 1 || n < 8) { snprintf(t, sizeof t, "bt%c acl%u cont %u", out ? '>' : '<', acl, (unsigned)n - 4); dbg_log(t); return; }
+    uint16_t cid = (uint16_t)(p[6] | p[7] << 8), psm = 0;
+    for (int i = 0; i < BT_MAX_DEV; i++)                  // LE: SMP opcodes only (keys, nonces), no key presses
+        if (HOST.dev[i].state != BD_FREE && HOST.dev[i].le && HOST.dev[i].acl == acl) {
+            if (cid == 6) { snprintf(t, sizeof t, "bt%c %u smp %02x", out ? '>' : '<', acl, n > 8 ? p[8] : 0); dbg_log(t); return; }
+            if (cid == 4 && n > 8 && (p[8] == 0x1B || p[8] == 0x1D) && !out) { if (intr_seen[acl & 15]++ >= 4) return; }
+            snprintf(t, sizeof t, "bt%c %u/le%u ", out ? '>' : '<', acl, cid);
+            trace_hex(t, p + 8, n - 8);
+            return;
+        }
+    if (cid != 1)
+        for (int i = 0; i < L2_MAX_CH; i++) {
+            struct l2_ch *c = &HOST.l2.ch[i];
+            if (c->state != L2_CLOSED && c->acl == acl && (out ? c->rcid : c->lcid) == cid) { psm = c->psm; break; }
+        }
+    if (psm == L2_PSM_HID_INTR && !out) {
+        for (int i = 0; i < BT_MAX_DEV; i++)
+            if (HOST.dev[i].state != BD_FREE && HOST.dev[i].acl == acl && (bt_manage_class(HOST.dev[i].addr) & 0x40)) return;
+        if (intr_seen[acl & 15]++ >= 8) return;
+    }
+    snprintf(t, sizeof t, "bt%c %u/%04x ", out ? '>' : '<', acl, cid == 1 ? 1 : psm);
+    trace_hex(t, p + 8, n - 8);
+}
+
 static void on_pkt(void *ctx, int type, const uint8_t *p, size_t n)
 {
     (void)ctx;
-    if (type == H4_EVT) hci_on_event(&HCI, p, n, now_us());
-    else if (type == H4_ACL && host_on) bt_host_acl(&HOST, p, n);
+    if (type == H4_EVT) {
+        trace_evt(p, n);
+        if (BT_HCITRACE && n >= 5 && p[0] == 0x03 && !p[2]) intr_seen[p[3] & 15] = 0;   // a new link
+        hci_on_event(&HCI, p, n, now_us());
+    }
+    else if (type == H4_ACL && host_on) { trace_acl(0, p, n); bt_host_acl(&HOST, p, n); }
 }
 
 // Command results: B.step_ok = 1 ok, -1 failed; B.waiting cleared.
@@ -395,6 +483,13 @@ static void s_paired(void *c, const uint8_t a[6], int ok)
 static void s_hid_up(void *c, int dev, uint16_t vid, uint16_t pid, const uint8_t *desc, size_t dlen)
 {
     (void)c;
+    if (!vid && !pid) {                                 // no Device ID record (SDP skipped): known pad names
+        struct bts_dev *sv = bts_find(&STORE, HOST.dev[dev].addr);
+        const char *nm = bt_manage_name(HOST.dev[dev].addr);
+        if ((!nm || !nm[0]) && sv) nm = sv->name;
+        if (nm && !strcmp(nm, "Pro Controller")) { vid = 0x057e; pid = 0x2009; }
+        else if (nm && !strcmp(nm, "Wireless Controller")) { vid = 0x054c; pid = 0x05c4; }
+    }
     int kind = gamepad_kind(vid, pid, 3, 0, 0), bk = 0;
     if (kind == PAD_KIND_PS4) bk = BTPAD_DS4;
     else if (kind == PAD_KIND_SWITCH) bk = BTPAD_SWITCH;
@@ -458,7 +553,9 @@ static void s_hid_input(void *c, int dev, const uint8_t *f, size_t n)
         int result=bt_hid_decode(&standard_hid[dev],f+1,n-1,keys,&mouse);
         if(result<0)return;
         if(result&1){standard_key(dev,"keyboard",key);bt_hid_boot_report(keys,boot);usbhid_bt_keyboard(dev,boot);keys[28]=usbhid_bt_keyboard_mods(dev);/* usages 224..231: a GUI tap in progress is withheld (hometap.h) */inputdev_keys(inputdev_lookup(key),keys);}
-        if(result&2){standard_key(dev,"mouse",key);inputdev_mouse(inputdev_lookup(key),mouse.dx,mouse.dy,mouse.wheel,mouse.buttons);
+        if(result&2){standard_key(dev,"mouse",key);uint32_t mid=inputdev_lookup(key);
+            inputdev_mouse_scale(mid,&mouse.dx,&mouse.dy);   // the device's pointer speed (Devices tab)
+            inputdev_mouse(mid,mouse.dx,mouse.dy,mouse.wheel,mouse.buttons);
             uint32_t changed=standard_mouse_buttons[dev]^mouse.buttons;
             for(int b=0;b<8;b++)if(changed&(1u<<b))vinput_hw_mouse(VEV_MOUSE_BUTTON,b,(mouse.buttons>>b)&1,0);
             if(mouse.dx||mouse.dy)vinput_hw_mouse(VEV_MOUSE_MOVE,0,mouse.dx,mouse.dy);
@@ -520,13 +617,100 @@ static void s_hid_down(void *c, int dev)
     blog(b, 0);
 }
 static void s_log(void *c, const char *m) { (void)c; dbg_log(m); }
-static int acl_out(void *c, const uint8_t *p, size_t n) { (void)c; return tx_put(p, n); }
-static void host_event(void *ctx, uint8_t code, const uint8_t *p, size_t n) { (void)ctx; if (host_on) bt_host_event(&HOST, code, p, n); }
+// LE bonds live in bt.json beside the Classic ones (key = LTK; never logged).
+static int s_le_key_get(void *c, const uint8_t a[6], uint8_t *at, uint8_t ltk[16], uint8_t ediv[2], uint8_t rnd[8])
+{
+    (void)c;
+    struct bts_dev *d = bts_find(&STORE, a);
+    if (!d || !d->le) return -1;
+    *at = (uint8_t)(d->le - 1); memcpy(ltk, d->key, 16); memcpy(ediv, d->ediv, 2); memcpy(rnd, d->rnd, 8);
+    return 0;
+}
+static void s_le_key_put(void *c, const uint8_t a[6], uint8_t at, const uint8_t ltk[16], const uint8_t ediv[2], const uint8_t rnd[8])
+{
+    (void)c;
+    struct bts_dev *d = bts_remember(&STORE, a, ltk, 16);
+    d->le = (uint8_t)(at + 1); memcpy(d->ediv, ediv, 2); memcpy(d->rnd, rnd, 8);
+    const char *name = bt_manage_name(a);
+    if (name && name[0]) bts_set_info(&STORE, a, name, 0, 0);
+    store_save();
+}
+static int s_le_bonded(void *c, int i, uint8_t a[6], uint8_t *at)
+{
+    (void)c;
+    for (int j = 0, k = 0; j < STORE.n; j++)
+        if (STORE.d[j].le && k++ == i) { memcpy(a, STORE.d[j].addr, 6); *at = (uint8_t)(STORE.d[j].le - 1); return 0; }
+    return -1;
+}
+static void s_le_found(void *c, const uint8_t a[6], uint8_t at, unsigned app, int hid, const char *name)
+{
+    (void)c;
+    bt_manage_found_le(a, at, app, hid, name);
+}
+static int s_random(void *c, uint8_t *p, size_t n)
+{
+    (void)c;
+    if (rng_read(p, n) == 0) return 0;
+    uint64_t x = read_cntpct() * 0x9E3779B97F4A7C15ull + (uintptr_t)p;   // generator not ready: a weak mix (just works is unauthenticated anyway)
+    for (size_t i = 0; i < n; i++) { x ^= x << 13; x ^= x >> 7; x ^= x << 17; x += read_cntpct(); p[i] = (uint8_t)(x >> 24); }
+    return 0;
+}
+static int acl_out(void *c, const uint8_t *p, size_t n)
+{
+    (void)c;
+    int r = tx_put(p, n);
+    if (!r && n > 1) trace_acl(1, p + 1, n - 1);
+    return r;
+}
+
+// ---- LE scan probe (BT_HCITRACE): which nearby devices advertise over
+// Bluetooth Low Energy (HID over GATT keyboards, remotes, Xbox pads), logged
+// once per address and again when a name or the HID service turns up.
+static struct { uint8_t a[6], bits; } le_seen[32];
+static int le_n;
+static void le_adv(const uint8_t *p, size_t n)          // LE Advertising Report, after the subevent code
+{
+    if (n < 1 || p[0] != 1) return;                     // controllers send one report per event
+    const uint8_t *r = p + 1; n--;
+    if (n < 10 || n < 10u + r[8]) return;
+    const uint8_t *a = r + 2, *d = r + 9;
+    uint8_t dl = r[8];
+    char name[25] = "";
+    unsigned app = 0;
+    int hid = 0;
+    for (size_t o = 0; o + 1 < dl; ) {
+        uint8_t l = d[o];
+        if (!l || o + 1 + l > dl) break;
+        uint8_t t = d[o + 1]; const uint8_t *v = d + o + 2; unsigned vl = l - 1u;
+        if ((t == 0x08 || t == 0x09) && !name[0]) { unsigned k = vl < sizeof name - 1 ? vl : sizeof name - 1; memcpy(name, v, k); name[k] = 0; }
+        else if (t == 0x19 && vl >= 2) app = v[0] | v[1] << 8;
+        else if (t == 0x02 || t == 0x03) for (unsigned i = 0; i + 1 < vl; i += 2) if ((v[i] | v[i + 1] << 8) == 0x1812) hid = 1;
+        o += 1u + l;
+    }
+    for (unsigned i = 0; name[i]; i++) if (name[i] < 32 || name[i] == '"') name[i] = '?';
+    int i;
+    for (i = 0; i < le_n; i++) if (!memcmp(le_seen[i].a, a, 6)) break;
+    if (i == le_n) { if (le_n == 32) le_n = i = 0; memcpy(le_seen[i].a, a, 6); le_seen[i].bits = 0x80; le_n++; }
+    uint8_t bits = (uint8_t)((name[0] ? 1 : 0) | (hid ? 2 : 0) | (app ? 4 : 0));
+    if (!(le_seen[i].bits & 0x80) && !(bits & ~le_seen[i].bits)) return;
+    le_seen[i].bits = (uint8_t)((le_seen[i].bits | bits) & 0x7F);
+    char b[96];
+    snprintf(b, sizeof b, "bt: le ..%02x:%02x t%u a%u %d app %04x%s \"%s\"", a[1], a[0], r[0], r[1],
+             (int8_t)d[dl], app, hid ? " HID" : "", name);
+    dbg_log(b);
+}
+static void host_event(void *ctx, uint8_t code, const uint8_t *p, size_t n)
+{
+    (void)ctx;
+    if (BT_HCITRACE && code == 0x3E && n > 1 && p[0] == 0x02) le_adv(p + 1, n - 1);
+    if (host_on) bt_host_event(&HOST, code, p, n);
+}
 
 static void host_start(void)
 {
     store_load();
-    static const struct bt_sink sk = { s_key_get, s_key_put, s_found, s_passkey, s_paired, s_hid_up, s_hid_input, s_hid_down, s_log, 0 };
+    static const struct bt_sink sk = { s_key_get, s_key_put, s_found, s_passkey, s_paired, s_hid_up, s_hid_input, s_hid_down, s_log, 0,
+                                       s_le_key_get, s_le_key_put, s_le_bonded, s_le_found, s_random };
     bt_host_init(&HOST, &HCI, &sk, acl_out, 0);
     HCI.io.event = host_event;
     host_on = 1;
@@ -592,6 +776,7 @@ static struct {
   uint8_t addr[6];
   char name[64];
   uint32_t cls, order;
+  uint8_t le, atype;      // found by the LE scan: its address type
 } found[BT_FOUND_MAX];
 static int found_n;
 static uint32_t found_seq;
@@ -672,11 +857,46 @@ void bt_manage_found(const uint8_t a[6], uint32_t cls, const char *name) {
     found[i].order = ++found_seq;
   }
   found[i].cls = cls;
+  found[i].le = 0;
   if (name && name[0])
     snprintf(found[i].name, sizeof found[i].name, "%s", name);
   struct bts_dev *saved = bts_find(&STORE, a);
   if (saved && name && name[0])
     snprintf(saved->name, sizeof saved->name, "%s", name);
+}
+// An LE advertiser: listed if it offers the HID service (a later scan
+// response may only bring its name). Its class of device is made up from the
+// appearance, so the list and the HID glue treat it like a Classic one.
+void bt_manage_found_le(const uint8_t a[6], uint8_t at, unsigned app, int hid, const char *name) {
+  int i;
+  for (i = 0; i < found_n; i++)
+    if (!memcmp(found[i].addr, a, 6))
+      break;
+  if (i == found_n) {
+    if (!hid || found_n == BT_FOUND_MAX)
+      return;
+    found_n++;
+    memcpy(found[i].addr, a, 6);
+    found[i].name[0] = 0;
+    found[i].order = ++found_seq;
+    found[i].cls = 0;
+  } else if (!found[i].le)
+    return;  // the inquiry found this address: it stays a Classic row
+  found[i].le = 1;
+  found[i].atype = at;
+  if (app)
+    found[i].cls = app == 0x03C1 ? 0x002540 : app == 0x03C2 ? 0x002580 : (app == 0x03C3 || app == 0x03C4) ? 0x002508 : 0x0025C0;
+  else if (!found[i].cls)
+    found[i].cls = 0x0025C0;   // HID, kind unknown: keyboard + pointer
+  if (name && name[0])
+    snprintf(found[i].name, sizeof found[i].name, "%s", name);
+}
+static int le_of(const uint8_t a[6], uint8_t *at) {
+  for (int i = 0; i < found_n; i++)
+    if (!memcmp(found[i].addr, a, 6) && found[i].le) { *at = found[i].atype; return 1; }
+  struct bts_dev *d = bts_find(&STORE, a);
+  if (d && d->le) { *at = (uint8_t)(d->le - 1); return 1; }
+  return 0;
 }
 static int management_row(struct bt_device_info *out, int n, int max,
                           const uint8_t a[6]) {
@@ -864,7 +1084,8 @@ void bt_manage_tick(void) {
     pairing_until = now_us() + 60000000;
     fail_clear(a); // a new attempt: the old failure is history
     fail_seen = HOST.fail_serial;
-    int dev = bt_host_connect(&HOST, a);
+    uint8_t at = 0;
+    int dev = le_of(a, &at) ? bt_host_connect_le(&HOST, a, at) : bt_host_connect(&HOST, a);
     if (dev < 0) {
       fail_set(a, BT_FAIL_START, 0);
       management_notice("Couldn't connect. Select the device to see why");
@@ -891,6 +1112,7 @@ void bt_manage_tick(void) {
       }
   }
   if (op == BT_DEVICE_FORGET && bts_forget(&STORE, a) == 0) {
+    bt_host_le_bonds_changed(&HOST);
     uint8_t request[7];
     memcpy(request, a, 6);
     request[6] = 0;

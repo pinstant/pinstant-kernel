@@ -145,6 +145,8 @@ int sysui_theme_info(struct guest_theme *t)
 #include "gamepad.h"
 #include "sysui_int.h"
 WREF int gamepad_state(int slot, struct pad_state *out);
+WREF int gamepad_swapped(int slot);
+WREF int gamepad_last_swapped(void);
 // The dashboard's rule (its main.c style_kind): PlayStation and Switch pads
 // have their own glyphs, every other pad (Xbox, generic HID) the Xbox set.
 static int style_kind(int kind)
@@ -158,7 +160,7 @@ WREF const unsigned char *kbd_report(void);
 // (input_last_device, which also covers the game that was running), then,
 // polled every frame the panel is open, the moment the other device is used
 // (a key or button going down, the left stick past 20000; Guide doesn't count).
-static int in_style = -1, seen_dev = -1, seen_kind, stick_held[PAD_MAX];
+static int in_style = -1, in_swap, seen_dev = -1, seen_kind, stick_held[PAD_MAX];
 static struct su_follow follow;
 int sysui_input_pad(void)
 {
@@ -166,20 +168,20 @@ int sysui_input_pad(void)
     if (dev != seen_dev || kind != seen_kind) {
         seen_dev = dev; seen_kind = kind;
         follow.pad = dev != 0;
-        if (dev && kind) in_style = style_kind(kind);
+        if (dev && kind) { in_style = style_kind(kind); in_swap = gamepad_last_swapped ? gamepad_last_swapped() : 0; }
     }
     const unsigned char *r = kbd_report ? kbd_report() : 0;
-    int kb_any = r && (r[0] || r[2]), pad_any = 0, sty = in_style;
+    int kb_any = r && (r[0] || r[2]), pad_any = 0, sty = in_style, swp = in_swap;
     struct pad_state ps;
     for (int i = 0; gamepad_state && i < PAD_MAX; i++) {
         if (gamepad_state(i, &ps)) { stick_held[i] = 0; continue; }
         // a stick that trembles near the threshold is one push, not many (su_stick_pushed)
         if (su_stick_pushed(&stick_held[i], ps.axis[PAD_AX_LX], ps.axis[PAD_AX_LY]) || (ps.buttons & ~(1u << PAD_GUIDE))) {
-            pad_any = 1; sty = style_kind(ps.kind);
+            pad_any = 1; sty = style_kind(ps.kind); swp = gamepad_swapped ? gamepad_swapped(i) : 0;
         }
     }
     int was = follow.pad_was;
-    if (su_follow_input(&follow, kb_any, pad_any) && pad_any && !was) in_style = sty;
+    if (su_follow_input(&follow, kb_any, pad_any) && pad_any && !was) { in_style = sty; in_swap = swp; }
     return follow.pad;
 }
 // The family of the pad used last; before any pad has been, the first connected one.
@@ -190,4 +192,12 @@ int sysui_pad_style(void)
     for (int i = 0; gamepad_state && i < PAD_MAX; i++)
         if (!gamepad_state(i, &ps)) return style_kind(ps.kind);
     return SYSUI_PAD_XBOX;
+}
+int sysui_pad_swapped(void)
+{
+    if (in_style >= 0) return in_swap;
+    struct pad_state ps;
+    for (int i = 0; gamepad_state && i < PAD_MAX; i++)
+        if (!gamepad_state(i, &ps)) return gamepad_swapped ? gamepad_swapped(i) : 0;
+    return 0;
 }

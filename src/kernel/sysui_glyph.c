@@ -295,6 +295,7 @@ static float pad_glyph(struct surf *s, float x, float cy, int b, int sty, int dr
         }
         return 34;
     }
+    if (b < PB_BUMPERS && sysui_pad_swapped && sysui_pad_swapped()) b ^= 1;   // Nintendo layout: A is the east button
     if (sty == SYSUI_PAD_PLAYSTATION) {
         if (draw) {
             float cx = x + 17;

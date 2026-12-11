@@ -28,6 +28,7 @@ static int native_ui_foreground(struct prog*p){return foreground&&p==caller;}
 static int prog_range_ok(struct prog*p,const void*m,uint64_t n){return p==caller&&m==owner_mem&&n<=(uint64_t)owner_bytes;}
 static int loader_overlay_active(void){return open;}
 static int context_tab_live(struct prog*p){return live&&p==&a;}
+static int engset_live_owner(struct prog*p){(void)p;return 0;}
 static int context_tab_publish(struct prog*p,const struct pin_context_tab*q){assert(p==&a&&q!=owner_mem&&q->size==sizeof *q);publishes++;return 0;}
 static int context_tab_take(struct prog*p,struct pin_context_event*q){assert(p==&a&&q!=owner_mem&&q->size==sizeof *q);takes++;q->id=5;q->value=1;return 1;}
 static int context_tab_clear(struct prog*p){assert(p==&a);clears++;return 0;}

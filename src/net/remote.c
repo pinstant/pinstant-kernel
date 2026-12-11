@@ -74,6 +74,8 @@
 
 // ------------------------------------------------------- system drive --
 #include "../kernel/sysdrive.h"
+#include "../kernel/bt_manage.h"            // /v1/debug/bt
+#include "../kernel/bt/bt_store.h"
 #include "../kernel/sysboot.h"
 #include "../kernel/bootimg.h"
 #include "../kernel/scrsave.h"                // agent F: a remote launch wakes the screensaver
@@ -1693,7 +1695,7 @@ static void h_debug_navigate(struct rconn *c)
     int kind=debug_target(cmd.target,&page,&needs_id),id=debug_string(c->jbody,t,n,"id",cmd.id,sizeof cmd.id);
     if(!kind||id<0||(needs_id?(id!=1||!debug_id_ok(cmd.id)):id!=0)){reply_err(c,400,"invalid navigation target or app ID");return;}
     if(kind==2){
-        if(page<0)sysui_overlay_close();else sysui_overlay_open(page);
+        if(page<0)sysui_overlay_close();else sysui_overlay_open_remote(page);   // no key opened it: the next remote key is a press
         reply(c,200,"application/json","{\"ok\":true,\"accepted\":true,\"serial\":0}\n");return;
     }
     int front=loader_front(0),saver=front==SLOT_SAVER && scrsave_running();
@@ -2062,6 +2064,43 @@ static void h_udpsink(struct rconn *c)
 
 static int is(struct rconn *c, const char *m, const char *p) { return !strcmp(c->method, m) && !strcmp(c->path, p); }
 
+// Developer Bluetooth control (paired tokens only): GET lists what the
+// Devices tab shows; POST ?scan=1 | ?connect= | ?disconnect= | ?forget=
+// aa:bb:cc:dd:ee:ff queues the same actions. Never link keys.
+static void h_bt(struct rconn *c)
+{
+    char v[24];
+    if (!strcmp(c->method, "POST")) {
+        uint8_t a[6];
+        int r = -1;
+        if (!qparam(c->query, "scan", v, sizeof v)) r = bt_devices_scan();
+        else if (!qparam(c->query, "connect", v, sizeof v)) r = bts_addr_parse(v, a) ? -1 : bt_device_action(a, BT_DEVICE_CONNECT);
+        else if (!qparam(c->query, "disconnect", v, sizeof v)) r = bts_addr_parse(v, a) ? -1 : bt_device_action(a, BT_DEVICE_DISCONNECT);
+        else if (!qparam(c->query, "forget", v, sizeof v)) r = bts_addr_parse(v, a) ? -1 : bt_device_action(a, BT_DEVICE_FORGET);
+        if (r < 0) { reply_err(c, 400, "bluetooth action refused (not up, bad address or queue full)"); return; }
+    } else if (strcmp(c->method, "GET")) { reply_err(c, 405, "GET or POST"); return; }
+    static struct bt_device_info d[32];
+    static char b[8192];
+    int n = bt_devices(d, 32);
+    char note[96];
+    bt_devices_notice(note, sizeof note);
+    for (char *q = note; *q; q++) if (*q == '"' || *q == '\\' || *q < 32) *q = '?';
+    int o = snprintf(b, sizeof b, "{\"ok\":true,\"scanning\":%d,\"notice\":\"%s\",\"devices\":[", bt_devices_scanning(), note);
+    for (int i = 0; i < n && o < (int)sizeof b - 300; i++) {
+        char addr[18], name[64];
+        bts_addr_str(d[i].addr, addr);
+        snprintf(name, sizeof name, "%s", d[i].name);
+        for (char *q = name; *q; q++) if (*q == '"' || *q == '\\' || *q < 32) *q = '?';
+        o += snprintf(b + o, sizeof b - (size_t)o,
+                      "%s{\"addr\":\"%s\",\"name\":\"%s\",\"state\":%d,\"connected\":%d,\"paired\":%d,"
+                      "\"supported\":%d,\"failed\":%d,\"fail_stage\":%u,\"fail_code\":%u,\"found\":%u}",
+                      i ? "," : "", addr, name, d[i].state, d[i].connected, d[i].paired, d[i].supported,
+                      d[i].failed, d[i].fail_stage, d[i].fail_code, (unsigned)d[i].found_order);
+    }
+    snprintf(b + o, sizeof b - (size_t)o, "]}\n");
+    reply(c, 200, "application/json", b);
+}
+
 // Called when the head is complete. Either answers now, or sets up a body
 // sink (JSON collected into jbody, or a file).
 static void dispatch_head(struct rconn *c)
@@ -2219,6 +2258,7 @@ static void dispatch(struct rconn *c)
     else if (is(c, "POST", "/v1/input/mouse")) h_mouse(c);
     else if (is(c, "POST", "/v1/reboot")) h_reboot(c);
     else if (!strcmp(c->path, "/v1/debug/udpsink")) h_udpsink(c);
+    else if (!strcmp(c->path, "/v1/debug/bt")) h_bt(c);
     else if (is(c, "GET", "/v1/tokens")) h_tokens(c);
     else if (!strcmp(c->method, "DELETE") && !strncmp(c->path, "/v1/tokens/", 11)) {
         if (remote_revoke(c->path + 11)) reply_err(c, 404, "no such token"); else reply_ok(c);

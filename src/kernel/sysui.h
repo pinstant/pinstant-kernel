@@ -18,7 +18,8 @@ enum { SYSUI_PAGE_HOME = 0, SYSUI_PAGE_WIFI = 1,
        SYSUI_PAGE_SETTINGS = 6 };              // kernel-internal (debug navigation); sys_open_page takes 0 and 1 only
 
 // What the program underneath allows (sysui_open's caps).
-enum { SYSUI_CAN_QUIT = 1, SYSUI_CAN_SUSPEND = 2, SYSUI_CAN_DASHBOARD = 4 };
+enum { SYSUI_CAN_QUIT = 1, SYSUI_CAN_SUSPEND = 2, SYSUI_CAN_DASHBOARD = 4,
+       SYSUI_CAN_ENGSET = 8 };                  // its engine declares settings: Game > Engine settings
 
 // Actions for the caller (sysui_frame's return value).
 enum { SYSUI_ACT_NONE = 0, SYSUI_ACT_CLOSED, SYSUI_ACT_QUIT, SYSUI_ACT_SUSPEND, SYSUI_ACT_DASHBOARD, SYSUI_ACT_MICRO,
@@ -29,6 +30,11 @@ const char *sysui_micro_requested(void);
 
 // Open the panel at `page`; title = what is running ("" for none).
 void sysui_open(int page, const char *title, unsigned caps);
+// The same, opened without a key press (a remote request, pinctl ui
+// overlay.*): keys_down (kbd_poll() mask) are the keys held when it came; they
+// stay ignored until released, and any other key down at the first frame is
+// a press. sysui_open instead waits for a full release (the opening press).
+void sysui_open_unpressed(int page, const char *title, unsigned caps, unsigned keys_down);
 void sysui_close(void);
 int  sysui_active(void);
 
@@ -75,10 +81,17 @@ int  sysui_theme_info(struct guest_theme *t);
 // Which bumper names to show: the first connected pad's family.
 enum { SYSUI_PAD_XBOX = 0, SYSUI_PAD_PLAYSTATION, SYSUI_PAD_NINTENDO };
 int  sysui_pad_style(void);                 // the pad used last (else the first connected)
+// That pad has the Nintendo button layout on (Devices tab): its A is on the
+// right, so the confirm glyph is the east button. Weak: 0 where not linked.
+int  sysui_pad_swapped(void) __attribute__((weak));
 int  sysui_input_pad(void);                 // 1 = a pad was used last, 0 = a keyboard
 
 // Open a page / close the overlay. Host fixtures provide the HVS/loader adapter.
 void sysui_overlay_open(int page);
+// Opened by a remote request (remote.c h_debug_navigate): sysui_open_unpressed
+// with the keys held now, so a remote key sent next is not taken for the
+// opening press.
+void sysui_overlay_open_remote(int page);
 void sysui_overlay_close(void);
 #ifndef HOST
 // Kernel glue (loader.c, abi.c, kernel.c call these; PLATFORM_PLAN.md 6c).

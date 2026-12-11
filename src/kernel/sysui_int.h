@@ -33,6 +33,7 @@ struct su_page {
 
 extern const struct su_page su_page_home, su_page_wifi, su_page_country, su_page_text, su_page_netopt;
 extern const struct su_page su_page_quit, su_page_power;   // sysui_power.c
+extern const struct su_page su_page_engset;                // sysui_engset.c: the engine's settings
 
 void su_push(const struct su_page *p);
 void su_pop(void);                           // the last pop closes the panel

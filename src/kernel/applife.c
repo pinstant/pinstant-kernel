@@ -55,6 +55,10 @@ int applife_suspend_list(struct applife_susp *items, int n, const char *ram_key,
         items[k].in_ram = 1;
         items[k].valid = 1;                           // it continues from RAM whatever its card copy says
         items[k].reason = 0;
+        // Its card entry's flag compares the saves with that older snapshot
+        // (the one it was resumed from; games write settings as they stop):
+        // the RAM copy is the newest state, nothing to ask about.
+        items[k].saves_changed = 0;
     }
     for (int i = 1; i < n; i++) {                     // RAM first, then newest first (stable)
         struct applife_susp t = items[i];

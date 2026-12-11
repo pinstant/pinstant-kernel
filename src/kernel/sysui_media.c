@@ -213,7 +213,8 @@ static void shortcut_text(char *o, size_t n)
     int st = sysui_pad_style();
     const char *rb = st == SYSUI_PAD_PLAYSTATION ? "R1" : st == SYSUI_PAD_NINTENDO ? "R" : "RB";
     const char *lb = st == SYSUI_PAD_PLAYSTATION ? "L1" : st == SYSUI_PAD_NINTENDO ? "L" : "LB";
-    const char *a = st == SYSUI_PAD_PLAYSTATION ? "Cross" : st == SYSUI_PAD_NINTENDO ? "B" : "A";   // the bottom face button
+    int sw = sysui_pad_swapped && sysui_pad_swapped();   // the button that acts as A (Devices tab layout)
+    const char *a = st == SYSUI_PAD_PLAYSTATION ? (sw ? "Circle" : "Cross") : st == SYSUI_PAD_NINTENDO ? (sw ? "A" : "B") : (sw ? "B" : "A");
     const char *tr = st == SYSUI_PAD_PLAYSTATION ? "L2 / R2" : st == SYSUI_PAD_NINTENDO ? "ZL / ZR" : "LT / RT";
     snprintf(o, n, "Without opening this: hold Start + Select, then %s next, %s previous, %s play / pause, %s volume",
              rb, lb, a, tr);

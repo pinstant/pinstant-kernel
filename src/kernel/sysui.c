@@ -8,6 +8,7 @@
 #include "inputdev.h"
 #include "guest.h"
 #include "context_tab.h"
+#include "engset.h"
 #ifndef HOST
 #include "dbg.h"
 #endif
@@ -132,13 +133,19 @@ void sysui_open(int page, const char *title, unsigned caps)
     else home_tab_direct(page);
 }
 
+static unsigned nav_from_keys(unsigned keys);
+void sysui_open_unpressed(int page, const char *title, unsigned caps, unsigned keys_down)
+{
+    sysui_open(page, title, caps);
+    held = nav_from_keys(keys_down);         // (nav_edges: only these wait for their release)
+    next_rep = (long)(~0UL >> 1);                     // a direction held since before does not repeat
+}
+
 void sysui_close(void) { su_text_abort(); panel_clear(); inputdev_clear_taps(); open_ = 0; depth = 0; }
 int  sysui_active(void) { return open_; }
+int  sysui_engset_open(void) { return open_ && depth > 0 && stack[depth - 1] == &su_page_engset; }
 
 // ---- input ------------------------------------------------------------------
-// US layout, HID usages 0x04..0x38 -> ASCII (unshifted / shifted).
-static const char hid_lo[] = "abcdefghijklmnopqrstuvwxyz1234567890\r\x1b\b\t -=[]\\#;'`,./";
-static const char hid_hi[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ!@#$%^&*()\r\x1b\b\t _+{}|~:\"~<>?";
 
 static int was_down(unsigned char u)
 {
@@ -151,14 +158,15 @@ static int typed_char(const unsigned char *hid)
 {
     if (!hid) return 0;
     int ch = 0;
-    int shift = (hid[0] & 0x22) != 0;
+    // the layout of the keyboard typed on last (Devices tab; UK by default)
+    int layout = inputdev_text_layout();
     for (int i = 2; i < 8 && !ch; i++) {
         unsigned char u = hid[i];
-        if (u < 0x04 || u > 0x38 || was_down(u)) continue;
-        char c = (shift ? hid_hi : hid_lo)[u - 0x04];
+        if (u < 0x04 || was_down(u)) continue;
+        int c = keylayout_char(layout, u, hid[0]);
         if (c == '\b') ch = SU_CH_BS;
         else if (c == '\r') ch = SU_CH_ENTER;
-        else if (c >= 32 && c < 127 && u != 0x32) ch = c;   // 0x32 = non-US '#'
+        else if (c >= 32 && c < 127) ch = c;
     }
     return ch;
 }
@@ -304,7 +312,7 @@ enum { TAB_GAME, TAB_CONTEXT, TAB_APPS, TAB_STATUS, TAB_DEVICES, TAB_SETTINGS, T
 static const char *const tab_name[TAB_N] = { "Game", "", "Apps", "Status", "Devices", "Settings" };
 static int tab;                                  // the open tab; kept while the same program runs
 static char tab_title[sizeof title_];
-enum { H_DASH, H_WIFI, H_SUSPEND, H_QUIT, H_POWER, H_MEDIA0, H_MEDIA1, H_APP0 = 100, H_CONTEXT0 = 200, H_SETTING0 = 300 };
+enum { H_DASH, H_WIFI, H_SUSPEND, H_QUIT, H_POWER, H_ENGSET, H_MEDIA0, H_MEDIA1, H_APP0 = 100, H_CONTEXT0 = 200, H_SETTING0 = 300 };
 #define HOME_APPS 32
 static struct guest_micro_info home_apps[HOME_APPS];
 static int home_app_n, home_app_top;
@@ -358,6 +366,7 @@ static void home_items(void)
     h_n = 0;
     if (tab == TAB_GAME) {
         if (caps_ & SYSUI_CAN_DASHBOARD) h_ids[h_n++] = H_DASH;
+        if (caps_ & SYSUI_CAN_ENGSET) h_ids[h_n++] = H_ENGSET;   // the engine declares settings (sysui_engset.c)
         if (caps_ & SYSUI_CAN_QUIT) h_ids[h_n++] = H_QUIT;
         h_ids[h_n++] = H_POWER;                      // always, also with no game running
     } else if(tab==TAB_CONTEXT) {
@@ -437,7 +446,8 @@ static void home_input(unsigned nav, int ch)
     // in memory, not written to the card, and the dashboard starts).
     if ((nav & SU_NORTH) && (caps_ & SYSUI_CAN_DASHBOARD)) { su_action(SYSUI_ACT_DASHBOARD); return; }
     if (media_focus() >= 0) nav = su_media_input(media_focus(), nav, now);   // Left / Right / A act on the card
-    unsigned prev=SU_TAB_PREV|(tab==TAB_DEVICES?0:SU_LEFT),next=SU_TAB_NEXT|(tab==TAB_DEVICES?0:SU_RIGHT);
+    // Left / Right change tabs on every tab, Devices too (its settings are on the device's own page)
+    unsigned prev=SU_TAB_PREV|SU_LEFT,next=SU_TAB_NEXT|SU_RIGHT;
     int dt = (nav & prev ? -1 : 0) + (nav & next ? 1 : 0);
     if (dt) {                                    // a new tab: its first row, or the same Now Playing stop
         int mf = media_focus();
@@ -449,7 +459,7 @@ static void home_input(unsigned nav, int ch)
         su_dirty();
     }
     home_items();
-    if(tab==TAB_DEVICES){su_devices_input(nav&~(SU_TAB_PREV|SU_TAB_NEXT));return;}
+    if(tab==TAB_DEVICES){if(!dt)su_devices_input(nav&~(SU_TAB_PREV|SU_TAB_NEXT|SU_LEFT|SU_RIGHT));return;}
     int before=h_focus;
     su_list_nav(nav, &h_focus, h_n);
     if(tab==TAB_CONTEXT) {
@@ -497,6 +507,7 @@ static void home_input(unsigned nav, int ch)
     case H_WIFI: su_push(&su_page_wifi); break;
     case H_SUSPEND: su_action(SYSUI_ACT_SUSPEND); break;
     case H_QUIT: su_push(&su_page_quit); break;
+    case H_ENGSET: su_push(&su_page_engset); break;
     case H_POWER: su_push(&su_page_power); break;     // asks first: it deletes the resume point
     }
 }
@@ -814,6 +825,7 @@ static void home_draw(struct surf *s, long t)
             int f = i == h_focus;
             switch (h_ids[i]) {
             case H_DASH: y = su_row(s, y, "Dashboard", "Hold Home", f, 0); break;
+            case H_ENGSET: y = su_row(s, y, "Engine settings", 0, f, 1); break;
             case H_QUIT: y = su_row(s, y, "Quit game", 0, f, 0); break;
             case H_POWER: y = su_row(s, y, "Shut down", 0, f, 1); break;
             }
@@ -890,7 +902,7 @@ static void home_draw(struct surf *s, long t)
         y = su_row(s, y, "Wi-Fi", wv, h_focus == 0, 1);
         status_block(s, y + 8, bottom);
     }
-    if(tab==TAB_DEVICES)su_hints(s,"[A|Enter] Actions [<>|<>] Player [LR|Q E] Tabs");
+    if(tab==TAB_DEVICES)su_hints(s,"[A|Enter] Settings [LR|Q E] Tabs");
     else if (media_focus() >= 0) su_hints(s, su_media_hints(media_focus()));
     else if(tab==TAB_CONTEXT)su_hints(s,"[A|Enter] Select [B|Esc] Close [LR|Q E] Tabs");
     else if(tab==TAB_SETTINGS)su_hints(s,"[A|Enter] Change [B|Esc] Close [LR|Q E] Tabs");
@@ -991,6 +1003,13 @@ void sysui_overlay_open(int page)
 // A text field of the panel has the keyboard: the editing Home key is a
 // typing key there, not the console's Home (homekey.c).
 int sysui_text_entry(void) { return open_ && depth > 0 && stack[depth - 1]->takes_text; }
+
+void sysui_overlay_open_remote(int page)
+{
+    int was = open_;
+    sysui_open_unpressed(page, sysui_program_title(), sysui_program_caps(), kbd_held());
+    if (!was) sysui_on_change(1);
+}
 
 void sysui_overlay_close(void)
 {

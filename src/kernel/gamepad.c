@@ -13,6 +13,7 @@
 #else
 #define inputdev_pad(...) ((void)0)
 #define inputdev_pad_gone(...) ((void)0)
+#define inputdev_pad_swap(...) 0
 #endif
 #include "kbd.h"
 #include "usbhid.h"           // input_note_physical (agent E)
@@ -33,10 +34,11 @@ struct pad {
     int stick_ok;                      // left stick seen centred since attach
     unsigned stick_keys;               // arrows the stick holds (hysteresis)
     unsigned trig_keys;                // K_PAGE_* the triggers hold (hysteresis)
+    int swap;                          // Nintendo button layout: A/B and X/Y swapped
 };
 static struct pad pads[PAD_MAX];
 static void commit(int slot, struct pad_state *sp);
-static int guide_count;
+static int guide_count, last_swap;
 
 // ------------------------------------------------------------- events ----
 #define EVQ 256
@@ -413,12 +415,20 @@ static int dec_generic(struct pad *p, const uint8_t *d, unsigned n, struct pad_s
 }
 
 extern void input_note_pad(int pad_kind) __attribute__((weak));   // usbhid.c; a host test may provide its own
+static uint32_t swap_face(uint32_t b)
+{
+    uint32_t m = B(PAD_A) | B(PAD_B) | B(PAD_X) | B(PAD_Y);
+    return (b & ~m) | ((b & B(PAD_A)) ? B(PAD_B) : 0) | ((b & B(PAD_B)) ? B(PAD_A) : 0)
+         | ((b & B(PAD_X)) ? B(PAD_Y) : 0) | ((b & B(PAD_Y)) ? B(PAD_X) : 0);
+}
 void gamepad_report(int slot, const uint8_t *d, unsigned n)
 {
     USB_GUARD;
     if (slot < 0 || slot >= PAD_MAX || !pads[slot].kind || pads[slot].muted) return;
     struct pad *p = &pads[slot];
     struct pad_state s = p->st;
+    // decoders that keep some bits (GIP's Guide report) start from the pad's own order
+    if (p->swap) s.buttons = swap_face(s.buttons);
     int ok = 0;
     switch (p->kind) {
     case PAD_KIND_XBOX360: ok = dec_360(p, d, n, &s); break;
@@ -429,6 +439,10 @@ void gamepad_report(int slot, const uint8_t *d, unsigned n)
     default:               ok = dec_generic(p, d, n, &s); break;
     }
     if (!ok) return;
+    // The device's button layout (Devices tab): Nintendo puts A on the right.
+    // Every consumer (apps, the overlay, player routing) sees the swapped bits.
+    p->swap = inputdev_pad_swap(slot, p->kind);
+    if (p->swap) s.buttons = swap_face(s.buttons);
     // (agent E) a real pad (USB or Bluetooth; virtual pads don't come here) was
     // used: a new press, or a stick crossing the deadzone (noise never does)
     int used = (s.buttons & ~p->st.buttons) != 0;
@@ -442,6 +456,7 @@ void gamepad_report(int slot, const uint8_t *d, unsigned n)
     // The device used last, for button hints (input_last_device). Here, on
     // the one path every real pad's reports take, so a Bluetooth pad counts
     // exactly as a USB one does.
+    if (used) last_swap = p->swap;
     if (used && input_note_pad) input_note_pad(p->kind);
     commit(slot, &s);
 #ifndef HOST
@@ -750,3 +765,7 @@ int gamepad_set_active(int slot,int on)
 #endif
     return 0;
 }
+
+// The button layout a pad's hints should show (sysui_glyph): swapped A/B, X/Y.
+int gamepad_swapped(int slot) { USB_GUARD; return slot >= 0 && slot < PAD_MAX && pads[slot].kind && pads[slot].swap; }
+int gamepad_last_swapped(void) { USB_GUARD; return last_swap; }
