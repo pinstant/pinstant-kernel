@@ -1,0 +1,99 @@
+Proposal (agent F, for agent E): virtual input devices, docs/virtual-input.md.
+Append-only, on top of docs/modal-apps-abi.patch (rc8 entries 98..103), so
+these are table entries 104..107. The kernel already serves them at those
+positions (src/kernel/bgsched.h EXT_VIN_*; guests and background instances
+today, the main table once this is merged), and the SDK's
+include/pinstant/pin_vinput.h calls them by position until this lands.
+
+--- a/include/pinstant/pin_abi.h
++++ b/include/pinstant/pin_abi.h
+@@ input events @@
+ #define PIN_EV_MOUSE_MOVE  5      /* (later) value = dx, value2 = dy */
+ #define PIN_EV_MOUSE_BUTTON 6     /* (later) */
++#define PIN_EV_MOUSE_WHEEL 7      /* value = vertical clicks (+ = away from the player), value2 = horizontal.
++                                     Mouse events: device = 0x80 (virtual mice) until real mice have ids */
+@@ PIN_EV_DEVICE_ADDED @@
+-#define PIN_EV_DEVICE_ADDED   16  /* device = id (pads: slot + 1, code = PIN_PAD_KIND_*) */
++#define PIN_EV_DEVICE_ADDED   16  /* device = id (pads: slot + 1, code = PIN_PAD_KIND_*),
++                                     value = PIN_DEV_SOURCE_* (most games ignore it) */
++#define PIN_DEV_SOURCE_USB       0
++#define PIN_DEV_SOURCE_VIRTUAL   1  /* created by a program with "input.inject" (streaming, remote play) */
++#define PIN_DEV_SOURCE_BLUETOOTH 2
+@@ struct pin_pad_state @@
+     uint16_t kind;               /* PIN_PAD_KIND_*, 0 = no pad in this slot */
+     uint16_t vid, pid;           /* USB ids */
+-    uint16_t _pad[5];             /* zero; 32 bytes in all */
++    uint16_t source;             /* PIN_DEV_SOURCE_* (kernel: gamepad_source(slot)) */
++    uint16_t _pad[4];             /* zero; 32 bytes in all */
+ };
+@@ permissions @@
+ #define PIN_PERM_SYSTEM      (1ull << 4)   /* "system": settings, reboot, time_set_utc, PIN_ROOT_SYSTEM, remote_* */
++#define PIN_PERM_INPUT_INJECT (1ull << 5)  /* "input.inject": vinput_* (virtual keyboards, mice, pads).
++                                              Store admin approval only; never for games */
+@@ new section, after the pads @@
++/* ------------------------------------------------------------ virtual input
++ * A program with "input.inject" creates a keyboard, mouse or gamepad and
++ * pushes events into it; the console treats it like a USB device (events,
++ * held keys, Home / Guide, button hints, the screensaver). The player sees
++ * an indicator and can revoke it. Everything is released when the owner
++ * exits, crashes or is suspended. docs: Pi400ConsoleProject docs/virtual-input.md */
++#define PIN_VDEV_KEYBOARD 1
++#define PIN_VDEV_MOUSE    2
++#define PIN_VDEV_PAD      3
++struct pin_vdev_desc {
++    uint32_t size;          /* sizeof(struct pin_vdev_desc) */
++    uint32_t type;          /* PIN_VDEV_* */
++    uint32_t pad_kind;      /* pads: PIN_PAD_KIND_* (button hints follow it); 0 = Xbox One */
++    int32_t  player;        /* pads: slot 0..3 wanted, -1 = first free */
++    const char *name;       /* shown in the indicator, up to 31 bytes */
++};
++#define PIN_VEV_KEY          1   /* code = HID usage (modifiers 0xE0..0xE7 too), value = 1 down / 0 up */
++#define PIN_VEV_MOUSE_MOVE   2   /* value = dx, value2 = dy */
++#define PIN_VEV_MOUSE_BUTTON 3   /* code = 0 left, 1 right, 2 middle; value = down */
++#define PIN_VEV_MOUSE_WHEEL  4   /* value = vertical clicks, value2 = horizontal */
++#define PIN_VEV_PAD_BUTTON   5   /* code = PIN_PAD_* (GUIDE works as Home), value = down */
++#define PIN_VEV_PAD_AXIS     6   /* code = PIN_PAD_AXIS_*: sticks -32768..32767, triggers 0..32767 */
++struct pin_vev { uint16_t type, code; int32_t value, value2; };
++PIN_ABI_ASSERT_SIZE(struct pin_vev, 12);
+@@ struct pin_abi, after route_take (rc8, entry 103) @@
++    /* --- virtual input (entries 104..107) --- */
++    int     (*vinput_create)(const struct pin_vdev_desc *d);          /* handle > 0; PIN_E_ACCES (no "input.inject",
++                                                                         or revoked by the player), PIN_E_BUSY
++                                                                         (4 per program, 8 in all, pad slot taken),
++                                                                         PIN_E_INVAL */
++    int     (*vinput_push)(int h, const struct pin_vev *ev, uint32_t n); /* in order, applied together; returns how
++                                                                         many were applied (1000/s per device after
++                                                                         a burst of 256, the rest dropped) */
++    int     (*vinput_release)(int h);                                 /* everything held goes up */
++    int     (*vinput_destroy)(int h);                                 /* release, then remove */
+
+Kernel side for E (main table in abi.c):
+    .vinput_create = (void *)vinput_abi_create, .vinput_push = (void *)vinput_abi_push,
+    .vinput_release = vinput_abi_release, .vinput_destroy = vinput_abi_destroy   (src/kernel/vinput.h)
+  a_input_pad: out->source = gamepad_source(slot) (0 for an empty slot).
+  sysboot.c perm_bit: { "input.inject", PIN_PERM_INPUT_INJECT } (games.c already parses it).
+
+Rust mirror (pinstant-sys / pinstant), proposed:
+
+    // pinstant-sys
+    pub const PIN_VDEV_KEYBOARD: u32 = 1; pub const PIN_VDEV_MOUSE: u32 = 2; pub const PIN_VDEV_PAD: u32 = 3;
+    #[repr(C)] pub struct pin_vdev_desc { pub size: u32, pub type_: u32, pub pad_kind: u32,
+                                          pub player: i32, pub name: *const c_char }
+    #[repr(C)] #[derive(Clone, Copy)] pub struct pin_vev { pub type_: u16, pub code: u16, pub value: i32, pub value2: i32 }
+    // in struct pin_abi, after route_take:
+    pub vinput_create: Option<unsafe extern "C" fn(*const pin_vdev_desc) -> c_int>,
+    pub vinput_push: Option<unsafe extern "C" fn(c_int, *const pin_vev, u32) -> c_int>,
+    pub vinput_release: Option<unsafe extern "C" fn(c_int) -> c_int>,
+    pub vinput_destroy: Option<unsafe extern "C" fn(c_int) -> c_int>,
+
+    // pinstant: a safe owner that releases and destroys on drop
+    pub enum VirtualKind { Keyboard, Mouse, Pad { kind: PadKind, player: Option<u8> } }
+    pub struct VirtualDevice(i32);
+    impl VirtualDevice {
+        pub fn new(kind: VirtualKind, name: &CStr) -> Result<Self, Error>;
+        pub fn push(&self, ev: &[pin_vev]) -> Result<usize, Error>;
+        pub fn key(&self, usage: u16, down: bool) -> Result<(), Error>;
+        pub fn pad(&self, buttons: u32, axes: [i16; 6]) -> Result<(), Error>;   // whole state, one push
+        pub fn release(&self) -> Result<(), Error>;
+    }
+    impl Drop for VirtualDevice { fn drop(&mut self) { /* vinput_destroy */ } }

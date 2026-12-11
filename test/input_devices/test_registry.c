@@ -1,0 +1,101 @@
+#include "gamepad.h"
+#include "inputdev.h"
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+void input_note_physical(void) {}
+int main(void) {
+  int16_t axis[6] = {0};
+  struct input_player_state p;
+  struct input_device d;
+  int slots[8];
+  uint32_t ids[8];
+  for (int i = 0; i < 8; i++) {
+    slots[i] = gamepad_attach_virtual(PAD_KIND_PS4, i);
+    assert(slots[i] == i);
+    char key[32];
+    snprintf(key, sizeof key, "controller:%d", i);
+    ids[i] = inputdev_pad_bind(i, key, IDEV_VIRTUAL, 1, 2, key);
+    assert(ids[i]);
+  }
+  assert(gamepad_count() == 8 && gamepad_attach_virtual(PAD_KIND_PS4, -1) < 0);
+  for (int i = 0; i < 8; i++) {
+    axis[0] = 1000 + i;
+    assert(!gamepad_set_state(i, 1u << i, axis));
+    assert(!inputdev_player(i, &p));
+    assert(p.buttons == (1u << i) && p.axis[0] == 1000 + i && p.flags == 1 &&
+           p.devices == 1);
+  }
+  uint32_t k = inputdev_connect("usb:keyboard", IDEV_KEYBOARD, IDEV_USB, 0, 1,
+                                2, "Keyboard", 1);
+  uint32_t m =
+      inputdev_connect("usb:mouse", IDEV_MOUSE, IDEV_USB, 0, 1, 3, "Mouse", 1);
+  assert(!inputdev_assign(k, 8) && !inputdev_assign(m, 8));
+  uint8_t report[8] = {0, 0, 4};
+  inputdev_keyboard(k, report);
+  inputdev_mouse(m, 20, -30, 2, 1);
+  assert(!inputdev_player(7, &p));
+  assert(p.devices == 3 && p.flags == 7 && (p.keys[0] & (1u << 4)) &&
+         p.mouse_x == 20 && p.mouse_y == -30 && p.mouse_wheel == 2 &&
+         p.mouse_buttons == 1);
+  assert(!inputdev_assign(ids[0], 8));
+  assert(inputdev_pad_id(0) == ids[0]);
+  assert(!inputdev_player(7, &p));
+  assert(!(p.buttons & 1) && p.devices == 4);
+  gamepad_set_state(0, 0, axis);
+  gamepad_set_state(0, 1, axis);
+  assert(!inputdev_player(7, &p) && (p.buttons & 1));
+  assert(!inputdev_player(0, &p));
+  assert(!(p.buttons & 1));
+  // Keyboard/mouse can leave together; cumulative mouse counters never jump.
+  assert(!inputdev_assign(m, 2));
+  inputdev_mouse(m, 7, 0, 0, 0);
+  assert(!inputdev_player(7, &p) && p.mouse_x == 20);
+  assert(!inputdev_player(1, &p) && p.mouse_x == 7);
+  memset(report, 0, sizeof report);
+  inputdev_keyboard(k, report);
+  assert(!inputdev_player(7, &p) && !(p.keys[0] & (1u << 4)));
+  // A tap between two frames survives one snapshot, then releases.
+  report[2] = 5;
+  inputdev_keyboard(k, report);
+  report[2] = 0;
+  inputdev_keyboard(k, report);
+  assert(!inputdev_player(7, &p) && (p.keys[0] & (1u << 5)));
+  assert(!inputdev_player(7, &p) && !(p.keys[0] & (1u << 5)));
+  gamepad_detach(0);
+  assert(!inputdev_get(ids[0], &d) && !d.connected);
+  assert(gamepad_attach_virtual(PAD_KIND_PS4, 0) == 0);
+  assert(inputdev_pad_bind(0, "controller:0", IDEV_VIRTUAL, 1, 2,
+                           "Controller") == ids[0]);
+  assert(inputdev_pad_player(0) == 8);
+  assert(!inputdev_enable(k, 0));
+  assert(!inputdev_player(7, &p) && !(p.flags & 2));
+  assert(!inputdev_enable(k, 1));
+  // Opening/closing overlays blocks held menu inputs until a physical release.
+  report[2] = 6;
+  inputdev_keyboard(k, report);
+  inputdev_clear_taps();
+  assert(!inputdev_player(7, &p) && !(p.keys[0] & (1u << 6)));
+  inputdev_keyboard(k, report);
+  inputdev_clear_taps();
+  assert(!inputdev_player(7, &p) && !(p.keys[0] & (1u << 6)));
+  report[2] = 0;
+  inputdev_keyboard(k, report);
+  report[2] = 6;
+  inputdev_keyboard(k, report);
+  assert(!inputdev_player(7, &p) && (p.keys[0] & (1u << 6)));
+  for (int i = 1; i <= 8; i++) {
+    uint8_t rgb[3], old[3];
+    inputdev_player_colour(i, rgb);
+    assert(rgb[0] || rgb[1] || rgb[2]);
+    for (int j = 1; j < i; j++) {
+      inputdev_player_colour(j, old);
+      assert(memcmp(rgb, old, 3));
+    }
+  }
+  assert(inputdev_assign(k, 0) < 0 && inputdev_assign(k, 9) < 0 &&
+         inputdev_player(8, &p) < 0);
+  puts("input registry: 8 real pad slots, per-player isolation, shared "
+       "keyboard/mouse, reassignment, stable IDs, hotplug and tap/release "
+       "passed");
+}

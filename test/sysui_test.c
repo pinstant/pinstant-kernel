@@ -1,0 +1,524 @@
+// sysui_test.c - host harness for the mini-dash (src/kernel/sysui*.c): drives
+// the pages with fake Wi-Fi state and key presses and writes the panel over a
+// stand-in game frame as PPMs, so the layout can be checked without a Pi.
+// Build + run (from the repo root; one line):
+//   gcc -O2 -Wall -Wno-format-truncation -DHOST -DGUEST_HOST -Isrc/kernel -o build/sysui_test
+//       test/sysui_test.c src/kernel/sysui.c src/kernel/sysui_wifi.c src/kernel/sysui_osk.c
+//       src/kernel/sysui_draw.c src/kernel/sysui_font.c src/kernel/sysui_media.c
+//       src/kernel/media.c src/kernel/guest.c src/lib/json.c src/ui/ui_atlas.c -lm
+//       && ./build/sysui_test
+// Writes build/sysui_*.ppm. Exit code 0 = all checks passed.
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "../src/kernel/sysui.h"
+#include "../src/kernel/inputdev.h"
+#include "../src/kernel/bt_manage.h"
+#include "../src/kernel/wifi.h"
+#include "../src/kernel/kbd.h"
+#include "../src/kernel/media.h"
+#include "../src/kernel/guest.h"
+#include "../src/kernel/context_tab.h"
+static struct pin_context_tab fake_context;
+static int fake_context_present;
+static uint32_t context_selected,context_target;
+const struct pin_context_tab *context_tab_visible(void){return fake_context_present?&fake_context:0;}
+int context_tab_select(uint32_t id){
+ if(!fake_context_present)return 0;
+ for(unsigned n=0;n<fake_context.count;n++){
+  const struct pin_context_row*r=&fake_context.rows[n];
+  if(r->id==id && (r->type==PIN_CONTEXT_ACTION||r->type==PIN_CONTEXT_TOGGLE) && !(r->flags&PIN_CONTEXT_ROW_F_DISABLED)){
+   context_selected=id;context_target=r->type==PIN_CONTEXT_TOGGLE?!(r->flags&PIN_CONTEXT_ROW_F_ON):1;return 1;
+  }
+ }
+ return 0;
+}
+
+int context_tab_select_choice(uint32_t id,uint32_t index){
+ if(!fake_context_present)return 0;
+ for(unsigned n=0;n<fake_context.count;n++){const struct pin_context_row*r=&fake_context.rows[n];if(r->id==id&&r->type==PIN_CONTEXT_CHOICE&&!(r->flags&PIN_CONTEXT_ROW_F_DISABLED)&&index<pin_context_choice_count(r->value)){context_selected=id;context_target=index;return 1;}}
+ return 0;
+}
+static int bt_scans,bt_actions,f_pair_prompt;
+static struct bt_device_info fake_bt[8];static int fake_bt_n=2;
+int bt_devices(struct bt_device_info *out,int max){int n=max<fake_bt_n?max:fake_bt_n;memcpy(out,fake_bt,(size_t)n*sizeof *out);return n;}
+static int f_scanning,f_scan_live;   // f_scan_live: a started scan runs until the test ends it
+int bt_devices_scan(void){bt_scans++;if(f_scan_live)f_scanning=1;return 0;}
+int bt_devices_scanning(void){return f_scanning;}
+static uint8_t bt_action_addr[6];
+int bt_device_action(const uint8_t addr[6],int action){memcpy(bt_action_addr,addr,6);bt_actions=action;return 0;}
+uint32_t bt_devices_notice(char *out,int max){if(max)out[0]=0;return 0;}
+int bt_pair_prompt(char *out,int max){if(max)snprintf(out,(size_t)max,"%s",f_pair_prompt?"Type 123456 on the Bluetooth device":"");return f_pair_prompt;}
+int usbhid_device_active(uint32_t id,int on){return inputdev_enable(id,on);}
+int vinput_device_disconnect(uint32_t id){inputdev_disconnect(id);return 0;}
+
+unsigned int host_keys;
+static int fake_micro_n;
+int guest_micro_list(struct guest_micro_info *out, int max)
+{
+    int n = fake_micro_n < max ? fake_micro_n : max;
+    for (int k = 0; k < n; k++) {
+        memset(&out[k], 0, sizeof out[k]);
+        snprintf(out[k].id, sizeof out[k].id, "app.micro.%d", k);
+        snprintf(out[k].title, sizeof out[k].title, k ? "Timer %d" : "DLNA Music", k);
+        if (!k) { out[k].badge = 1; strcpy(out[k].badge_text, "Playing"); }
+    }
+    return n;
+}
+
+// ---- fake wifi.h --------------------------------------------------------------
+static int f_state = WIFI_READY, f_busy, f_n, f_join_calls;
+static char f_joined[33], f_cc[3] = "XX", f_last_pass[80];
+static const struct wifi_bss f_nets[] = {
+    { "Johnston Home", {0}, -48, 36, WIFI_SEC_WPA2 },
+    { "Johnston Home 2.4", {0}, -61, 6, WIFI_SEC_WPA2_WPA3 },
+    { "Cafe Guest", {0}, -70, 11, WIFI_SEC_OPEN },
+    { "BT-7H2K9Q", {0}, -77, 1, WIFI_SEC_WPA2 },
+    { "Old Router", {0}, -83, 6, WIFI_SEC_WEP },
+    { "A very long network name, 32 ch", {0}, -88, 44, WIFI_SEC_WPA3 },
+};
+static int f_enabled = 1, f_auth_failed, f_store_joins, f_forgot;
+static char f_rejoin[33], f_saved[2][33], f_store_cc[3];
+static int f_nsaved;
+void wifi_status(struct wifi_status *o)
+{
+    memset(o, 0, sizeof *o);
+    o->state = f_enabled ? f_state : WIFI_OFF;
+    strcpy(o->ssid, f_joined);
+    o->auth_failed = (uint8_t)f_auth_failed;
+    if (f_state == WIFI_ERROR) strcpy(o->error, "firmware didn't start (F2 timeout)");
+}
+int  wifi_enabled(void) { return f_enabled; }
+void wifi_set_enabled(int on) { f_enabled = on; }
+const char *wifi_rejoining(void) { return f_rejoin; }
+int  wifi_store_names(char out[][33], int max)
+{
+    int n = 0;
+    for (int i = 0; i < f_nsaved && n < max; i++) memcpy(out[n++], f_saved[i], 33);
+    return n;
+}
+int  wifi_store_join(const char *ssid)
+{
+    f_store_joins++;
+    strcpy(f_joined, ssid);
+    f_state = WIFI_CONNECTING;
+    return 0;
+}
+int  wifi_store_forget(const char *ssid)
+{
+    for (int i = 0; i < f_nsaved; i++)
+        if (!strcmp(f_saved[i], ssid)) { f_forgot++; memmove(f_saved[i], f_saved[i + 1], 33 * (size_t)(f_nsaved - i - 1)); f_nsaved--; return 0; }
+    return -1;
+}
+int  wifi_store_set_country(const char *cc) { memcpy(f_store_cc, cc, 2); return 0; }
+const char *wifi_state_name(int s)
+{
+    static const char *n[] = { "off", "no hardware", "no firmware", "starting", "ready",
+                               "scanning", "connecting", "connected", "error" };
+    return s >= 0 && s <= WIFI_ERROR ? n[s] : "?";
+}
+int  wifi_scan_start(void) { if (f_state < WIFI_READY) return -1; f_busy = 1; return 0; }
+int  wifi_scan_busy(void) { return f_busy; }
+int  wifi_scan_count(void) { return f_n; }
+int  wifi_scan_get(int i, struct wifi_bss *o) { if (i < 0 || i >= f_n) return -1; *o = f_nets[i]; return 0; }
+int  wifi_join(const char *ssid, const char *pass)
+{
+    f_join_calls++;
+    strcpy(f_last_pass, pass);
+    strcpy(f_joined, ssid);
+    f_state = WIFI_CONNECTING;
+    return 0;
+}
+void wifi_leave(void) { }
+const char *wifi_joined_ssid(void) { return f_state == WIFI_CONNECTED ? f_joined : ""; }
+const char *wifi_country(void) { return f_cc; }
+int  wifi_set_country(const char *cc) { memcpy(f_cc, cc, 2); return 0; }
+
+// Fake system status for the Home page (src/kernel/sysui_sys.c on the Pi).
+static struct sysui_sys f_sys = {
+    .card = SYSUI_CARD_READY, .card_name = "", .card_size = 8053063680ull, .card_free = 6203551232ull,
+    .sys_ok = 1, .sys_size = 3911188480ull, .sys_free = 3858759680ull,
+    .net = SYSUI_NET_ETHERNET, .ip = "192.168.0.10",
+    .n_acct = 2, .acct = { { "Pinstant Store", "mad ninja" }, { "Homebrew Hub", "player one" } },
+    .utc_min = 29941611,                                  // 2026-12-05 18:51 UTC
+};
+void sysui_sys_info(struct sysui_sys *o) { *o = f_sys; }
+#include "../src/kernel/guest.h"
+
+static int f_pad_style = SYSUI_PAD_XBOX;
+int sysui_pad_style(void) { return f_pad_style; }
+static int f_input_pad = 1;                   // 1 = a pad was used last, 0 = a keyboard
+int sysui_input_pad(void) { return f_input_pad; }
+static int f_theme = -1;                       // -1 none (default), else GUEST_THEME_DARK / _LIGHT
+static uint32_t f_accent = GUEST_ACCENT_DEFAULT;
+int sysui_theme_info(struct guest_theme *t)
+{
+    if (f_theme < 0) return -1;
+    guest_theme_derive((uint32_t)f_theme, f_accent, t);
+    return 0;
+}
+
+// ---- harness ------------------------------------------------------------------------
+#define SW 1920
+#define SH 1080
+static long t = 1000;
+static int fails;
+
+static const unsigned char none[8];
+// One press + release; hid = the keyboard report while pressed (the kernel
+// always passes kbd_report(), so the test does too).
+static void step(unsigned keys, const unsigned char *hid)
+{
+    sysui_frame(t, keys, hid ? hid : none); t += 16;
+    sysui_frame(t, 0, none); t += 16;                // release
+}
+static void press(unsigned k) { step(k, 0); }
+// A on the focused Quit game row, then Quit game on its question (Cancel is first).
+static int quit_game(void)
+{
+    int a = sysui_frame(t, K_USE, none); t += 16;
+    if (a != SYSUI_ACT_NONE) return a;
+    sysui_frame(t, 0, none); t += 16;
+    step(K_DOWN, 0);
+    a = sysui_frame(t, K_USE, none); t += 16;
+    return a;
+}
+static void type(const char *s)
+{
+    for (; *s; s++) {
+        unsigned char r[8] = { 0 };
+        char c = *s;
+        if (c >= 'a' && c <= 'z') r[2] = (unsigned char)(0x04 + c - 'a');
+        else if (c >= 'A' && c <= 'Z') { r[0] = 0x02; r[2] = (unsigned char)(0x04 + c - 'A'); }
+        else if (c >= '1' && c <= '9') r[2] = (unsigned char)(0x1E + c - '1');
+        else if (c == '0') r[2] = 0x27;
+        else if (c == ' ') r[2] = 0x2C;
+        else if (c == '!') { r[0] = 0x02; r[2] = 0x1E; }
+        else if (c == '\n') r[2] = 0x28;
+        unsigned keys = (c == 'e' || c == 'E' || c == '\n') ? K_USE : c == ' ' ? K_FIRE : 0;   // as kbd.c does
+        step(keys, r);
+    }
+}
+
+static void shot(const char *name)
+{
+    int x, y, w, h, p, d;
+    const uint32_t *px = sysui_panel(SW, SH, &x, &y, &w, &h, &p, &d);
+    static unsigned char img[SW * SH * 3];
+    for (int j = 0; j < SH; j++)                         // stand-in game frame
+        for (int i = 0; i < SW; i++) {
+            unsigned char *o = img + (j * SW + i) * 3;
+            int chk = ((i / 60) ^ (j / 60)) & 1;
+            o[0] = (unsigned char)(chk ? 40 : 20); o[1] = (unsigned char)(60 + j * 60 / SH); o[2] = (unsigned char)(90 + i * 60 / SW);
+        }
+    if (sysui_active())
+        for (int j = 0; j < h; j++)
+            for (int i = 0; i < w; i++) {
+                uint32_t c = px[j * (p / 4) + i];
+                unsigned char *o = img + ((y + j) * SW + x + i) * 3;
+                o[0] = (unsigned char)(c >> 16); o[1] = (unsigned char)(c >> 8); o[2] = (unsigned char)c;
+            }
+    char path[128];
+    snprintf(path, sizeof path, "build/sysui_%s.ppm", name);
+    FILE *f = fopen(path, "wb");
+    if (!f) { perror(path); fails++; return; }
+    fprintf(f, "P6\n%d %d\n255\n", SW, SH);
+    fwrite(img, 1, sizeof img, f);
+    fclose(f);
+    printf("  wrote %s\n", path);
+}
+
+#define CHECK(c, msg) do { if (!(c)) { printf("FAIL: %s\n", msg); fails++; } } while (0)
+
+int main(void)
+{
+    // Home over a game, with quit + suspend.
+    sysui_open(SYSUI_PAGE_HOME, "Doom", SYSUI_CAN_QUIT | SYSUI_CAN_SUSPEND);
+    press(0);
+    shot("home");                                         // Game tab: Quit game (no Resume or Suspend row)
+    press(K_TAB_NEXT);
+    shot("tab_apps");
+    press(K_TAB_NEXT);
+    shot("tab_status");                                   // Wi-Fi row first, then the status rows
+    press(K_USE);
+    CHECK(f_busy, "entering Wi-Fi starts a scan");
+    shot("wifi_scanning");
+    f_busy = 0; f_n = 6;
+    press(0);
+    shot("wifi_list");
+    press(K_DOWN); press(K_DOWN); press(K_DOWN);          // Country, Scan, -> first network
+    press(K_USE);                                         // WPA2 -> password page
+    shot("password_empty");
+    type("hunter2 Secret!");
+    shot("password_typed");
+    press(K_DOWN); press(K_DOWN); press(K_DOWN); press(K_DOWN);   // to the bottom row
+    press(K_RIGHT); press(K_RIGHT); press(K_RIGHT);       // Shift -> Space -> Delete -> Show
+    press(K_USE);                                         // show
+    shot("password_shown");
+    type("\n");                                           // Enter = done
+    CHECK(f_join_calls == 1 && !strcmp(f_last_pass, "hunter2 Secret!"), "join with the typed password");
+    CHECK(!strcmp(f_joined, "Johnston Home"), "joined the focused network");
+    shot("wifi_connecting");
+    f_state = WIFI_CONNECTED;
+    press(0);
+    shot("wifi_connected");
+    press(K_UP); press(K_UP);                             // -> Country
+    press(K_USE);
+    shot("country");
+    for (int i = 0; i < 40; i++) press(K_DOWN);
+    press(K_UP);                                          // United Kingdom (second last)
+    press(K_USE);
+    CHECK(!strcmp(f_cc, "GB"), "country set to GB");
+    CHECK(!strcmp(f_store_cc, "GB"), "country saved for the next boot");
+    press(K_ESC);                                         // back to Home
+    press(K_ESC);                                         // closes
+
+    // A remembered network joins without the password; Menu opens its options.
+    f_state = WIFI_READY; f_joined[0] = 0; f_nsaved = 1; strcpy(f_saved[0], "Johnston Home");
+    f_join_calls = 0;
+    sysui_open(SYSUI_PAGE_WIFI, "", 0);
+    f_busy = 0; press(0);
+    shot("wifi_saved");
+    press(K_DOWN); press(K_DOWN); press(K_DOWN);          // -> Johnston Home
+    press(K_USE);
+    CHECK(f_store_joins == 1 && f_join_calls == 0 && !strcmp(f_joined, "Johnston Home"), "saved network: joined with the stored key");
+    f_state = WIFI_READY; f_auth_failed = 1;              // ...and the key was wrong
+    press(0);
+    shot("wifi_auth_failed");
+    press(K_USE);                                         // asks for the password now
+    type("new password\n");
+    CHECK(f_join_calls == 1 && !strcmp(f_last_pass, "new password"), "after an auth failure: password asked again");
+    f_auth_failed = 0; f_state = WIFI_CONNECTED;
+    press(0);
+    press(K_MENU);                                        // options for the connected, saved network
+    shot("wifi_options");
+    press(K_DOWN);                                        // Disconnect -> Forget
+    press(K_USE);
+    CHECK(f_forgot == 1 && f_nsaved == 0, "Forget removes the saved network");
+    press(0);
+    shot("wifi_forgot");
+    // Reconnecting after the AP dropped us.
+    f_state = WIFI_READY; strcpy(f_rejoin, "Johnston Home");
+    press(0);
+    shot("wifi_reconnecting");
+    f_rejoin[0] = 0;
+    // The switch.
+    for (int i = 0; i < 10; i++) press(K_UP);
+    press(K_USE);
+    CHECK(!f_enabled, "the switch turns Wi-Fi off");
+    press(0);
+    shot("wifi_off");
+    press(K_USE);
+    CHECK(f_enabled, "and on again");
+    press(K_ESC);                                         // back to Home
+    press(K_ESC);                                         // closes
+    CHECK(!sysui_active(), "B on Home closes the panel");
+
+    // Recovery-style open straight at Wi-Fi, with no firmware, no program.
+    f_state = WIFI_NO_FIRMWARE; f_n = 0;
+    sysui_open(SYSUI_PAGE_WIFI, "", 0);
+    press(0);
+    shot("wifi_nofw");
+    f_state = WIFI_ERROR;
+    press(0);
+    shot("wifi_error");
+    sysui_close();
+
+    // Home status variants: Wi-Fi + no card + not signed in + clock not set.
+    f_sys.card = SYSUI_CARD_NONE; f_sys.net = SYSUI_NET_WIFI; f_sys.rssi = -58;
+    strcpy(f_sys.ssid, "No internet"); strcpy(f_sys.ip, "172.20.10.4");
+    f_sys.n_acct = 0; f_sys.utc_min = -1;
+    sysui_open(SYSUI_PAGE_HOME, "", 0);
+    press(0);
+    shot("home_wifi");
+    sysui_close();
+
+    // Quit action.
+    sysui_open(SYSUI_PAGE_HOME, "Quake", SYSUI_CAN_QUIT);
+    press(0);                                             // a new program: Game tab, Quit is the only row
+    int act = quit_game();
+    CHECK(act == SYSUI_ACT_QUIT && !sysui_active(), "Quit returns SYSUI_ACT_QUIT and closes");
+
+    // Dashboard (hold Home's twin): second row when the game allows it.
+    sysui_open(SYSUI_PAGE_HOME, "Doom", SYSUI_CAN_QUIT | SYSUI_CAN_SUSPEND | SYSUI_CAN_DASHBOARD);
+    press(0);                                             // Dashboard is the first row
+    shot("home_dashboard");
+    act = sysui_frame(t, K_USE, none);
+    CHECK(act == SYSUI_ACT_DASHBOARD && !sysui_active(), "Dashboard returns SYSUI_ACT_DASHBOARD and closes");
+
+    // Theme: light, and dark with another accent (Settings > Theme).
+    sysui_close();
+    f_sys.card = SYSUI_CARD_READY; f_sys.net = SYSUI_NET_ETHERNET; f_sys.n_acct = 2; f_sys.utc_min = 18 * 60 + 51;
+    strcpy(f_sys.ip, "192.168.0.10");
+    f_theme = GUEST_THEME_LIGHT;
+    f_pad_style = SYSUI_PAD_PLAYSTATION;
+    sysui_open(SYSUI_PAGE_HOME, "Doom", SYSUI_CAN_QUIT | SYSUI_CAN_SUSPEND | SYSUI_CAN_DASHBOARD);
+    press(0);
+    shot("home_light");
+    press(K_TAB_NEXT); shot("tab_apps_light");
+    press(K_TAB_NEXT); shot("tab_status_light");
+    sysui_close();
+    // the same program again: the last tab (Status) is kept
+    sysui_open(SYSUI_PAGE_HOME, "Doom", SYSUI_CAN_QUIT);
+    press(0);
+    CHECK(sysui_frame(t, K_USE, none) == SYSUI_ACT_NONE, "reopened on Status (Wi-Fi page, not Quit)");
+    sysui_close();
+    f_pad_style = SYSUI_PAD_XBOX;
+    f_theme = GUEST_THEME_DARK; f_accent = 0x2360C4;   // Ocean
+    sysui_open(SYSUI_PAGE_HOME, "Doom II", SYSUI_CAN_QUIT | SYSUI_CAN_SUSPEND | SYSUI_CAN_DASHBOARD);
+    press(0);
+    shot("home_blue");
+    sysui_close();
+    f_theme = -1; f_accent = GUEST_ACCENT_DEFAULT;
+
+    // Tabs: wrap both ways, Left / Right too; Q / E on a keyboard (E is not Use here).
+    sysui_open(SYSUI_PAGE_HOME, "Hexen", SYSUI_CAN_QUIT);
+    press(0);
+    press(K_TAB_PREV);                                    // Game -> Settings (wraps)
+    press(K_TAB_NEXT);                                    // -> Game
+    { unsigned char e[8] = { 0, 0, 0x08 }; step(K_USE, e); }   // E -> Apps, not Quit
+    CHECK(sysui_active(), "E switches tabs instead of choosing Quit");
+    { unsigned char q[8] = { 0, 0, 0x14 }; step(0, q); }  // Q -> Game
+    act = quit_game();
+    CHECK(act == SYSUI_ACT_QUIT, "Q back to Game; Quit chosen");
+
+    // B resumes: no Resume row needed.
+    sysui_open(SYSUI_PAGE_HOME, "Doom", SYSUI_CAN_QUIT);
+    press(0);
+    act = sysui_frame(t, K_ESC, none);
+    CHECK(act == SYSUI_ACT_CLOSED && !sysui_active(), "B on the home page closes it (resume)");
+
+    // ---- Now Playing (sysui_media.c): the OS media session's card on Home ----
+    {
+        static int player;                                // the session's owner (a struct prog on the Pi)
+        static uint32_t art[100 * 120];                   // portrait art: cropped square
+        for (int j = 0; j < 120; j++)
+            for (int i = 0; i < 100; i++)
+                art[j * 100 + i] = 0xFF000000u | (uint32_t)(40 + i * 2) << 16 | (uint32_t)(20 + j) << 8 | (uint32_t)(160 - j);
+        struct pin_media_info in;
+        memset(&in, 0, sizeof in);
+        in.size = sizeof in;
+        in.state = PIN_MEDIA_PLAYING;
+        in.caps = PIN_MEDIA_CAN_PAUSE | PIN_MEDIA_CAN_NEXT | PIN_MEDIA_CAN_PREV | PIN_MEDIA_CAN_SEEK;
+        strcpy(in.title, "Caf\xC3\xA9 del Mar \xE2\x80\x93 Sunset Mix");   // UTF-8: e acute, en dash
+        strcpy(in.artist, "Ocean Drive"); strcpy(in.album, "Late Summer");
+        in.duration_ms = 245000; in.position_ms = 61000; in.volume = 40000;
+        in.queue_pos = 3; in.queue_len = 12;
+        in.art = art; in.art_w = 100; in.art_h = 120;
+        media_reset();
+        CHECK(media_update(&player, "dev.pinstant.dlna", &in, (uint64_t)t * 1000) == 0, "media session registered");
+        media_take("dev.pinstant.dlna", &(struct pin_media_cmd){0}, 0, 0);   // (makes the app's inbox)
+
+        sysui_open(SYSUI_PAGE_HOME, "Doom", SYSUI_CAN_QUIT | SYSUI_CAN_SUSPEND);
+        press(0);
+        shot("media_home");                               // the card docked at the bottom, Game tab
+        // Down past Quit game and Shut down: the bar, then the controls
+        press(K_DOWN); press(K_DOWN);
+        shot("media_bar");
+        press(K_RIGHT);                                   // seek +10 s
+        struct pin_media_cmd c;
+        CHECK(media_take("dev.pinstant.dlna", &c, 0, 0) == 1 && c.cmd == PIN_MEDIA_CMD_SEEK && c.arg >= 71000 && c.arg < 72000,
+              "Right on the bar sends SEEK to about +10 s");
+        CHECK(sysui_active(), "Right on the bar seeks, it doesn't switch tabs");
+        shot("media_seek");
+        press(K_DOWN);                                    // the controls: play / pause first
+        press(K_USE);
+        CHECK(media_take("dev.pinstant.dlna", &c, 0, 0) == 1 && c.cmd == PIN_MEDIA_CMD_TOGGLE && c.source == PIN_MEDIA_SRC_OS,
+              "A on play / pause sends TOGGLE from the OS");
+        press(K_RIGHT); press(K_USE);
+        CHECK(media_take("dev.pinstant.dlna", &c, 0, 0) == 1 && c.cmd == PIN_MEDIA_CMD_NEXT, "Right, A sends NEXT");
+        press(K_LEFT); press(K_LEFT); press(K_USE);
+        CHECK(media_take("dev.pinstant.dlna", &c, 0, 0) == 1 && c.cmd == PIN_MEDIA_CMD_PREV, "Left, Left, A sends PREV");
+        shot("media_controls");
+        // the player reports: paused, no previous; the card follows on its own
+        in.state = PIN_MEDIA_PAUSED; in.caps &= ~PIN_MEDIA_CAN_PREV; in.art = 0;
+        media_update(&player, "dev.pinstant.dlna", &in, (uint64_t)t * 1000);
+        press(0);
+        shot("media_paused");                             // play glyph, previous greyed, focus moved off it
+        // tabs keep the card; Status's rows stop above it
+        press(K_TAB_NEXT); press(K_TAB_NEXT);
+        shot("media_status");
+        CHECK(sysui_frame(t, K_USE, none) == SYSUI_ACT_NONE && sysui_active(), "the card's focus survives a tab change (A is play / pause, not Wi-Fi)");
+        CHECK(media_take("dev.pinstant.dlna", &c, 0, 0) == 1 && c.cmd == PIN_MEDIA_CMD_TOGGLE, "... and A sent TOGGLE");
+        sysui_frame(t, 0, none);
+        sysui_close();
+        // buffering, no art, no duration, PlayStation names in the shortcut
+        in.state = PIN_MEDIA_BUFFERING; in.caps = PIN_MEDIA_CAN_PAUSE; in.duration_ms = 0; in.queue_len = 0;
+        in.flags = PIN_MEDIA_F_ART_CLEAR; in.art_w = in.art_h = 0;
+        strcpy(in.title, "Radio Paradise"); in.artist[0] = 0; in.album[0] = 0;
+        media_update(&player, "dev.pinstant.dlna", &in, (uint64_t)t * 1000);
+        f_pad_style = SYSUI_PAD_PLAYSTATION;
+        sysui_open(SYSUI_PAGE_HOME, "", 0);
+        press(0);
+        shot("media_buffering");
+        sysui_close();
+        f_pad_style = SYSUI_PAD_XBOX;
+        // the session ends: no card
+        media_end(&player);
+        sysui_open(SYSUI_PAGE_HOME, "Doom", SYSUI_CAN_QUIT);
+        press(0);
+        shot("media_gone");
+        CHECK(quit_game() == SYSUI_ACT_QUIT, "no session: Quit is the only row again");
+    }
+
+    // Installed microapps open over the still-paused host, including lists
+    // longer than the visible panel. The Apps tab used to be hardcoded empty.
+    fake_micro_n = 32;
+    sysui_open(SYSUI_PAGE_HOME, "Microapp host", SYSUI_CAN_QUIT);
+    press(0); press(K_TAB_NEXT); shot("apps_installed");
+    CHECK(sysui_frame(t, K_USE, none) == SYSUI_ACT_MICRO && sysui_active(), "micro action keeps host paused and panel open");
+    CHECK(!strcmp(sysui_micro_requested(), "app.micro.0"), "first installed micro selected");
+    CHECK(sysui_frame(t, K_USE, none) == SYSUI_ACT_NONE, "restored launch key cannot reopen the nested microapp");
+    press(0);
+    for (int k = 0; k < 31; k++) press(K_DOWN);
+    shot("apps_scrolled");
+    CHECK(sysui_frame(t, K_USE, none) == SYSUI_ACT_MICRO && !strcmp(sysui_micro_requested(), "app.micro.31"), "long microapp list scrolls to its last item");
+    sysui_close(); fake_micro_n = 0;
+
+    // Devices tab uses the production registry and UI; Bluetooth radio is stubbed.
+    uint32_t device_id=inputdev_connect("ui:keyboard",IDEV_KEYBOARD,IDEV_USB,0,1,2,"Pi 400 keyboard",1);
+    inputdev_connect("ui:mouse",IDEV_MOUSE,IDEV_USB,1,3,4,"USB mouse",1);
+    for(int i=0;i<8;i++){char key[40];snprintf(key,sizeof key,"ui:pad:%d",i);inputdev_connect(key,IDEV_PAD,i&1?IDEV_BT:IDEV_USB,i,0x54c,0x9cc,i==7?"Wireless controller with an exceptionally long device name":i&1?"DualShock 4":"USB controller",i+1);}
+    strcpy(fake_bt[0].name,"Saved Switch Pro");fake_bt[0].paired=fake_bt[0].supported=1;fake_bt[0].addr[0]=1;
+    strcpy(fake_bt[1].name,"Nearby controller");fake_bt[1].supported=1;fake_bt[1].addr[0]=2;
+    bt_scans=0;sysui_open(SYSUI_PAGE_HOME,"Devices test",0);press(0);press(K_TAB_NEXT);press(K_TAB_NEXT);press(K_TAB_NEXT);shot("devices");
+    press(K_USE);CHECK(bt_scans==1,"Add Bluetooth device starts scan");press(K_DOWN);press(K_DOWN);press(K_RIGHT);   // the new device is listed first, then the keyboard
+    struct input_device device;inputdev_get(device_id,&device);CHECK(device.player==2&&device.id==device_id,"Left/Right changes player without identity change");
+    press(K_USE);shot("device_actions");press(K_USE);inputdev_get(device_id,&device);CHECK(!device.connected&&device.present,"Disable releases one wired input function");
+    press(K_USE);press(K_USE);inputdev_get(device_id,&device);CHECK(device.connected,"Enable input restores device");
+    for(int i=0;i<9;i++)press(K_DOWN);
+    shot("devices_player8");press(K_DOWN);shot("devices_scrolled");press(K_USE);shot("device_saved_actions");press(K_DOWN);press(K_USE);shot("device_forget_confirm");press(K_DOWN);press(K_USE);CHECK(bt_actions==BT_DEVICE_FORGET,"Forget is confirmed before queued action");
+    for(int i=0;i<11;i++)press(K_UP);press(K_USE);shot("device_pair_actions");   // the new device: the first row under the scan button
+press(K_USE);shot("device_pair_confirm");press(K_DOWN);press(K_USE);CHECK(bt_actions==BT_DEVICE_CONNECT,"New device pairs only after explicit confirmation");
+    f_pair_prompt=1;press(0);shot("device_pair_pin");f_pair_prompt=0;
+    sysui_close();
+
+    // Exact debug destinations, without simulated tab navigation.
+    int scans=bt_scans;
+    sysui_open(SYSUI_PAGE_DEVICES,"Doom",SYSUI_CAN_QUIT);press(0);shot("debug_devices");
+    press(K_USE);CHECK(bt_scans==scans+1,"direct Devices opens the add-device row");sysui_close();
+    f_busy=0;f_state=WIFI_READY;f_enabled=1;sysui_open(SYSUI_PAGE_STATUS,"Doom",SYSUI_CAN_QUIT);press(0);shot("debug_status");
+    press(K_USE);CHECK(f_busy,"direct Status opens Wi-Fi from its first row");sysui_close();
+    sysui_open(SYSUI_PAGE_APPS,"Doom",SYSUI_CAN_QUIT);press(0);shot("debug_apps");sysui_close();
+    sysui_open(SYSUI_PAGE_GAME,"Doom",SYSUI_CAN_QUIT);press(0);shot("debug_game");
+    CHECK(quit_game()==SYSUI_ACT_QUIT,"direct Game overrides remembered tab");sysui_close();
+
+    for (int state = 0; state <= 2; state++) {
+        int nw, nh;
+        const uint32_t *notice = sysui_card_notice_panel(state, &nw, &nh);
+        CHECK(state ? notice != 0 : notice == 0, "system card notice persists only while missing or wrong");
+        if (!notice) continue;
+        char name[100]; snprintf(name, sizeof name, "build/sysui_card_notice_%d.ppm", state);
+        FILE *f = fopen(name, "wb");
+        if (f) {
+            fprintf(f, "P6\n%d %d\n255\n", nw, nh);
+            for (int k = 0; k < nw * nh; k++) {
+                unsigned char rgb[3] = { notice[k] >> 16, notice[k] >> 8, notice[k] };
+                fwrite(rgb, 1, 3, f);
+            }
+            fclose(f);
+        }
+    }
+    printf(fails ? "%d check(s) FAILED\n" : "all checks passed\n", fails);
+    return fails != 0;
+}

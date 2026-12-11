@@ -1,0 +1,13 @@
+HE-AAC suspend fixtures are synthetic tones, generated for this project.
+
+tone-he.aac: FFmpeg's Windows Media Foundation encoder, stereo 997Hz sine:
+  ffmpeg -f lavfi -i sine=frequency=997:sample_rate=48000:duration=1 -ac 2 -c:a aac_mf -profile:a 4 -b:a 48000 -f adts tone-he.aac
+
+tone-hev2.aac: make_hev2.c, 48kHz stereo 997/701Hz, FDK-AAC v2.0.3,
+AOT29, 32kbit/s ADTS. The tool-only encoder is not a kernel dependency.
+Build against upstream https://github.com/mstorsjo/fdk-aac/tree/v2.0.3 :
+  clang-cl /MD /O2 /I<fdk>/libAACenc/include /I<fdk>/libSYS/include /c make_hev2.c
+  clang-cl /MD make_hev2.obj <fdk-build>/fdk-aac.lib /Femake_hev2.exe
+  make_hev2.exe tone-hev2.aac
+
+ffprobe confirms HE-AAC / HE-AACv2, 48000Hz, two channels respectively.

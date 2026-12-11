@@ -1,0 +1,12 @@
+* text=auto
+*.sh text eol=lf
+*.S text eol=lf
+*.jpg binary
+*.png binary
+*.bin binary
+*.dat binary
+
+# Consumed as whitespace-delimited source names by build.sh.
+src/quake/QUAKE_SOURCES text eol=lf
+
+*.sh text eol=lf

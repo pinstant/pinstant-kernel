@@ -1,0 +1,1583 @@
+MESA: error: Opening  failed: No such file or directory
+MESA: warning: ../src/broadcom/vulkan/v3dv_device.c:1545: failed to stat DRM primary node (VK_ERROR_INITIALIZATION_FAILED)
+device: V3D 4.2.14.0
+NIR after vk_pipeline_shader_stage_to_nir: MESA_SHADER_COMPUTE prog 1 NIR:
+shader: MESA_SHADER_COMPUTE
+name: set event cs
+internal: true
+workgroup_size: 1, 1, 1
+max_subgroup_size: 128
+min_subgroup_size: 1
+decl_function main () (entrypoint)
+
+impl main {
+    block b0:  // preds:
+    32    %0 = load_const (0x00000000 = 0.000000)
+    32x2  %1 = @vulkan_resource_index (%0 (0x0)) (desc_set=0, binding=0, desc_type=SSBO, resource_type=unknown)
+    32    %2 = load_const (0x00000000)
+    32    %3 = @load_push_constant (%2 (0x0)) (base=0, access=none, range=4, align_mul=4, align_offset=0)
+    32    %4 = load_const (0x00000000)
+    8     %5 = @load_push_constant (%4 (0x0)) (base=4, access=none, range=4, align_mul=1, align_offset=0)
+               @store_ssbo (%5, %1, %3) (wrmask=x, access=none, align_mul=4, align_offset=0, offset_shift=0)
+               // succs: b1
+    block b1:
+}
+
+Just before v3d_compile: MESA_SHADER_COMPUTE prog 1 NIR:
+shader: MESA_SHADER_COMPUTE
+name: set event cs
+internal: true
+workgroup_size: 1, 1, 1
+max_subgroup_size: 128
+min_subgroup_size: 1
+separate_shader: true
+writes_memory: true
+decl_function main () (entrypoint)
+
+impl main {
+    block b0:  // preds:
+    32    %0 = load_const (0x00000000)
+    32x2  %6 = load_const (0x00000000, 0x00000000) = (0.000000, 0.000000)
+    32    %7 = @load_uniform (%0 (0x0)) (access=none, base=0, range=4, dest_type=uint32)
+    8     %8 = @load_uniform (%0 (0x0)) (access=none, base=4, range=4, dest_type=uint8)
+               @store_ssbo (%8, %6 (0x0, 0x0), %7) (wrmask=x, access=none, align_mul=4, align_offset=0, offset_shift=0)
+               // succs: b1
+    block b1:
+}
+
+MESA_SHADER_COMPUTE prog 1/0 NIR:
+shader: MESA_SHADER_COMPUTE
+name: set event cs
+internal: true
+workgroup_size: 1, 1, 1
+max_subgroup_size: 128
+min_subgroup_size: 1
+separate_shader: true
+flrp_lowered: true
+writes_memory: true
+decl_function main () (entrypoint)
+
+impl main {
+    block b0:  // preds:
+    32    %0 = load_const (0x00000000)
+    8     %3 = @load_uniform (%0 (0x0)) (access=none, base=4, range=4, dest_type=uint8)
+    32x2  %1 = load_const (0x00000000, 0x00000000) = (0.000000, 0.000000)
+    32    %2 = @load_uniform (%0 (0x0)) (access=none, base=0, range=4, dest_type=uint32)
+               @store_ssbo (%3, %1 (0x0, 0x0), %2) (wrmask=x, access=none, align_mul=4, align_offset=0, offset_shift=0)
+               // succs: b1
+    block b1:
+}
+
+MESA_SHADER_COMPUTE prog 1/0 pre-opt VIR:
+BLOCK 0:
+mov t0, rf0
+mov t1, rf2
+nop t2; ldunif (0x00000000 / 0.000000)
+nop t3; ldunif (push[1])
+nop t4; ldunif (push[0])
+nop t5; ldunif (ssbo[0])
+mov tmud, t3
+add tmuau, t5, t4 (0xfffffffd / -nan)
+nop null; thrsw
+tmuwt t6
+nop null; thrsw
+
+MESA_SHADER_COMPUTE prog 1/0 VIR:
+BLOCK 0:
+nop t3; ldunif (push[1])
+nop t4; ldunif (push[0])
+nop t5; ldunif (ssbo[0])
+mov tmud, t3
+add tmuau, t5, t4 (0xfffffffd / -nan)
+nop null; thrsw
+tmuwt t6
+nop null; thrsw
+
+MESA_SHADER_COMPUTE prog 1/0 QPU:
+0x3c403186bb800000 nop                           ; nop                         ; ldunif (push[1])
+0x3db032c6bbf40000 nop                           ; mov tmud, r5                ; thrsw; ldunifrf.r0 (push[0])
+0x3db07186bb800000 nop                           ; nop                         ; thrsw; ldunifrf.r1 (ssbo[0])
+0x3c00318d38801000 add tmuau, r1, r0             ; nop (0xfffffffd / -nan)
+0x3c203182bb815000 tmuwt r2                      ; nop                         ; thrsw
+0x3c003186bb800000 nop                           ; nop
+0x3c003186bb800000 nop                           ; nop
+
+NIR after vk_pipeline_shader_stage_to_nir: MESA_SHADER_COMPUTE prog 2 NIR:
+shader: MESA_SHADER_COMPUTE
+name: wait event cs
+internal: true
+workgroup_size: 1, 1, 1
+max_subgroup_size: 128
+min_subgroup_size: 1
+decl_function main () (entrypoint)
+
+impl main {
+    block b0:  // preds:
+    32    %0 = load_const (0x00000000 = 0.000000)
+    32x2  %1 = @vulkan_resource_index (%0 (0x0)) (desc_set=0, binding=0, desc_type=SSBO, resource_type=unknown)
+    32    %2 = load_const (0x00000000)
+    32    %3 = @load_push_constant (%2 (0x0)) (base=0, access=none, range=4, align_mul=4, align_offset=0)
+               // succs: b1
+    loop {
+        block b1:  // preds: b0 b4
+        8     %4 = @load_ssbo (%1, %3) (access=none, align_mul=4, align_offset=0, offset_shift=0)
+        32    %5 = i2i32 %4
+        32    %6 = load_const (0x00000001)
+        1     %7 = ieq %5, %6 (0x1)
+                   // succs: b2 b3
+        if %7 {
+            block b2:// preds: b1
+            break
+            // succs: b5
+        } else {
+            block b3:  // preds: b1, succs: b4
+        }
+        block b4:  // preds: b3, succs: b1
+    }
+    block b5:  // preds: b2, succs: b6
+    block b6:
+}
+
+Just before v3d_compile: MESA_SHADER_COMPUTE prog 2 NIR:
+shader: MESA_SHADER_COMPUTE
+name: wait event cs
+internal: true
+workgroup_size: 1, 1, 1
+max_subgroup_size: 128
+min_subgroup_size: 1
+bit_sizes_int: 0x29
+separate_shader: true
+decl_function main () (entrypoint)
+
+impl main {
+    block b0:   // preds:
+    32     %0 = load_const (0x00000000)
+    32x2   %8 = load_const (0x00000000, 0x00000000) = (0.000000, 0.000000)
+    32     %9 = @load_uniform (%0 (0x0)) (access=none, base=0, range=4, dest_type=uint32)
+                // succs: b1
+    loop {
+        block b1:   // preds: b0 b4
+        8      %4 = @load_ssbo (%8 (0x0, 0x0), %9) (access=none, align_mul=4, align_offset=0, offset_shift=0)
+        32     %5 = i2i32 %4
+        32     %6 = load_const (0x00000001)
+        1      %7 = ieq %5, %6 (0x1)
+                    // succs: b2 b3
+        if %7 {
+            block b2:// preds: b1
+            break
+            // succs: b5
+        } else {
+            block b3:  // preds: b1, succs: b4
+        }
+        block b4:  // preds: b3, succs: b1
+    }
+    block b5:  // preds: b2, succs: b6
+    block b6:
+}
+
+MESA_SHADER_COMPUTE prog 2/0 NIR:
+shader: MESA_SHADER_COMPUTE
+name: wait event cs
+internal: true
+workgroup_size: 1, 1, 1
+max_subgroup_size: 128
+min_subgroup_size: 1
+bit_sizes_int: 0x29
+separate_shader: true
+flrp_lowered: true
+decl_function main () (entrypoint)
+
+impl main {
+    block b0:  // preds:
+    32    %0 = load_const (0x00000000)
+    32    %2 = @load_uniform (%0 (0x0)) (access=none, base=0, range=4, dest_type=uint32)
+    32x2  %1 = load_const (0x00000000, 0x00000000) = (0.000000, 0.000000)
+    32    %5 = load_const (0x00000001)
+               // succs: b1
+    loop {
+        block b1:  // preds: b0 b4
+        8     %3 = @load_ssbo (%1 (0x0, 0x0), %2) (access=none, align_mul=4, align_offset=0, offset_shift=0)
+        32    %4 = i2i32 %3
+        32    %6 = ieq32 %4, %5 (0x1)
+                   // succs: b2 b3
+        if %6 {
+            block b2:// preds: b1
+            break
+            // succs: b5
+        } else {
+            block b3:  // preds: b1, succs: b4
+        }
+        block b4:  // preds: b3, succs: b1
+    }
+    block b5:  // preds: b2, succs: b6
+    block b6:
+}
+
+MESA_SHADER_COMPUTE prog 2/0 pre-opt VIR:
+BLOCK 0:
+mov t0, rf0
+mov t1, rf2
+nop t2; ldunif (0x00000000 / 0.000000)
+nop t3; ldunif (push[0])
+nop t4; ldunif (0x00000001 / 0.000000)
+-> BLOCK 1
+BLOCK 1:
+nop t5; ldunif (ssbo[0])
+add tmuau, t5, t3 (0xfffffffd / -nan)
+nop null; thrsw
+nop t6; ldtmu.rf0
+mov t7, t6
+nop t8; ldunif (0x000000ff / 0.000000)
+and t9, t7, t8
+nop t10; ldunif (0x00000080 / 0.000000)
+and.pushz null, t9, t10
+nop t11; ldunif (0xffffff00 / -nan)
+or.ifna t9, t9, t11
+mov t12, t9
+xor.pushz null, t12, t4
+nop t13; ldunif (0x00000000 / 0.000000)
+nop t14; ldunif (0xffffffff / -nan)
+mov t15, t13
+mov.ifa t15, t14
+mov t16, t15
+bu.allap  262, r:unif (0x00000000 / 0.000000)
+-> BLOCK 2, 4
+BLOCK 4:
+bu  262, r:unif (0x00000000 / 0.000000)
+-> BLOCK 1
+BLOCK 2:
+nop null; thrsw
+
+MESA_SHADER_COMPUTE prog 2/0 VIR:
+BLOCK 0:
+nop t3; ldunif (push[0])
+-> BLOCK 1
+BLOCK 1:
+nop t5; ldunif (ssbo[0])
+add tmuau, t5, t3 (0xfffffffd / -nan)
+nop null; thrsw
+nop t6; ldtmu.rf0
+nop t8; ldunif (0x000000ff / 0.000000)
+and t9, t6, t8
+nop t10; ldunif (0x00000080 / 0.000000)
+and.pushz null, t9, t10
+nop t11; ldunif (0xffffff00 / -nan)
+or.ifna t9, t9, t11
+xor.pushz null, t9, 1
+bu.allap  262, r:unif (0x00000000 / 0.000000)
+-> BLOCK 2, 4
+BLOCK 4:
+bu  262, r:unif (0x00000000 / 0.000000)
+-> BLOCK 1
+BLOCK 2:
+nop null; thrsw
+
+MESA_SHADER_COMPUTE prog 2/0 QPU:
+0x3d80f186bb800000 nop                           ; nop                         ; ldunifrf.rf3 (push[0])
+0x3c603186bb800000 nop                           ; nop                         ; thrsw; ldunif (ssbo[0])
+0x3c00318d388350c0 add tmuau, r5, rf3            ; nop (0xfffffffd / -nan)
+0x3c003186bb800000 nop                           ; nop
+0x3cd03186bb800000 nop                           ; nop                         ; ldtmu.r0; ldunif (0x000000ff / 0.000000)
+0x3c403181b5828000 and r1, r0, r5                ; nop                         ; ldunif (0x00000080 / 0.000000)
+0x3c407186b5829000 and.pushz -, r1, r5           ; nop                         ; ldunif (0xffffff00 / -nan)
+0x3c0a3181b6829000 or.ifna r1, r1, r5            ; nop
+0x3de07186b7839001 xor.pushz -, r1, 1            ; nop
+0x020000240020d000 bu.allap  32, r:unif (0x00000004 / 0.000000)
+0x3c003186bb800000 nop                           ; nop
+0x3c003186bb800000 nop                           ; nop
+0x3c003186bb800000 nop                           ; nop
+0x02ffff80ff00d000 bu  -128, r:unif (0xffffffe4 / -nan)
+0x3c003186bb800000 nop                           ; nop
+0x3c003186bb800000 nop                           ; nop
+0x3c003186bb800000 nop                           ; nop
+0x3c203186bb800000 nop                           ; nop                         ; thrsw
+0x3c203186bb800000 nop                           ; nop                         ; thrsw
+0x3c003186bb800000 nop                           ; nop
+0x3c203186bb800000 nop                           ; nop                         ; thrsw
+0x3c003186bb800000 nop                           ; nop
+0x3c003186bb800000 nop                           ; nop
+
+NIR after vk_pipeline_shader_stage_to_nir: MESA_SHADER_COMPUTE prog 3 NIR:
+shader: MESA_SHADER_COMPUTE
+name: set query availability cs
+internal: true
+workgroup_size: 1, 1, 1
+max_subgroup_size: 128
+min_subgroup_size: 1
+decl_function main () (entrypoint)
+
+impl main {
+    block b0:   // preds:
+    32     %0 = load_const (0x00000000 = 0.000000)
+    32x2   %1 = @vulkan_resource_index (%0 (0x0)) (desc_set=0, binding=0, desc_type=SSBO, resource_type=unknown)
+    32x3   %2 = @load_workgroup_id
+    32     %3 = mov %2.x
+    32     %4 = load_const (0x00000000)
+    32     %5 = @load_push_constant (%4 (0x0)) (base=0, access=none, range=4, align_mul=4, align_offset=0)
+    32     %6 = load_const (0x00000000)
+    32     %7 = @load_push_constant (%6 (0x0)) (base=4, access=none, range=4, align_mul=4, align_offset=0)
+    32     %8 = load_const (0x00000000)
+    8      %9 = @load_push_constant (%8 (0x0)) (base=8, access=none, range=1, align_mul=1, align_offset=0)
+    32    %10 = iadd %7, %3
+    32    %11 = iadd %5, %10
+                @store_ssbo (%9, %1, %11) (wrmask=x, access=none, align_mul=1, align_offset=0, offset_shift=0)
+                // succs: b1
+    block b1:
+}
+
+Just before v3d_compile: MESA_SHADER_COMPUTE prog 3 NIR:
+shader: MESA_SHADER_COMPUTE
+name: set query availability cs
+internal: true
+workgroup_size: 1, 1, 1
+system_values_read: 0x00000000'00000000'00008000'00000000
+max_subgroup_size: 128
+min_subgroup_size: 1
+bit_sizes_int: 0x20
+separate_shader: true
+writes_memory: true
+decl_function main () (entrypoint)
+
+impl main {
+    block b0:   // preds:
+    32     %0 = load_const (0x00000000)
+    32x2  %12 = load_const (0x00000000, 0x00000000) = (0.000000, 0.000000)
+    32x3   %2 = @load_workgroup_id
+    32    %13 = @load_uniform (%0 (0x0)) (access=none, base=0, range=4, dest_type=uint32)
+    32    %14 = @load_uniform (%0 (0x0)) (access=none, base=4, range=4, dest_type=uint32)
+    8     %15 = @load_uniform (%0 (0x0)) (access=none, base=8, range=1, dest_type=uint8)
+    32    %10 = iadd %14, %2.x
+    32    %11 = iadd %13, %10
+                @store_ssbo (%15, %12 (0x0, 0x0), %11) (wrmask=x, access=none, align_mul=1, align_offset=0, offset_shift=0)
+                // succs: b1
+    block b1:
+}
+
+MESA_SHADER_COMPUTE prog 3/0 NIR:
+shader: MESA_SHADER_COMPUTE
+name: set query availability cs
+internal: true
+workgroup_size: 1, 1, 1
+system_values_read: 0x00000000'00000000'00008000'00000000
+max_subgroup_size: 128
+min_subgroup_size: 1
+bit_sizes_int: 0x20
+separate_shader: true
+flrp_lowered: true
+writes_memory: true
+decl_function main () (entrypoint)
+
+impl main {
+    block b0:  // preds:
+    32x3  %2 = @load_workgroup_id
+    32    %0 = load_const (0x00000000)
+    32    %4 = @load_uniform (%0 (0x0)) (access=none, base=4, range=4, dest_type=uint32)
+    32    %6 = iadd %4, %2.x
+    32    %3 = @load_uniform (%0 (0x0)) (access=none, base=0, range=4, dest_type=uint32)
+    32    %7 = iadd %3, %6
+    32x2  %1 = load_const (0x00000000, 0x00000000) = (0.000000, 0.000000)
+    8     %5 = @load_uniform (%0 (0x0)) (access=none, base=8, range=1, dest_type=uint8)
+               @store_ssbo (%5, %1 (0x0, 0x0), %7) (wrmask=x, access=none, align_mul=1, align_offset=0, offset_shift=0)
+               // succs: b1
+    block b1:
+}
+
+MESA_SHADER_COMPUTE prog 3/0 pre-opt VIR:
+BLOCK 0:
+mov t0, rf0
+mov t1, rf2
+nop t2; ldunif (0x0000ffff / 0.000000)
+and t3, t0, t2
+nop t4; ldunif (0x00000010 / 0.000000)
+shr t5, t0, t4
+and t6, t1, t2
+nop t7; ldunif (0x00000000 / 0.000000)
+nop t8; ldunif (push[1])
+add t9, t8, t3
+nop t10; ldunif (push[0])
+add t11, t10, t9
+nop t12; ldunif (push[2])
+nop t13; ldunif (ssbo[0])
+mov tmud, t12
+add tmuau, t13, t11 (0xfffffffd / -nan)
+nop null; thrsw
+tmuwt t14
+nop null; thrsw
+
+MESA_SHADER_COMPUTE prog 3/0 VIR:
+BLOCK 0:
+mov t0, rf0
+nop t2; ldunif (0x0000ffff / 0.000000)
+and t3, t0, t2
+nop t8; ldunif (push[1])
+add t9, t8, t3
+nop t10; ldunif (push[0])
+add t11, t10, t9
+nop t12; ldunif (push[2])
+nop t13; ldunif (ssbo[0])
+mov tmud, t12
+add tmuau, t13, t11 (0xfffffffd / -nan)
+nop null; thrsw
+tmuwt t14
+nop null; thrsw
+
+MESA_SHADER_COMPUTE prog 3/0 QPU:
+0x3c403186bb800000 nop                           ; nop                         ; ldunif (0x0000ffff / 0.000000)
+0x3c403180b582e000 and r0, rf0, r5               ; nop                         ; ldunif (push[1])
+0x3c40318138805000 add r1, r5, r0                ; nop                         ; ldunif (push[0])
+0x3c6031823880d000 add r2, r5, r1                ; nop                         ; thrsw; ldunif (push[2])
+0x3db0f2c6bbf40000 nop                           ; mov tmud, r5                ; thrsw; ldunifrf.r3 (ssbo[0])
+0x3c00318d38813000 add tmuau, r3, r2             ; nop (0xfffffffd / -nan)
+0x3c203184bb815000 tmuwt r4                      ; nop                         ; thrsw
+0x3c003186bb800000 nop                           ; nop
+0x3c003186bb800000 nop                           ; nop
+
+NIR after vk_pipeline_shader_stage_to_nir: MESA_SHADER_COMPUTE prog 4 NIR:
+shader: MESA_SHADER_COMPUTE
+name: reset occlusion query cs
+internal: true
+workgroup_size: 1, 1, 1
+max_subgroup_size: 128
+min_subgroup_size: 1
+decl_function main () (entrypoint)
+
+impl main {
+    block b0:   // preds:
+    32     %0 = load_const (0x00000000 = 0.000000)
+    32x2   %1 = @vulkan_resource_index (%0 (0x0)) (desc_set=0, binding=0, desc_type=SSBO, resource_type=unknown)
+    32x3   %2 = @load_workgroup_id
+    32     %3 = mov %2.x
+    32     %4 = load_const (0x00000000)
+    32     %5 = @load_push_constant (%4 (0x0)) (base=0, access=none, range=4, align_mul=4, align_offset=0)
+    32     %6 = load_const (0x00000000)
+    32     %7 = @load_push_constant (%6 (0x0)) (base=4, access=none, range=4, align_mul=4, align_offset=0)
+    32     %8 = iadd %7, %3
+    8      %9 = load_const (0x00)
+    32    %10 = iadd %5, %8
+                @store_ssbo (%9 (0x0), %1, %10) (wrmask=x, access=none, align_mul=1, align_offset=0, offset_shift=0)
+    32    %11 = load_const (0x00000004)
+    32    %12 = ushr %8, %11 (0x4)
+    32    %13 = load_const (0x0000000f = 15)
+    32    %14 = iand %8, %13 (0xf)
+    32    %15 = load_const (0x00000002)
+    32    %16 = ishl %14, %15 (0x2)
+    32    %17 = load_const (0x0000000a = 10)
+    32    %18 = ishl %12, %17 (0xa)
+    32    %19 = iadd %18, %16
+    32    %20 = load_const (0x00000000 = 0.000000)
+                @store_ssbo (%20 (0x0), %1, %19) (wrmask=x, access=none, align_mul=4, align_offset=0, offset_shift=0)
+                // succs: b1
+    block b1:
+}
+
+Just before v3d_compile: MESA_SHADER_COMPUTE prog 4 NIR:
+shader: MESA_SHADER_COMPUTE
+name: reset occlusion query cs
+internal: true
+workgroup_size: 1, 1, 1
+system_values_read: 0x00000000'00000000'00008000'00000000
+max_subgroup_size: 128
+min_subgroup_size: 1
+bit_sizes_int: 0x20
+separate_shader: true
+writes_memory: true
+decl_function main () (entrypoint)
+
+impl main {
+    block b0:   // preds:
+    32     %0 = load_const (0x00000000)
+    32x2  %21 = load_const (0x00000000, 0x00000000) = (0.000000, 0.000000)
+    32x3   %2 = @load_workgroup_id
+    32    %22 = @load_uniform (%0 (0x0)) (access=none, base=0, range=4, dest_type=uint32)
+    32    %23 = @load_uniform (%0 (0x0)) (access=none, base=4, range=4, dest_type=uint32)
+    32     %8 = iadd %23, %2.x
+    8      %9 = load_const (0x00)
+    32    %10 = iadd %22, %8
+                @store_ssbo (%9 (0x0), %21 (0x0, 0x0), %10) (wrmask=x, access=none, align_mul=1, align_offset=0, offset_shift=0)
+    32    %11 = load_const (0x00000004)
+    32    %12 = ushr %8, %11 (0x4)
+    32    %13 = load_const (0x0000000f = 15)
+    32    %14 = iand %8, %13 (0xf)
+    32    %15 = load_const (0x00000002)
+    32    %16 = ishl %14, %15 (0x2)
+    32    %17 = load_const (0x0000000a = 10)
+    32    %18 = ishl %12, %17 (0xa)
+    32    %19 = iadd %18, %16
+                @store_ssbo (%0 (0x0), %21 (0x0, 0x0), %19) (wrmask=x, access=none, align_mul=4, align_offset=0, offset_shift=0)
+                // succs: b1
+    block b1:
+}
+
+MESA_SHADER_COMPUTE prog 4/0 NIR:
+shader: MESA_SHADER_COMPUTE
+name: reset occlusion query cs
+internal: true
+workgroup_size: 1, 1, 1
+system_values_read: 0x00000000'00000000'00008000'00000000
+max_subgroup_size: 128
+min_subgroup_size: 1
+bit_sizes_int: 0x20
+separate_shader: true
+flrp_lowered: true
+writes_memory: true
+decl_function main () (entrypoint)
+
+impl main {
+    block b0:   // preds:
+    32x3   %2 = @load_workgroup_id
+    32     %0 = load_const (0x00000000)
+    32     %4 = @load_uniform (%0 (0x0)) (access=none, base=4, range=4, dest_type=uint32)
+    32     %5 = iadd %4, %2.x
+    32     %8 = load_const (0x00000004)
+    32     %9 = ushr %5, %8 (0x4)
+    32    %10 = load_const (0x0000000f = 15)
+    32    %11 = iand %5, %10 (0xf)
+    32     %3 = @load_uniform (%0 (0x0)) (access=none, base=0, range=4, dest_type=uint32)
+    32     %7 = iadd %3, %5
+    32    %14 = load_const (0x0000000a = 10)
+    32    %15 = ishl %9, %14 (0xa)
+    32    %12 = load_const (0x00000002)
+    32    %13 = ishl %11, %12 (0x2)
+    32x2   %1 = load_const (0x00000000, 0x00000000) = (0.000000, 0.000000)
+    8      %6 = load_const (0x00)
+                @store_ssbo (%6 (0x0), %1 (0x0, 0x0), %7) (wrmask=x, access=none, align_mul=1, align_offset=0, offset_shift=0)
+    32    %16 = iadd %15, %13
+                @store_ssbo (%0 (0x0), %1 (0x0, 0x0), %16) (wrmask=x, access=none, align_mul=4, align_offset=0, offset_shift=0)
+                // succs: b1
+    block b1:
+}
+
+MESA_SHADER_COMPUTE prog 4/0 pre-opt VIR:
+BLOCK 0:
+mov t0, rf0
+mov t1, rf2
+nop t2; ldunif (0x0000ffff / 0.000000)
+and t3, t0, t2
+nop t4; ldunif (0x00000010 / 0.000000)
+shr t5, t0, t4
+and t6, t1, t2
+nop t7; ldunif (0x00000000 / 0.000000)
+nop t8; ldunif (push[1])
+add t9, t8, t3
+nop t10; ldunif (0x00000004 / 0.000000)
+shr t11, t9, t10
+nop t12; ldunif (0x0000000f / 0.000000)
+and t13, t9, t12
+nop t14; ldunif (push[0])
+add t15, t14, t9
+nop t16; ldunif (0x0000000a / 0.000000)
+shl t17, t11, t16
+nop t18; ldunif (0x00000002 / 0.000000)
+shl t19, t13, t18
+nop t20; ldunif (ssbo[0])
+mov tmud, t7
+add tmuau, t20, t15 (0xfffffffd / -nan)
+add t21, t17, t19
+mov tmud, t7
+add tmua, t20, t21
+nop null; thrsw
+tmuwt t22
+nop null; thrsw
+
+MESA_SHADER_COMPUTE prog 4/0 VIR:
+BLOCK 0:
+mov t0, rf0
+nop t2; ldunif (0x0000ffff / 0.000000)
+and t3, t0, t2
+nop t8; ldunif (push[1])
+add t9, t8, t3
+shr t11, t9, 4
+and t13, t9, 15
+nop t14; ldunif (push[0])
+add t15, t14, t9
+shl t17, t11, 10
+shl t19, t13, 2
+nop t20; ldunif (ssbo[0])
+mov tmud, 0
+add tmuau, t20, t15 (0xfffffffd / -nan)
+add t21, t17, t19
+mov tmud, 0
+add tmua, t20, t21
+nop null; thrsw
+tmuwt t22
+nop null; thrsw
+
+MESA_SHADER_COMPUTE prog 4/0 QPU:
+0x3c403186bb800000 nop                           ; nop                         ; ldunif (0x0000ffff / 0.000000)
+0x3c403180b582e000 and r0, rf0, r5               ; nop                         ; ldunif (push[1])
+0x3c40318138805000 add r1, r5, r0                ; nop                         ; ldunif (push[0])
+0x3de032c438fcd000 add r4, r5, r1                ; mov tmud, 0
+0x3de031827d839004 shr r2, r1, 4                 ; nop
+0x3de03183b583900f and r3, r1, 15                ; nop
+0x3c403186bb800000 nop                           ; nop                         ; ldunif (ssbo[0])
+0x05e033407c97a00a shl r0, r2, 10                ; add tmuau, r5, r4 (0xfffffffd / -nan)
+0x3de031817c83b002 shl r1, r3, 2                 ; nop
+0x3de032c238fc8000 add r2, r0, r1                ; mov tmud, 0
+0x3c20318c38815000 add tmua, r5, r2              ; nop                         ; thrsw
+0x3c203186bb800000 nop                           ; nop                         ; thrsw
+0x3c003186bb800000 nop                           ; nop
+0x3c203183bb815000 tmuwt r3                      ; nop                         ; thrsw
+0x3c003186bb800000 nop                           ; nop
+0x3c003186bb800000 nop                           ; nop
+
+image: size 262208 rowPitch 1024
+NIR after vk_pipeline_shader_stage_to_nir: MESA_SHADER_VERTEX prog 5 NIR:
+shader: MESA_SHADER_VERTEX
+source_blake3: {0x71ba3b75, 0x920661f6, 0xe9319294, 0xe4f1a4e1, 0xe130f67a, 0x5691e3f0, 0x8f3f12cb, 0x72204e31}
+name: 
+api_subgroup_size: 16
+max_subgroup_size: 16
+min_subgroup_size: 16
+decl_var shader_in INTERP_MODE_NONE none vec2 pos (VERT_ATTRIB_GENERIC0.xy, 0, 0)
+decl_var shader_in INTERP_MODE_NONE none vec3 col (VERT_ATTRIB_GENERIC1.xyz, 0, 0)
+decl_var shader_out INTERP_MODE_NONE none vec4 .gl_Position (VARYING_SLOT_POS.xyzw, 0, 0)
+decl_var shader_out INTERP_MODE_NONE none vec3 vcol (VARYING_SLOT_VAR0.xyz, 0, 0)
+decl_function main () (entrypoint)
+
+impl main {
+    block b0:   // preds:
+    32     %0 = deref_var &pos (shader_in vec2)
+    32x2   %1 = @load_deref (%0) (access=none)
+    32     %4 = load_const (0x00000000 = 0.000000)
+    32     %5 = load_const (0x3f800000 = 1.000000)
+    32x4   %6 = vec4 %1.x, %1.y, %4 (0x0), %5 (0x3f800000)
+    32    %12 = deref_var &.gl_Position (shader_out vec4)
+                @store_deref (%12, %6) (wrmask=xyzw, access=none)
+    32     %9 = deref_var &col (shader_in vec3)
+    32x3  %10 = @load_deref (%9) (access=none)
+    32    %11 = deref_var &vcol (shader_out vec3)
+                @store_deref (%11, %10) (wrmask=xyz, access=none)
+                // succs: b1
+    block b1:
+}
+
+NIR after vk_pipeline_shader_stage_to_nir: MESA_SHADER_FRAGMENT prog 6 NIR:
+shader: MESA_SHADER_FRAGMENT
+source_blake3: {0xae299f0c, 0x9745d361, 0xcccf72cb, 0xa77a0b59, 0x0c00050f, 0x9773e665, 0xdcdfa7ac, 0x094cfee2}
+name: 
+api_subgroup_size: 16
+max_subgroup_size: 16
+min_subgroup_size: 16
+origin_upper_left: true
+decl_var shader_in INTERP_MODE_NONE none vec3 vcol (VARYING_SLOT_VAR0.xyz, 0, 0)
+decl_var shader_out INTERP_MODE_NONE none vec4 o (FRAG_RESULT_DATA0.xyzw, 0, 0)
+decl_function main () (entrypoint)
+
+impl main {
+    block b0:  // preds:
+    32    %0 = deref_var &vcol (shader_in vec3)
+    32x3  %1 = @load_deref (%0) (access=none)
+    32    %5 = load_const (0x3f800000 = 1.000000)
+    32x4  %6 = vec4 %1.x, %1.y, %1.z, %5 (0x3f800000)
+    32    %7 = deref_var &o (shader_out vec4)
+               @store_deref (%7, %6) (wrmask=xyzw, access=none)
+               // succs: b1
+    block b1:
+}
+
+Just before v3d_compile: MESA_SHADER_FRAGMENT prog 6 NIR:
+shader: MESA_SHADER_FRAGMENT
+source_blake3: {0xae299f0c, 0x9745d361, 0xcccf72cb, 0xa77a0b59, 0x0c00050f, 0x9773e665, 0xdcdfa7ac, 0x094cfee2}
+name: 
+inputs_read: 32
+outputs_written: 4
+api_subgroup_size: 16
+max_subgroup_size: 16
+min_subgroup_size: 16
+bit_sizes_int: 0x20
+separate_shader: true
+known_interpolation_qualifiers: true
+origin_upper_left: true
+inputs: 1
+outputs: 1
+decl_var shader_in INTERP_MODE_NONE none float vcol (VARYING_SLOT_VAR0.x, 0, 0)
+decl_var shader_in INTERP_MODE_NONE none float vcol#0 (VARYING_SLOT_VAR0.y, 0, 0)
+decl_var shader_in INTERP_MODE_NONE none float vcol#1 (VARYING_SLOT_VAR0.z, 0, 0)
+decl_var shader_out INTERP_MODE_NONE none vec4 o (FRAG_RESULT_DATA0.xyzw, 0, 0)
+decl_function main () (entrypoint)
+
+impl main {
+    block b0:   // preds:
+    32    %17 = deref_var &vcol (shader_in float)
+    32    %24 = load_const (0x00000000)
+    32    %25 = @load_input (%24 (0x0)) (base=0, range=1, component=0, dest_type=float32, io location=VARYING_SLOT_VAR0 slots=1)  // vcol
+    32    %19 = deref_var &vcol#0 (shader_in float)
+    32    %26 = load_const (0x00000000)
+    32    %27 = @load_input (%26 (0x0)) (base=0, range=1, component=1, dest_type=float32, io location=VARYING_SLOT_VAR0 slots=1)  // vcol
+    32    %21 = deref_var &vcol#1 (shader_in float)
+    32    %28 = load_const (0x00000000)
+    32    %29 = @load_input (%28 (0x0)) (base=0, range=1, component=2, dest_type=float32, io location=VARYING_SLOT_VAR0 slots=1)  // vcol
+    32     %5 = load_const (0x3f800000 = 1.000000)
+    32     %9 = deref_var &o (shader_out vec4)
+    32x4  %16 = vec4 %25, %27, %29, %5 (0x3f800000)
+    32    %30 = load_const (0x00000000)
+                @store_output (%16, %30 (0x0)) (base=0, range=1, wrmask=xyzw, component=0, src_type=float32, io location=FRAG_RESULT_DATA0 slots=1, xfb())  // o
+                // succs: b1
+    block b1:
+}
+
+MESA_SHADER_FRAGMENT prog 6/0 NIR:
+shader: MESA_SHADER_FRAGMENT
+source_blake3: {0xae299f0c, 0x9745d361, 0xcccf72cb, 0xa77a0b59, 0x0c00050f, 0x9773e665, 0xdcdfa7ac, 0x094cfee2}
+name: 
+inputs_read: 32
+outputs_written: 4
+api_subgroup_size: 16
+max_subgroup_size: 16
+min_subgroup_size: 16
+bit_sizes_int: 0x20
+separate_shader: true
+known_interpolation_qualifiers: true
+flrp_lowered: true
+origin_upper_left: true
+inputs: 1
+outputs: 1
+decl_var shader_in INTERP_MODE_NONE none float vcol (VARYING_SLOT_VAR0.x, 0, 0)
+decl_var shader_in INTERP_MODE_NONE none float vcol#0 (VARYING_SLOT_VAR0.y, 0, 0)
+decl_var shader_in INTERP_MODE_NONE none float vcol#1 (VARYING_SLOT_VAR0.z, 0, 0)
+decl_var shader_out INTERP_MODE_NONE none vec4 o (FRAG_RESULT_DATA0.xyzw, 0, 0)
+decl_function main () (entrypoint)
+
+impl main {
+    block b0:   // preds:
+    32     %1 = load_const (0x00000000)
+    32     %2 = @load_input (%1 (0x0)) (base=0, range=1, component=0, dest_type=float32, io location=VARYING_SLOT_VAR0 slots=1)  // vcol
+    32     %5 = @load_input (%1 (0x0)) (base=0, range=1, component=1, dest_type=float32, io location=VARYING_SLOT_VAR0 slots=1)  // vcol
+    32     %8 = @load_input (%1 (0x0)) (base=0, range=1, component=2, dest_type=float32, io location=VARYING_SLOT_VAR0 slots=1)  // vcol
+    32     %9 = load_const (0x3f800000 = 1.000000)
+    32x4  %11 = vec4 %2, %5, %8, %9 (0x3f800000)
+                @store_output (%11, %1 (0x0)) (base=0, range=1, wrmask=xyzw, component=0, src_type=float32, io location=FRAG_RESULT_DATA0 slots=1, xfb())  // o
+                // succs: b1
+    block b1:
+}
+
+MESA_SHADER_FRAGMENT prog 6/0 pre-opt VIR:
+BLOCK 0:
+msf t0
+mov t1, rf0
+mov t2, rf1
+mov t3, rf2
+nop t4; ldvary.rf0
+mov t5, r5
+fmul t6, t4, t1
+fadd t7, t6, r5
+nop t8; ldvary.rf0
+mov t9, r5
+fmul t10, t8, t1
+fadd t11, t10, r5
+nop t12; ldvary.rf0
+mov t13, r5
+fmul t14, t12, t1
+fadd t15, t14, r5
+nop t16; ldunif (0x00000000 / 0.000000)
+mov t17, t7
+mov t18, t11
+mov t19, t15
+nop t20; ldunif (0x3f800000 / 1.000000)
+mov t21, t17
+mov t22, t18
+mov t23, t19
+mov t24, t20
+mov t25, t21
+mov t26, t22
+mov t27, t23
+mov t28, t24
+nop null; thrsw
+vfpack tlb, t25, t26
+vfpack tlb, t27, t28
+
+MESA_SHADER_FRAGMENT prog 6/0 VIR:
+BLOCK 0:
+mov t1, rf0
+nop t4; ldvary.rf0
+fmul t6, t4, t1
+fadd t7, t6, r5
+nop t8; ldvary.rf0
+fmul t10, t8, t1
+fadd t11, t10, r5
+nop t12; ldvary.rf0
+fmul t14, t12, t1
+fadd t15, t14, r5
+nop null; thrsw
+vfpack tlb, t7, t11
+vfpack tlb, t15, 1.000000
+
+MESA_SHADER_FRAGMENT prog 6/0 QPU:
+0x3d103186bb800000 nop                           ; nop                         ; ldvary.r0
+0x5510b046bbc00000 nop                           ; fmul r1, r0, rf0            ; ldvary.r2
+0x553120c305ca9000 fadd rf3, r1, r5              ; fmul r3, r2, rf0            ; thrsw; ldvary.r4
+0x5420200405d2b000 fadd rf4, r3, r5              ; fmul r0, r4, rf0            ; thrsw
+0x3c00218505828000 fadd rf5, r0, r5              ; nop
+0x3c2031873583e0c4 vfpack tlb, rf3, rf4          ; nop                         ; thrsw
+0x3de031873583e168 vfpack tlb, rf5, 0x3f800000   ; nop
+0x3c003186bb800000 nop                           ; nop
+
+Just before v3d_compile: MESA_SHADER_VERTEX prog 5 NIR:
+shader: MESA_SHADER_VERTEX
+source_blake3: {0x71ba3b75, 0x920661f6, 0xe9319294, 0xe4f1a4e1, 0xe130f67a, 0x5691e3f0, 0x8f3f12cb, 0x72204e31}
+name: 
+inputs_read: 15-16
+outputs_written: 0,32
+api_subgroup_size: 16
+max_subgroup_size: 16
+min_subgroup_size: 16
+bit_sizes_int: 0x20
+separate_shader: true
+inputs: 2
+outputs: 2
+decl_var shader_in INTERP_MODE_NONE none vec2 pos (VERT_ATTRIB_GENERIC0.xy, 0, 0)
+decl_var shader_in INTERP_MODE_NONE none vec3 col (VERT_ATTRIB_GENERIC1.xyz, 1, 0)
+decl_var shader_out INTERP_MODE_NONE none vec4 .gl_Position (VARYING_SLOT_POS.xyzw, 0, 0)
+decl_var shader_out INTERP_MODE_NONE none float vcol (VARYING_SLOT_VAR0.x, 1, 0)
+decl_var shader_out INTERP_MODE_NONE none float vcol#0 (VARYING_SLOT_VAR0.y, 1, 0)
+decl_var shader_out INTERP_MODE_NONE none float vcol#1 (VARYING_SLOT_VAR0.z, 1, 0)
+decl_function main () (entrypoint)
+
+impl main {
+    block b0:   // preds:
+    32     %0 = deref_var &pos (shader_in vec2)
+    32x2   %1 = @load_deref (%0) (access=none)
+    32     %4 = load_const (0x00000000 = 0.000000)
+    32     %5 = load_const (0x3f800000 = 1.000000)
+    32     %9 = deref_var &col (shader_in vec3)
+    32x3  %10 = @load_deref (%9) (access=none)
+    32    %30 = deref_var &vcol (shader_out float)
+    32    %31 = mov %10.x
+                @store_deref (%30, %31) (wrmask=x, access=none)
+    32    %32 = deref_var &vcol#0 (shader_out float)
+    32    %33 = mov %10.y
+                @store_deref (%32, %33) (wrmask=x, access=none)
+    32    %34 = deref_var &vcol#1 (shader_out float)
+    32    %35 = mov %10.z
+                @store_deref (%34, %35) (wrmask=x, access=none)
+    32    %16 = deref_var &.gl_Position (shader_out vec4)
+    32x4  %29 = vec4 %1.x, %1.y, %4 (0x0), %5 (0x3f800000)
+                @store_deref (%16, %29) (wrmask=xyzw, access=none)
+                // succs: b1
+    block b1:
+}
+
+MESA_SHADER_VERTEX prog 5/0 NIR:
+shader: MESA_SHADER_VERTEX
+source_blake3: {0x71ba3b75, 0x920661f6, 0xe9319294, 0xe4f1a4e1, 0xe130f67a, 0x5691e3f0, 0x8f3f12cb, 0x72204e31}
+name: 
+inputs_read: 15-16
+outputs_written: 0,32
+api_subgroup_size: 16
+max_subgroup_size: 16
+min_subgroup_size: 16
+bit_sizes_int: 0x20
+separate_shader: true
+flrp_lowered: true
+inputs: 2
+outputs: 2
+decl_var shader_in INTERP_MODE_NONE none float pos (VERT_ATTRIB_GENERIC0.x, 0, 0)
+decl_var shader_in INTERP_MODE_NONE none float pos#0 (VERT_ATTRIB_GENERIC0.y, 0, 0)
+decl_var shader_in INTERP_MODE_NONE none float col (VERT_ATTRIB_GENERIC1.x, 1, 0)
+decl_var shader_in INTERP_MODE_NONE none float col#1 (VERT_ATTRIB_GENERIC1.y, 1, 0)
+decl_var shader_in INTERP_MODE_NONE none float col#2 (VERT_ATTRIB_GENERIC1.z, 1, 0)
+decl_var shader_out INTERP_MODE_NONE none float vcol (VARYING_SLOT_VAR0.x, 4, 0)
+decl_var shader_out INTERP_MODE_NONE none float vcol#3 (VARYING_SLOT_VAR0.y, 5, 0)
+decl_var shader_out INTERP_MODE_NONE none float vcol#4 (VARYING_SLOT_VAR0.z, 6, 0)
+decl_function main () (entrypoint)
+
+impl main {
+    block b0:   // preds:
+    32    %48 = @load_viewport_x_scale
+    32    %26 = load_const (0x00000000)
+    32    %27 = @load_input (%26 (0x0)) (base=0, range=1, component=0, dest_type=float32, io location=VERT_ATTRIB_GENERIC0 slots=1)  // pos
+    32    %29 = @load_input (%26 (0x0)) (base=0, range=1, component=1, dest_type=float32, io location=VERT_ATTRIB_GENERIC0 slots=1)  // pos
+    32    %31 = @load_input (%26 (0x0)) (base=1, range=1, component=0, dest_type=float32, io location=VERT_ATTRIB_GENERIC1 slots=1)  // col
+    32    %33 = @load_input (%26 (0x0)) (base=1, range=1, component=1, dest_type=float32, io location=VERT_ATTRIB_GENERIC1 slots=1)  // col
+    32    %35 = @load_input (%26 (0x0)) (base=1, range=1, component=2, dest_type=float32, io location=VERT_ATTRIB_GENERIC1 slots=1)  // col
+    32    %54 = @load_viewport_y_scale
+    32    %49 = fmul %27, %48
+                @store_output (%31, %26 (0x0)) (base=4, range=0, wrmask=x, component=0, src_type=uint32, io location=VARYING_SLOT_POS slots=1 no_validate, xfb())
+    32    %55 = fmul %29, %54
+    32    %51 = ffloor %49
+                @store_output (%33, %26 (0x0)) (base=5, range=0, wrmask=x, component=0, src_type=uint32, io location=VARYING_SLOT_POS slots=1 no_validate, xfb())
+    32    %57 = ffloor %55
+    32    %52 = f2i32 %51
+                @store_output (%35, %26 (0x0)) (base=6, range=0, wrmask=x, component=0, src_type=uint32, io location=VARYING_SLOT_POS slots=1 no_validate, xfb())
+    32    %58 = f2i32 %57
+                @store_output (%52, %26 (0x0)) (base=0, range=0, wrmask=x, component=0, src_type=uint32, io location=VARYING_SLOT_POS slots=1 no_validate, xfb())
+    32    %63 = @load_viewport_z_offset
+                @store_output (%58, %26 (0x0)) (base=1, range=0, wrmask=x, component=0, src_type=uint32, io location=VARYING_SLOT_POS slots=1 no_validate, xfb())
+                @store_output (%63, %26 (0x0)) (base=2, range=0, wrmask=x, component=0, src_type=uint32, io location=VARYING_SLOT_POS slots=1 no_validate, xfb())
+    32    %70 = load_const (0x3f800000 = 1065353216)
+                @store_output (%70 (0x3f800000), %26 (0x0)) (base=3, range=0, wrmask=x, component=0, src_type=uint32, io location=VARYING_SLOT_POS slots=1 no_validate, xfb())
+                // succs: b1
+    block b1:
+}
+
+MESA_SHADER_VERTEX prog 5/0 pre-opt VIR:
+BLOCK 0:
+nop t0; ldunif (vp_x_scale)
+nop t1; ldunif (0x00000000 / 0.000000)
+nop t2; ldunif (0x00000000 / 0.000000)
+ldvpmv_in t3, t2
+nop t4; ldunif (0x00000001 / 0.000000)
+ldvpmv_in t5, t4
+nop t6; ldunif (0x00000002 / 0.000000)
+ldvpmv_in t7, t6
+nop t8; ldunif (0x00000003 / 0.000000)
+ldvpmv_in t9, t8
+nop t10; ldunif (0x00000004 / 0.000000)
+ldvpmv_in t11, t10
+nop t12; ldunif (vp_y_scale)
+fmul t13, t3, t0
+stvpmv null, t10, t7
+fmul t14, t5, t12
+ffloor t15, t13
+nop t16; ldunif (0x00000005 / 0.000000)
+stvpmv null, t16, t9
+ffloor t17, t14
+ftoiz t18, t15
+nop t19; ldunif (0x00000006 / 0.000000)
+stvpmv null, t19, t11
+ftoiz t20, t17
+nop t21; ldunif (0x00000000 / 0.000000)
+stvpmv null, t21, t18
+nop t22; ldunif (vp_z_offset)
+nop t23; ldunif (0x00000001 / 0.000000)
+stvpmv null, t23, t20
+nop t24; ldunif (0x00000002 / 0.000000)
+stvpmv null, t24, t22
+nop t25; ldunif (0x3f800000 / 1.000000)
+nop t26; ldunif (0x00000003 / 0.000000)
+stvpmv null, t26, t25
+nop null; thrsw
+vpmwt null
+
+MESA_SHADER_VERTEX prog 5/0 VIR:
+BLOCK 0:
+nop t0; ldunif (vp_x_scale)
+nop t2; ldunif (0x00000000 / 0.000000)
+ldvpmv_in t3, t2
+nop t4; ldunif (0x00000001 / 0.000000)
+ldvpmv_in t5, t4
+nop t6; ldunif (0x00000002 / 0.000000)
+ldvpmv_in t7, t6
+nop t8; ldunif (0x00000003 / 0.000000)
+ldvpmv_in t9, t8
+nop t10; ldunif (0x00000004 / 0.000000)
+ldvpmv_in t11, t10
+nop t12; ldunif (vp_y_scale)
+fmul t13, t3, t0
+stvpmv null, t10, t7
+fmul t14, t5, t12
+ffloor t15, t13
+nop t16; ldunif (0x00000005 / 0.000000)
+stvpmv null, t16, t9
+ffloor t17, t14
+ftoiz t18, t15
+nop t19; ldunif (0x00000006 / 0.000000)
+stvpmv null, t19, t11
+ftoiz t20, t17
+nop t21; ldunif (0x00000000 / 0.000000)
+stvpmv null, t21, t18
+nop t22; ldunif (vp_z_offset)
+nop t23; ldunif (0x00000001 / 0.000000)
+stvpmv null, t23, t20
+nop t24; ldunif (0x00000002 / 0.000000)
+stvpmv null, t24, t22
+nop t25; ldunif (0x3f800000 / 1.000000)
+nop t26; ldunif (0x00000003 / 0.000000)
+stvpmv null, t26, t25
+nop null; thrsw
+vpmwt null
+
+MESA_SHADER_VERTEX prog 5/0 QPU:
+0x3c403186bb800000 nop                           ; nop                         ; ldunif (vp_x_scale)
+0x3d903186bb800000 nop                           ; nop                         ; ldunifrf.r0 (0x00000000 / 0.000000)
+0x3d906183bc800000 ldvpmv_in rf3, r0             ; nop                         ; ldunifrf.r1 (0x00000001 / 0.000000)
+0x5590a044bcb810c0 ldvpmv_in rf4, r1             ; fmul r1, rf3, r5            ; ldunifrf.r2 (0x00000002 / 0.000000)
+0x3d90e185bc802000 ldvpmv_in rf5, r2             ; nop                         ; ldunifrf.r3 (0x00000003 / 0.000000)
+0x3d912186bc803000 ldvpmv_in rf6, r3             ; nop                         ; ldunifrf.r4 (0x00000004 / 0.000000)
+0x3d902187bc804000 ldvpmv_in rf7, r4             ; nop                         ; ldunifrf.r0 (vp_y_scale)
+0x54402080f81bc105 stvpmv r4, rf5                ; fmul r2, rf4, r0            ; ldunif (0x00000005 / 0.000000)
+0x3c402180f8835180 stvpmv r5, rf6                ; nop                         ; ldunif (0x00000006 / 0.000000)
+0x3c003183f6801000 ffloor r3, r1                 ; nop
+0x3c402180f88351c0 stvpmv r5, rf7                ; nop                         ; ldunif (0x00000000 / 0.000000)
+0x3c003180f583b000 ftoiz r0, r3                  ; nop
+0x3c402180f8805000 stvpmv r5, r0                 ; nop                         ; ldunif (vp_z_offset)
+0x3d90b184f6802000 ffloor r4, r2                 ; nop                         ; ldunifrf.r2 (0x00000001 / 0.000000)
+0x3d90f181f583c000 ftoiz r1, r4                  ; nop                         ; ldunifrf.r3 (0x00000002 / 0.000000)
+0x3c002180f880a000 stvpmv r2, r1                 ; nop
+0x3c402180f882b000 stvpmv r3, r5                 ; nop                         ; ldunif (0x3f800000 / 1.000000)
+0x3d913186bb800000 nop                           ; nop                         ; ldunifrf.r4 (0x00000003 / 0.000000)
+0x3c002180f882c000 stvpmv r4, r5                 ; nop
+0x3c003186bb816000 vpmwt -                       ; nop
+0x3c203186bb800000 nop                           ; nop                         ; thrsw
+0x3c003186bb800000 nop                           ; nop
+0x3c003186bb800000 nop                           ; nop
+
+Just before v3d_compile: MESA_SHADER_VERTEX_BIN prog 5 NIR:
+shader: MESA_SHADER_VERTEX
+source_blake3: {0x71ba3b75, 0x920661f6, 0xe9319294, 0xe4f1a4e1, 0xe130f67a, 0x5691e3f0, 0x8f3f12cb, 0x72204e31}
+name: 
+inputs_read: 15-16
+outputs_written: 0,32
+api_subgroup_size: 16
+max_subgroup_size: 16
+min_subgroup_size: 16
+bit_sizes_int: 0x20
+separate_shader: true
+inputs: 2
+outputs: 2
+decl_var shader_in INTERP_MODE_NONE none vec2 pos (VERT_ATTRIB_GENERIC0.xy, 0, 0)
+decl_var shader_in INTERP_MODE_NONE none vec3 col (VERT_ATTRIB_GENERIC1.xyz, 1, 0)
+decl_var shader_out INTERP_MODE_NONE none vec4 .gl_Position (VARYING_SLOT_POS.xyzw, 0, 0)
+decl_var shader_out INTERP_MODE_NONE none float vcol (VARYING_SLOT_VAR0.x, 1, 0)
+decl_var shader_out INTERP_MODE_NONE none float vcol#0 (VARYING_SLOT_VAR0.y, 1, 0)
+decl_var shader_out INTERP_MODE_NONE none float vcol#1 (VARYING_SLOT_VAR0.z, 1, 0)
+decl_function main () (entrypoint)
+
+impl main {
+    block b0:   // preds:
+    32     %0 = deref_var &pos (shader_in vec2)
+    32x2   %1 = @load_deref (%0) (access=none)
+    32     %2 = load_const (0x00000000 = 0.000000)
+    32     %3 = load_const (0x3f800000 = 1.000000)
+    32     %4 = deref_var &col (shader_in vec3)
+    32x3   %5 = @load_deref (%4) (access=none)
+    32     %6 = deref_var &vcol (shader_out float)
+    32     %7 = mov %5.x
+                @store_deref (%6, %7) (wrmask=x, access=none)
+    32     %8 = deref_var &vcol#0 (shader_out float)
+    32     %9 = mov %5.y
+                @store_deref (%8, %9) (wrmask=x, access=none)
+    32    %10 = deref_var &vcol#1 (shader_out float)
+    32    %11 = mov %5.z
+                @store_deref (%10, %11) (wrmask=x, access=none)
+    32    %12 = deref_var &.gl_Position (shader_out vec4)
+    32x4  %13 = vec4 %1.x, %1.y, %2 (0x0), %3 (0x3f800000)
+                @store_deref (%12, %13) (wrmask=xyzw, access=none)
+                // succs: b1
+    block b1:
+}
+
+MESA_SHADER_VERTEX_BIN prog 5/0 NIR:
+shader: MESA_SHADER_VERTEX
+source_blake3: {0x71ba3b75, 0x920661f6, 0xe9319294, 0xe4f1a4e1, 0xe130f67a, 0x5691e3f0, 0x8f3f12cb, 0x72204e31}
+name: 
+inputs_read: 15-16
+outputs_written: 0,32
+api_subgroup_size: 16
+max_subgroup_size: 16
+min_subgroup_size: 16
+bit_sizes_int: 0x20
+separate_shader: true
+flrp_lowered: true
+inputs: 2
+outputs: 2
+decl_var shader_in INTERP_MODE_NONE none float pos (VERT_ATTRIB_GENERIC0.x, 0, 0)
+decl_var shader_in INTERP_MODE_NONE none float pos#0 (VERT_ATTRIB_GENERIC0.y, 0, 0)
+decl_var shader_out INTERP_MODE_NONE none vec4 .gl_Position (VARYING_SLOT_POS.xyzw, 0, 0)
+decl_function main () (entrypoint)
+
+impl main {
+    block b0:   // preds:
+    32    %26 = load_const (0x00000000)
+    32    %27 = @load_input (%26 (0x0)) (base=0, range=1, component=0, dest_type=float32, io location=VERT_ATTRIB_GENERIC0 slots=1)  // pos
+    32    %29 = @load_input (%26 (0x0)) (base=0, range=1, component=1, dest_type=float32, io location=VERT_ATTRIB_GENERIC0 slots=1)  // pos
+    32    %40 = @load_viewport_x_scale
+                @store_output (%27, %26 (0x0)) (base=0, range=0, wrmask=x, component=0, src_type=uint32, io location=VARYING_SLOT_POS slots=1 no_validate, xfb())  // .gl_Position
+    32    %41 = fmul %27, %40
+    32    %46 = @load_viewport_y_scale
+                @store_output (%29, %26 (0x0)) (base=1, range=0, wrmask=x, component=0, src_type=uint32, io location=VARYING_SLOT_POS slots=1 no_validate, xfb())  // .gl_Position
+    32    %43 = ffloor %41
+    32    %47 = fmul %29, %46
+                @store_output (%26 (0x0), %26 (0x0)) (base=2, range=0, wrmask=x, component=0, src_type=uint32, io location=VARYING_SLOT_POS slots=1 no_validate, xfb())  // .gl_Position
+    32    %44 = f2i32 %43
+    32    %49 = ffloor %47
+    32     %3 = load_const (0x3f800000 = 1065353216)
+                @store_output (%3 (0x3f800000), %26 (0x0)) (base=3, range=0, wrmask=x, component=0, src_type=uint32, io location=VARYING_SLOT_POS slots=1 no_validate, xfb())  // .gl_Position
+    32    %50 = f2i32 %49
+                @store_output (%44, %26 (0x0)) (base=4, range=0, wrmask=x, component=0, src_type=uint32, io location=VARYING_SLOT_POS slots=1 no_validate, xfb())  // .gl_Position
+                @store_output (%50, %26 (0x0)) (base=5, range=0, wrmask=x, component=0, src_type=uint32, io location=VARYING_SLOT_POS slots=1 no_validate, xfb())  // .gl_Position
+                // succs: b1
+    block b1:
+}
+
+MESA_SHADER_VERTEX_BIN prog 5/0 pre-opt VIR:
+BLOCK 0:
+nop t0; ldunif (0x00000000 / 0.000000)
+nop t1; ldunif (0x00000000 / 0.000000)
+ldvpmv_in t2, t1
+nop t3; ldunif (0x00000001 / 0.000000)
+ldvpmv_in t4, t3
+nop t5; ldunif (vp_x_scale)
+stvpmv null, t1, t2
+fmul t6, t2, t5
+nop t7; ldunif (vp_y_scale)
+stvpmv null, t3, t4
+ffloor t8, t6
+fmul t9, t4, t7
+nop t10; ldunif (0x00000002 / 0.000000)
+stvpmv null, t10, t0
+ftoiz t11, t8
+ffloor t12, t9
+nop t13; ldunif (0x3f800000 / 1.000000)
+nop t14; ldunif (0x00000003 / 0.000000)
+stvpmv null, t14, t13
+ftoiz t15, t12
+nop t16; ldunif (0x00000004 / 0.000000)
+stvpmv null, t16, t11
+nop t17; ldunif (0x00000005 / 0.000000)
+stvpmv null, t17, t15
+nop null; thrsw
+vpmwt null
+
+MESA_SHADER_VERTEX_BIN prog 5/0 VIR:
+BLOCK 0:
+nop t0; ldunif (0x00000000 / 0.000000)
+nop t1; ldunif (0x00000000 / 0.000000)
+ldvpmv_in t2, t1
+nop t3; ldunif (0x00000001 / 0.000000)
+ldvpmv_in t4, t3
+nop t5; ldunif (vp_x_scale)
+stvpmv null, t1, t2
+fmul t6, t2, t5
+nop t7; ldunif (vp_y_scale)
+stvpmv null, t3, t4
+ffloor t8, t6
+fmul t9, t4, t7
+nop t10; ldunif (0x00000002 / 0.000000)
+stvpmv null, t10, t0
+ftoiz t11, t8
+ffloor t12, t9
+nop t13; ldunif (0x3f800000 / 1.000000)
+nop t14; ldunif (0x00000003 / 0.000000)
+stvpmv null, t14, t13
+ftoiz t15, t12
+nop t16; ldunif (0x00000004 / 0.000000)
+stvpmv null, t16, t11
+nop t17; ldunif (0x00000005 / 0.000000)
+stvpmv null, t17, t15
+nop null; thrsw
+vpmwt null
+
+MESA_SHADER_VERTEX_BIN prog 5/0 QPU:
+0x3c403186bb800000 nop                           ; nop                         ; ldunif (0x00000000 / 0.000000)
+0x3d903186bb800000 nop                           ; nop                         ; ldunifrf.r0 (0x00000000 / 0.000000)
+0x3d906183bc800000 ldvpmv_in rf3, r0             ; nop                         ; ldunifrf.r1 (0x00000001 / 0.000000)
+0x3d90a184bc801000 ldvpmv_in rf4, r1             ; nop                         ; ldunifrf.r2 (vp_x_scale)
+0x559120c0f85b00c0 stvpmv r0, rf3                ; fmul r3, rf3, r2            ; ldunifrf.r4 (vp_y_scale)
+0x5590a040f89b1100 stvpmv r1, rf4                ; fmul r1, rf4, r4            ; ldunifrf.r2 (0x00000002 / 0.000000)
+0x3c003180f6803000 ffloor r0, r3                 ; nop
+0x3c402180f882a000 stvpmv r2, r5                 ; nop                         ; ldunif (0x3f800000 / 1.000000)
+0x3d903183f5838000 ftoiz r3, r0                  ; nop                         ; ldunifrf.r0 (0x00000003 / 0.000000)
+0x3c402180f8828000 stvpmv r0, r5                 ; nop                         ; ldunif (0x00000004 / 0.000000)
+0x3c003184f6801000 ffloor r4, r1                 ; nop
+0x3c402180f881d000 stvpmv r5, r3                 ; nop                         ; ldunif (0x00000005 / 0.000000)
+0x3c003181f583c000 ftoiz r1, r4                  ; nop
+0x3c002180f880d000 stvpmv r5, r1                 ; nop
+0x3c003186bb816000 vpmwt -                       ; nop
+0x3c203186bb800000 nop                           ; nop                         ; thrsw
+0x3c003186bb800000 nop                           ; nop
+0x3c003186bb800000 nop                           ; nop
+
+@createbuf_aligned 4096 default_vi_attributes_0x1000
+@createbuf_aligned 4096 device_alloc_0x9000
+@createbuf_aligned 4096 pipeline shader assembly_0x4a000
+@createbuf_aligned 4096 device_alloc_0x4b000
+@createbuf_aligned 4096 CL_0x4c000
+@createbuf_aligned 4096 CL_0x4d000
+@createbuf_aligned 4096 tile_alloc_0x4e000
+@createbuf_aligned 4096 TSDA_0x52000
+@createbuf_aligned 4096 CL_0x53000
+
+@buffer CL_0x4c000
+@format ctrllist  /* [CL_0x4c000+0x00000000] */
+NUMBER_OF_LAYERS
+    Number of Layers: 1
+TILE_BINNING_MODE_CFG
+    tile allocation initial block size: 1 /* tile allocation initial block size 128b */
+    tile allocation block size: 0 /* tile allocation block size 64b */
+    Number of Render Targets: 1
+    Maximum BPP of all render targets: 0 /* 32 */
+    Multisample Mode (4x): 0 /* false */
+    Double-buffer in non-ms mode: 0 /* false */
+    Width (in pixels): 256
+    Height (in pixels): 256
+CLEAR_VCD_CACHE
+START_TILE_BINNING
+VCM_CACHE_SIZE
+    Number of 16-vertex batches for binning: 4
+    Number of 16-vertex batches for rendering: 4
+GL_SHADER
+    number of attribute arrays: 2
+    address: [CL_0x4d000+0x00000080] /* 0x0004d080 */
+CFG_BITS
+    Enable Forward Facing Primitive: 1 /* true */
+    Enable Reverse Facing Primitive: 1 /* true */
+    Clockwise Primitives: 1 /* true */
+    Enable Depth Offset: 0 /* false */
+    Line Rasterization: 1 /* perp end caps */
+    Rasterizer Oversample Mode: 0
+    Direct3D Wireframe triangles mode: 0 /* false */
+    Depth-Test Function: 7 /* ALWAYS */
+    Z updates enable: 0 /* false */
+    Early Z enable: 0 /* false */
+    Early Z updates enable: 0 /* false */
+    Stencil enable: 0 /* false */
+    Blend enable: 0 /* false */
+    Direct3D 'Point-fill' mode: 0 /* false */
+    Direct3D Provoking Vertex: 1 /* true */
+ZERO_ALL_FLATSHADE_FLAGS
+ZERO_ALL_NOPERSPECTIVE_FLAGS
+ZERO_ALL_CENTROID_FLAGS
+CLIP
+    Clip Window Left Pixel Coordinate: 0
+    Clip Window Bottom Pixel Coordinate: 0
+    Clip Window Width in pixels: 256
+    Clip Window Height in pixels: 256
+CLIPPER_XY
+    Viewport Half-Width in 1/256th of pixel: 32768.000000
+    Viewport Half-Height in 1/256th of pixel: 32768.000000
+CLIPPER_Z
+    Viewport Z Scale (Zc to Zs): 1.000000
+    Viewport Z Offset (Zc to Zs): 0.000000
+CLIPZ
+    Minimum Zw: 0.000000
+    Maximum Zw: 1.000000
+VIEWPORT_OFFSET
+    Fine X: 128.000000
+    Coarse X: 0
+    Fine Y: 128.000000
+    Coarse Y: 0
+OCCLUSION_QUERY_COUNTER_ENABLE
+    address: [null]
+LINE_WIDTH
+    Line width: 1.000000
+POINT_SIZE
+    Point Size: 1.000000
+SAMPLE_STATE
+    Mask: 15
+    Coverage: 1.000000
+COLOR_WMASKS
+    Mask: 65520
+VERTEX_ARRAY_PRIMS
+    mode: 4 /* TRIANGLES */
+    Length: 3
+    Index of First Vertex: 0
+FLUSH
+
+
+
+@format blank 3988 /* [CL_0x4c000+0x0000006c..0x00000fff] */
+
+@buffer CL_0x4d000
+@format binary /* [CL_0x4d000+0x00000000] */
+0x47000000 0x00000000 0x00000001 0x00000002 0x00000003 0x00000004 0x47000000 0x00000005 
+0x00000006 0x00000000 0x00000000 0x00000001 0x00000002 0x3f800000 0x00000003 0x00000000 
+0x00000000 0x00000001 0x47000000 0x47000000 0x00000002 0x3f800000 0x00000003 0x00000004 
+0x00000005 
+@format blank 28 /* [CL_0x4d000+0x00000064..0x0000007f] */
+@format shadrec_gl_main
+    Point size in shaded vertex data: 0 /* false */
+    Enable clipping: 1 /* true */
+    Vertex ID read by coordinate shader: 0 /* false */
+    Instance ID read by coordinate shader: 0 /* false */
+    Base Instance ID read by coordinate shader: 0 /* false */
+    Vertex ID read by vertex shader: 0 /* false */
+    Instance ID read by vertex shader: 0 /* false */
+    Base Instance ID read by vertex shader: 0 /* false */
+    Fragment shader does Z writes: 0 /* false */
+    Turn off early-z test: 0 /* false */
+    Coordinate shader has separate input and output VPM blocks: 0 /* false */
+    Vertex shader has separate input and output VPM blocks: 0 /* false */
+    Fragment shader uses real pixel centre W in addition to centroid W2: 1 /* true */
+    Enable Sample Rate Shading: 0 /* false */
+    Any shader reads hardware-written Primitive ID: 0 /* false */
+    Insert Primitive ID as first varying to fragment shader: 0 /* false */
+    Turn off scoreboard: 0 /* false */
+    Do scoreboard wait on first thread switch: 0 /* false */
+    Disable implicit point/line varyings: 1 /* true */
+    No prim pack: 0 /* false */
+    Number of varyings in Fragment Shader: 3
+    Coordinate Shader output VPM segment size: 1
+    Min Coord Shader output segments required in play in addition to VCM cache size: 0
+    Coordinate Shader input VPM segment size: 1
+    Min Coord Shader input segments required in play: 1
+    Vertex Shader output VPM segment size: 1
+    Min Vertex Shader output segments required in play in addition to VCM cache size: 0
+    Vertex Shader input VPM segment size: 1
+    Min Vertex Shader input segments required in play: 1
+    Address of default attribute values: [default_vi_attributes_0x1000+0x00000000] /* 0x00001000 */
+    Fragment Shader 4-way threadable: 1 /* true */
+    Fragment Shader start in final thread section: 0 /* false */
+    Fragment Shader Propagate NaNs: 1 /* true */
+    Fragment Shader Code Address: [pipeline shader assembly_0x4a000+0x00000148] /* 0x0004a148 */
+    Fragment Shader Uniforms Address: [CL_0x4d000+0x00000000] /* 0x0004d000 */
+    Vertex Shader 4-way threadable: 1 /* true */
+    Vertex Shader start in final thread section: 1 /* true */
+    Vertex Shader Propagate NaNs: 1 /* true */
+    Vertex Shader Code Address: [pipeline shader assembly_0x4a000+0x00000000] /* 0x0004a000 */
+    Vertex Shader Uniforms Address: [CL_0x4d000+0x00000000] /* 0x0004d000 */
+    Coordinate Shader 4-way threadable: 1 /* true */
+    Coordinate Shader start in final thread section: 1 /* true */
+    Coordinate Shader Propagate NaNs: 1 /* true */
+    Coordinate Shader Code Address: [pipeline shader assembly_0x4a000+0x000000b8] /* 0x0004a0b8 */
+    Coordinate Shader Uniforms Address: [CL_0x4d000+0x0000003c] /* 0x0004d03c */
+@format shadrec_gl_attr /* 0 */
+    Address: [device_alloc_0x4b000+0x00000000] /* 0x0004b000 */
+    Vec size: 2
+    Type: 2 /* Attribute float */
+    Signed int type: 0 /* false */
+    Normalized int type: 0 /* false */
+    Read as int/uint: 0 /* false */
+    Number of values read by Coordinate shader: 2
+    Number of values read by Vertex shader: 2
+    Instance Divisor: 0
+    Stride: 20
+    Maximum Index: 3
+@format shadrec_gl_attr /* 1 */
+    Address: [device_alloc_0x4b000+0x00000008] /* 0x0004b008 */
+    Vec size: 3
+    Type: 2 /* Attribute float */
+    Signed int type: 0 /* false */
+    Normalized int type: 0 /* false */
+    Read as int/uint: 0 /* false */
+    Number of values read by Coordinate shader: 0
+    Number of values read by Vertex shader: 3
+    Instance Divisor: 0
+    Stride: 20
+    Maximum Index: 3
+
+@format ctrllist  /* [CL_0x4d000+0x000000c4] */
+IMPLICIT_TILE_COORDS
+END_LOADS
+PRIM_LIST_FORMAT
+    primitive type: 2 /* List Triangles */
+    tri strip or fan: 0 /* false */
+SET_INSTANCEID
+    Instance ID: 0
+BRANCH_IMPLICIT_TILE
+    tile list set number: 0
+STORE
+    Buffer to Store: 0 /* Render target 0 */
+    Memory Format: 0 /* Raster */
+    Flip Y: 0 /* false */
+    Dither Mode: 0 /* None */
+    Decimate mode: 0 /* sample 0 */
+    Output Image Format: 27 /* rgba8 */
+    Clear buffer being stored: 1 /* true */
+    Channel Reverse: 0 /* false */
+    R/B swap: 1 /* true */
+    Height in UB or Stride: 1024
+    Height: 0
+    Address: [device_alloc_0x9000+0x00000000] /* 0x00009000 */
+END_TILE
+RETURN
+
+
+@format blank 3874 /* [CL_0x4d000+0x000000de..0x00000fff] */
+
+@buffer CL_0x53000
+@format ctrllist  /* [CL_0x53000+0x00000000] */
+TILE_RENDERING_MODE_CFG_COMMON
+    Number of Render Targets: 1
+    Image Width (pixels): 256
+    Image Height (pixels): 256
+    Maximum BPP of all render targets: 0 /* 32 */
+    Multisample Mode (4x): 0 /* false */
+    Double-buffer in non-ms mode: 0 /* false */
+    Early-Z Test and Update Direction: 0 /* Early-Z direction LT/LE */
+    Early-Z disable: 1 /* true */
+    Internal Depth Type: 0 /* depth_32f */
+    Early Depth/Stencil Clear: 0 /* false */
+TILE_RENDERING_MODE_CFG_CLEAR_COLORS_PART1
+    Render Target number: 0
+    Clear Color low 32 bits: 4279897359
+    Clear Color next 24 bits: 0
+TILE_RENDERING_MODE_CFG_COLOR
+    Render Target 0 Internal BPP: 0 /* 32 */
+    Render Target 0 Internal Type: 2 /* 8 */
+    Render Target 0 Clamp: 0 /* none */
+    Render Target 1 Internal BPP: 0 /* 32 */
+    Render Target 1 Internal Type: 0 /* 8i */
+    Render Target 1 Clamp: 0 /* none */
+    Render Target 2 Internal BPP: 0 /* 32 */
+    Render Target 2 Internal Type: 0 /* 8i */
+    Render Target 2 Clamp: 0 /* none */
+    Render Target 3 Internal BPP: 0 /* 32 */
+    Render Target 3 Internal Type: 0 /* 8i */
+    Render Target 3 Clamp: 0 /* none */
+TILE_RENDERING_MODE_CFG_ZS_CLEAR_VALUES
+    Stencil Clear Value: 0
+    Z Clear Value: 1.000000
+TILE_LIST_INITIAL_BLOCK_SIZE
+    Size of first block in chained tile lists: 1 /* tile allocation block size 128b */
+    Use auto-chained tile lists: 1 /* true */
+MULTICORE_RENDERING_SUPERTILE_CFG
+    Supertile Width in Tiles: 1
+    Supertile Height in Tiles: 1
+    Total Frame Width in Supertiles: 4
+    Total Frame Height in Supertiles: 4
+    Total Frame Width in Tiles: 4
+    Total Frame Height in Tiles: 4
+    Multicore Enable: 0 /* false */
+    Supertile Raster Order: 0 /* false */
+    Number of Bin Tile Lists: 1
+TILE_COORDS
+    tile column number: 0
+    tile row number: 0
+END_LOADS
+STORE
+    Buffer to Store: 8 /* None */
+    Memory Format: 0 /* Raster */
+    Flip Y: 0 /* false */
+    Dither Mode: 0 /* None */
+    Decimate mode: 0 /* sample 0 */
+    Output Image Format: 0 /* srgb8_alpha8 */
+    Clear buffer being stored: 0 /* false */
+    Channel Reverse: 0 /* false */
+    R/B swap: 0 /* false */
+    Height in UB or Stride: 0
+    Height: 0
+    Address: [null]
+CLEAR
+    Clear all Render Targets: 1 /* true */
+    Clear Z/Stencil Buffer: 1 /* true */
+END_TILE
+TILE_COORDS
+    tile column number: 0
+    tile row number: 0
+END_LOADS
+STORE
+    Buffer to Store: 8 /* None */
+    Memory Format: 0 /* Raster */
+    Flip Y: 0 /* false */
+    Dither Mode: 0 /* None */
+    Decimate mode: 0 /* sample 0 */
+    Output Image Format: 0 /* srgb8_alpha8 */
+    Clear buffer being stored: 0 /* false */
+    Channel Reverse: 0 /* false */
+    R/B swap: 0 /* false */
+    Height in UB or Stride: 0
+    Height: 0
+    Address: [null]
+END_TILE
+CLEAR_VCD_CACHE
+MULTICORE_RENDERING_TILE_LIST_BASE
+    Tile List Set Number: 0
+    address: [tile_alloc_0x4e000+0x00000000] /* 0x0004e000 */
+GENERIC_TILE_LIST
+    start: [CL_0x4d000+0x000000c4] /* 0x0004d0c4 */
+    end: [CL_0x4d000+0x000000de] /* 0x0004d0de */
+SUPERTILE_COORDS
+    column number in supertiles: 0
+    row number in supertiles: 0
+SUPERTILE_COORDS
+    column number in supertiles: 1
+    row number in supertiles: 0
+SUPERTILE_COORDS
+    column number in supertiles: 2
+    row number in supertiles: 0
+SUPERTILE_COORDS
+    column number in supertiles: 3
+    row number in supertiles: 0
+SUPERTILE_COORDS
+    column number in supertiles: 0
+    row number in supertiles: 1
+SUPERTILE_COORDS
+    column number in supertiles: 1
+    row number in supertiles: 1
+SUPERTILE_COORDS
+    column number in supertiles: 2
+    row number in supertiles: 1
+SUPERTILE_COORDS
+    column number in supertiles: 3
+    row number in supertiles: 1
+SUPERTILE_COORDS
+    column number in supertiles: 0
+    row number in supertiles: 2
+SUPERTILE_COORDS
+    column number in supertiles: 1
+    row number in supertiles: 2
+SUPERTILE_COORDS
+    column number in supertiles: 2
+    row number in supertiles: 2
+SUPERTILE_COORDS
+    column number in supertiles: 3
+    row number in supertiles: 2
+SUPERTILE_COORDS
+    column number in supertiles: 0
+    row number in supertiles: 3
+SUPERTILE_COORDS
+    column number in supertiles: 1
+    row number in supertiles: 3
+SUPERTILE_COORDS
+    column number in supertiles: 2
+    row number in supertiles: 3
+SUPERTILE_COORDS
+    column number in supertiles: 3
+    row number in supertiles: 3
+END_RENDER
+
+
+
+@format blank 3945 /* [CL_0x53000+0x00000097..0x00000fff] */
+@buffer default_vi_attributes_0x1000
+@format binary /* [default_vi_attributes_0x1000+0x00000000] */
+0x00000000 0x00000000 0x00000000 0x3f800000 0x00000000 0x00000000 0x00000000 0x3f800000 
+0x00000000 0x00000000 0x00000000 0x3f800000 0x00000000 0x00000000 0x00000000 0x3f800000 
+0x00000000 0x00000000 0x00000000 0x3f800000 0x00000000 0x00000000 0x00000000 0x3f800000 
+0x00000000 0x00000000 0x00000000 0x3f800000 0x00000000 0x00000000 0x00000000 0x3f800000 
+0x00000000 0x00000000 0x00000000 0x3f800000 0x00000000 0x00000000 0x00000000 0x3f800000 
+0x00000000 0x00000000 0x00000000 0x3f800000 0x00000000 0x00000000 0x00000000 0x3f800000 
+0x00000000 0x00000000 0x00000000 0x3f800000 0x00000000 0x00000000 0x00000000 0x3f800000 
+0x00000000 0x00000000 0x00000000 0x3f800000 0x00000000 0x00000000 0x00000000 0x3f800000 
+
+@format blank 3840 /* [default_vi_attributes_0x1000+0x00000100..0x00000fff] */
+
+@buffer device_alloc_0x9000
+
+@format blank 266240 /* [device_alloc_0x9000+0x00000000..0x00040fff] */
+
+@buffer pipeline shader assembly_0x4a000
+@format binary /* [pipeline shader assembly_0x4a000+0x00000000] */
+0xbb800000 0x3c403186 0xbb800000 0x3d903186 0xbc800000 0x3d906183 0xbcb810c0 0x5590a044 
+0xbc802000 0x3d90e185 0xbc803000 0x3d912186 0xbc804000 0x3d902187 0xf81bc105 0x54402080 
+0xf8835180 0x3c402180 0xf6801000 0x3c003183 0xf88351c0 0x3c402180 0xf583b000 0x3c003180 
+0xf8805000 0x3c402180 0xf6802000 0x3d90b184 0xf583c000 0x3d90f181 0xf880a000 0x3c002180 
+0xf882b000 0x3c402180 0xbb800000 0x3d913186 0xf882c000 0x3c002180 0xbb816000 0x3c003186 
+0xbb800000 0x3c203186 0xbb800000 0x3c003186 0xbb800000 0x3c003186 0xbb800000 0x3c403186 
+0xbb800000 0x3d903186 0xbc800000 0x3d906183 0xbc801000 0x3d90a184 0xf85b00c0 0x559120c0 
+0xf89b1100 0x5590a040 0xf6803000 0x3c003180 0xf882a000 0x3c402180 0xf5838000 0x3d903183 
+0xf8828000 0x3c402180 0xf6801000 0x3c003184 0xf881d000 0x3c402180 0xf583c000 0x3c003181 
+0xf880d000 0x3c002180 0xbb816000 0x3c003186 0xbb800000 0x3c203186 0xbb800000 0x3c003186 
+0xbb800000 0x3c003186 0xbb800000 0x3d103186 0xbbc00000 0x5510b046 0x05ca9000 0x553120c3 
+0x05d2b000 0x54202004 0x05828000 0x3c002185 0x3583e0c4 0x3c203187 0x3583e168 0x3de03187 
+0xbb800000 0x3c003186 
+@format blank 3704 /* [pipeline shader assembly_0x4a000+0x00000188..0x00000fff] */
+
+@buffer device_alloc_0x4b000
+@format binary /* [device_alloc_0x4b000+0x00000000] */
+0x00000000 0xbf4ccccd 0x3f800000 0x00000000 0x00000000 0x3f4ccccd 0x3f4ccccd 0x00000000 
+0x3f800000 0x00000000 0xbf4ccccd 0x3f4ccccd 0x00000000 0x00000000 0x3f800000 
+@format blank 4036 /* [device_alloc_0x4b000+0x0000003c..0x00000fff] */
+
+@buffer tile_alloc_0x4e000
+
+@format blank 16384 /* [tile_alloc_0x4e000+0x00000000..0x00003fff] */
+
+@buffer TSDA_0x52000
+
+@format blank 4096 /* [TSDA_0x52000+0x00000000..0x00000fff] */
+
+@add_bin 0
+  [CL_0x4c000+0x00000000] /* 0x0004c000 */
+  [CL_0x4c000+0x0000006c] /* 0x0004c06c */
+  [tile_alloc_0x4e000+0x00000000] /* 0x0004e000 */
+  16384
+  [TSDA_0x52000+0x00000000] /* 0x00052000 */
+@wait_bin_all_cores
+@add_render 0
+  [CL_0x53000+0x00000000] /* 0x00053000 */
+  [CL_0x53000+0x00000097] /* 0x00053097 */
+  [tile_alloc_0x4e000+0x00000000] /* 0x0004e000 */
+@wait_render_all_cores
+submitted

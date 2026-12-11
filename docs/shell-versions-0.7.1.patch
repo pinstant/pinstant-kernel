@@ -1,0 +1,86 @@
+--- a/runtime/libpinshell/shell_system.c	2026-12-05 17:37:18.669251300 +0000
++++ b/runtime/libpinshell/shell_system.c
+@@ -34,6 +34,7 @@
+ struct ver {
+     long n;                             // folder name / manifest "version"
+     char name[32];                      // manifest "version_name" ("" = none)
++    char title[64];                     // manifest "title"
+     uint64_t size;
+ };
+ 
+@@ -51,12 +52,13 @@
+     struct ver v[MAX_VERS];             // newest first
+ } vs;
+ 
+-static void read_manifest(int root, const char *path, long *ver, char *name, size_t cap)
++static void read_manifest(int root, const char *path, long *ver, char *name, size_t cap, char *title, size_t tcap)
+ {
+     size_t len;
+     char *js = psa_read(root, path, &len);
+     if (ver) *ver = -1;
+     if (name && cap) name[0] = 0;
++    if (title && tcap) title[0] = 0;
+     if (!js) return;
+     int max = (int)(len / 2) + 64;
+     json_tok_t *t = malloc(sizeof *t * (size_t)max);
+@@ -65,6 +67,7 @@
+         int64_t v;
+         if (ver && json_get_int(js, t, n, 0, "version", &v) == 0) *ver = (long)v;
+         if (name && json_get_str(js, t, n, 0, "version_name", name, cap) < 0) name[0] = 0;
++        if (title && json_get_str(js, t, n, 0, "title", title, tcap) < 0) title[0] = 0;
+     }
+     free(t);
+     free(js);
+@@ -131,7 +134,7 @@
+         vs.inited = 1;
+         vs.gen = 1;
+         snprintf(vs.id, sizeof vs.id, "%s", psa_self_id());
+-        read_manifest(PSA_ROOT_GAME, "manifest.json", &vs.running, vs.running_name, sizeof vs.running_name);
++        read_manifest(PSA_ROOT_GAME, "manifest.json", &vs.running, vs.running_name, sizeof vs.running_name, 0, 0);
+     }
+     vs.t = psa_now_ms();
+     vs.n = 0;
+@@ -143,7 +146,7 @@
+         for (int i = 0; i < vs.n; i++) {
+             char p[200];
+             snprintf(p, sizeof p, "shells/%s/%ld/manifest.json", vs.id, vs.v[i].n);
+-            read_manifest(PSA_ROOT_SYSTEM, p, 0, vs.v[i].name, sizeof vs.v[i].name);
++            read_manifest(PSA_ROOT_SYSTEM, p, 0, vs.v[i].name, sizeof vs.v[i].name, vs.v[i].title, sizeof vs.v[i].title);
+         }
+         read_shell_json();
+     } else {
+@@ -191,15 +194,21 @@
+     memset(o, 0, sizeof *o);
+     if (!vs.sys) {                      // only the running one
+         if (i != 0) return -1;
+-        if (vs.running_name[0]) snprintf(o->version, sizeof o->version, "%s", vs.running_name);
+-        else snprintf(o->version, sizeof o->version, "%ld", vs.running);
++        snprintf(o->version, sizeof o->version, "%ld", vs.running);
++        o->number = vs.running;
++        snprintf(o->name, sizeof o->name, "%s", vs.running_name);
+         o->installed = o->running = o->active = 1;
+         return 0;
+     }
+     if (i < 0 || i >= vs.n) return -1;
+     const struct ver *v = &vs.v[i];
+-    if (v->name[0]) snprintf(o->version, sizeof o->version, "%s", v->name);
+-    else snprintf(o->version, sizeof o->version, "%ld", v->n);
++    // 0.7.1: version is the folder number (unique: version_name, e.g. a build
++    // date, can repeat, so every entry looked the same and pinning by it
++    // picked the newest); the name and title are for the list.
++    snprintf(o->version, sizeof o->version, "%ld", v->n);
++    o->number = v->n;
++    snprintf(o->name, sizeof o->name, "%s", v->name);
++    snprintf(o->title, sizeof o->title, "%s", v->title);
+     o->installed = 1;
+     o->running = v->n == vs.running;
+     o->active = i == active_index();
+@@ -244,7 +253,7 @@
+     for (int i = 0; i < vs.n; i++) {
+         char num[24];
+         snprintf(num, sizeof num, "%ld", vs.v[i].n);
+-        if (!strcmp(version, num) || (vs.v[i].name[0] && !strcmp(version, vs.v[i].name))) return write_choice(vs.v[i].n);
++        if (!strcmp(version, num)) return write_choice(vs.v[i].n);   // by number only (names can repeat)
+     }
+     return -1;                          // only in the store: not supported yet
+ }

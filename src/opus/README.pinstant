@@ -1,0 +1,13 @@
+libopus1.6.1, upstream unmodified C/header sources.
+https://opus-codec.org/downloads/
+https://downloads.xiph.org/releases/opus/opus-1.6.1.tar.gz
+SHA2566ffcb593207be92584df15b32466ed64bbec99109f007c82205f0194572411a1
+License: see COPYING and individual source notices (BSD-3-Clause).
+
+Pinstant builds the portable fixed-point implementation with OPUS_BUILD,
+FIXED_POINT, DISABLE_FLOAT_API and VAR_ARRAYS. DRED, neural postprocessing,
+CPU runtime dispatch and platform assembly are not enabled. sources.txt is
+the concatenation of upstream OPUS_SOURCES, CELT_SOURCES, SILK_SOURCES and
+SILK_SOURCES_FIXED from their *_sources.mk manifests. Encoder symbols are
+removed from the kernel by section garbage collection; host tests can use
+the encoder to generate exact packet/container fixtures.

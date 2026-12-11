@@ -1,0 +1,45 @@
+{
+  "sdk": "1.0.0",
+  "manifest": {
+    "id": "org.pinstant.test.hang",
+    "title": "Hang Test",
+    "version": 1,
+    "version_name": "1.0.0",
+    "creator": {
+      "id": "pinstant",
+      "name": "Pinstant SDK"
+    },
+    "category": "Test",
+    "age_rating": {
+      "system": "PEGI",
+      "value": 3
+    },
+    "description": "Kernel test (agent A): hangs on purpose so the app watcher can be checked. 1 = busy loop in the app, 2 = stuck inside a kernel call (WATCH_SELFTEST kernels), 3 = loading hint 12 s then 8 s of work (must survive), 4 = ignore a quit request.",
+    "license": "GPL-2.0-or-later",
+    "links": [],
+    "media": {
+      "icon": "media/icon.png",
+      "hero": "media/hero.png",
+      "logo": "media/logo.png",
+      "card": "media/card.png",
+      "cover": "media/cover.png"
+    }
+  },
+  "build": {
+    "sources": [
+      "src/*.c"
+    ],
+    "include": [
+      "src"
+    ],
+    "libs": [],
+    "defines": [],
+    "cflags": [
+      "-Wall",
+      "-Wextra",
+      "-Wno-unused-parameter"
+    ],
+    "stack_size": 262144,
+    "data": []
+  }
+}

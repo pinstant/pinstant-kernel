@@ -1,0 +1,140 @@
+--- a/include/pinstant/pin_abi.h
++++ b/include/pinstant/pin_abi.h
+@@ -29,7 +29,7 @@
+  *
+  * ABI v1 status: DRAFT (1.0-rc6: rc2 + engines/overlay (rc3) + gamepads/audio rules (rc4)
+  * + system-drive root and remote tools (rc5) + Wi-Fi net_info fields and
+- * sys_open_page (rc6)). It is frozen once Quake runs as a
++ * sys_open_page (rc6) + suspend to disk (rc7)). It is frozen once Quake runs as a
+  * package through the kernel loader; after that only appends are allowed.
+  *
+  * ---------------------------------------------------------------------------
+@@ -147,6 +147,8 @@
+ #define PIN_LAUNCH_APP_CRASHED 2  /* ... it ended by a fault/timeout (last_exit_code < 0) */
+ #define PIN_LAUNCH_RECOVERY    3  /* built-in shell forced (Esc at boot / repeated crashes) */
+ #define PIN_LAUNCH_APP_SUSPENDED 4 /* shell started while last_app_id stays suspended in RAM */
++#define PIN_LAUNCH_RESUME      5  /* rc7: started to continue a state-tier suspend (PIN_SUSPEND_STATE):
++                                     read your state with suspend_read, then carry on */
+ 
+ /* Engines (PLATFORM_PLAN.md 6d, rc3). An engine is a native program that
+  * runs games of some format ("nes", "doom-wad"...). When the player starts
+@@ -237,6 +239,9 @@
+ /* BO creation flags */
+ #define PIN_BO_CACHED     (1u << 0)   /* hint: CPU-cacheable mapping (then clean before GPU/HVS reads) */
+ #define PIN_BO_SCANOUT    (1u << 1)   /* will be shown by the display (HVS) */
++#define PIN_BO_VOLATILE   (1u << 2)   /* rc7: contents need not survive a suspend to disk (restored
++                                         as zero: scratch, depth, intermediate targets); older
++                                         kernels ignore the bit */
+ 
+ struct pin_bo {
+     uint32_t handle;              /* != 0 */
+@@ -363,13 +368,27 @@
+ #define PIN_EV_RESUMED        35  /* overlay closed or game resumed from suspend: resync timers
+                                      (value = microseconds spent paused/suspended) */
+ #define PIN_EV_SUSPENDING     36  /* the game is about to be frozen in RAM (suspend): flush saves now;
+-                                     the game may never resume (reboot, quit from the dashboard) */
++                                     the game may never resume (reboot, quit from the dashboard).
++                                     rc7: the frozen game is also written to the card and can be
++                                     resumed after a reboot (same kernel build); RESUMED's value
++                                     is then the time away */
+ /* rc3: the app's overlay tab (overlay_set). code = item id. Delivered even
+  * while PAUSED: a present/vsync blocked by the overlay returns early when
+  * one is queued, so handle it (write the save state, update items) and
+  * present again (it blocks again until RESUMED). */
+ #define PIN_EV_OVERLAY_ACTIVATE 37 /* button pressed, or slot action: value = slot, value2 = PIN_OVSLOT_* */
+ #define PIN_EV_OVERLAY_CHANGE   38 /* toggle/choice/slider changed: value = new value */
++/* rc7: suspend to disk (Pi400ConsoleProject docs/suspend-design.md). */
++#define PIN_EV_SUSPEND_SAVE   39  /* PIN_SUSPEND_STATE only, after SUSPENDING: write your state with
++                                     suspend_write, then suspend_done. value = max bytes kept,
++                                     value2 = deadline in ms (else the kernel image is used) */
++#define PIN_EV_RESTORED       40  /* you were restored from a disk image (comes before RESUMED).
++                                     value = PIN_RESTORE_* flags */
++#define PIN_RESTORE_OTHER_CONSOLE   (1u << 0)   /* written on another console */
++#define PIN_RESTORE_DEVICES_CHANGED (1u << 1)   /* pads/keyboard differ: re-read pad_state */
++#define PIN_RESTORE_HANDLES_RESET   (1u << 2)   /* sockets reset / some fds stale (PIN_E_GONE) */
++#define PIN_RESTORE_SAVES_CHANGED   (1u << 3)   /* the save folder changed since the suspend
++                                                   (cloud sync); the player chose to resume anyway */
+ /* 64..79 reserved: PIN_EV_SESSION_* (multiplayer sessions / invites, later) */
+ #define PIN_EV_SESSION_FIRST  64
+ #define PIN_EV_SESSION_LAST   79
+@@ -669,6 +688,40 @@
+ #define PIN_WIFI_FAILED    6          /* last join failed (wrong key, no AP) */
+ 
+ /* --- system (system) --- */
++/* Suspend to disk (rc7). Every game is suspendable to the card by default
++ * (the kernel image tier: memory + GPU buffers, same kernel build only).
++ * The manifest key "suspend": "image" | "state" | "none" or suspend_mode()
++ * changes it: STATE = the game writes its own (small, portable) state on
++ * PIN_EV_SUSPEND_SAVE and reads it back after PIN_LAUNCH_RESUME; NONE = RAM
++ * suspend only, never written to the card. */
++#define PIN_SUSPEND_IMAGE 0
++#define PIN_SUSPEND_STATE 1
++#define PIN_SUSPEND_NONE  2
++
++struct pin_suspend_info {        /* suspend_info(), after PIN_LAUNCH_RESUME */
++    uint32_t size;               /* sizeof(struct pin_suspend_info) */
++    uint32_t flags;              /* PIN_RESTORE_* */
++    uint64_t blob_bytes;         /* what suspend_read will return in total */
++    uint32_t writer_version;     /* game_version that wrote it */
++    uint32_t writer_abi_minor;
++    int64_t  created_unix_us;    /* 0 = unknown */
++    uint64_t _reserved[2];
++};
++
++struct pin_suspend_entry {       /* app_suspend_list() (shell, apps.manage) */
++    char     id[72];             /* game id (for engine-run games: the game, not the engine) */
++    uint32_t kind;               /* PIN_SUSPEND_IMAGE / PIN_SUSPEND_STATE */
++    uint32_t valid;              /* 1 = resumable on this console now */
++    uint32_t reason;             /* valid == 0: PIN_SUSPEND_BAD_* */
++    uint32_t in_ram;             /* 1 = also frozen in RAM right now */
++    uint64_t bytes;              /* on the card */
++    int64_t  created_unix_us;
++    uint64_t _reserved[3];
++};
++#define PIN_SUSPEND_BAD_KERNEL   1   /* written by another kernel build (image tier) */
++#define PIN_SUSPEND_BAD_GAME     2   /* the game or its engine changed since */
++#define PIN_SUSPEND_BAD_DAMAGED  3
++
+ /* sys_open_page (rc6, any app): open the kernel's system mini-dash on a
+  * page. The caller gets PIN_EV_PAUSED / PIN_EV_RESUMED around it, plus
+  * PIN_EV_NET_CHANGED if the network changed meanwhile. */
+@@ -842,6 +895,21 @@
+                                                                       PIN_E_INVAL unknown page,
+                                                                       PIN_E_NOSYS no mini-dash in this kernel */
+ 
++    /* --- suspend to disk (rc7) --- */
++    int     (*suspend_mode)(uint32_t mode, uint32_t flags);        /* PIN_SUSPEND_*; overrides the manifest.
++                                                                      PIN_E_ACCES: NONE not allowed here */
++    int64_t (*suspend_write)(const void *p, uint64_t n);           /* during SUSPEND_SAVE: append; -> n or < 0 */
++    int     (*suspend_thumb)(const void *xrgb, uint32_t w, uint32_t h, uint32_t stride); /* optional picture
++                                                                      for the dashboard tile (else the last frame) */
++    int     (*suspend_done)(int status);                           /* 0 = commit; < 0 = can't now (kernel image) */
++    int64_t (*suspend_read)(void *p, uint64_t n, uint64_t off);    /* after PIN_LAUNCH_RESUME: bytes, 0 at end */
++    int     (*suspend_info)(struct pin_suspend_info *out);         /* 0 ok, PIN_E_NOENT: not resuming */
++    /* shell (apps.manage) */
++    int     (*app_suspend_list)(struct pin_suspend_entry *out, uint32_t max, uint32_t first); /* -> count */
++    int     (*app_resume_id)(const char *id);                      /* from RAM or the card; no return on success */
++    int     (*app_suspend_delete)(const char *id);                 /* 0 ok, PIN_E_NOENT */
++    int     (*app_suspend_import)(const char *id);                 /* check a downloaded suspend.pss (cloud) */
++
+     /* --- end of v1.0. Append new entries below this line only. --- */
+ };
+ 
+@@ -851,7 +919,7 @@
+  * -DPIN_ABI_MIN_MINOR=<n> (pin.json "build": {"abi_min_minor": n}); then
+  * it asks only for minor n's table and MUST guard every newer entry with
+  * PIN_ABI_HAS. docs/versioning.md. */
+-#define PIN_ABI_SIZE_1_0 (16 + 8 * 78)
++#define PIN_ABI_SIZE_1_0 (16 + 8 * 88)
+ #define PIN_ABI_SIZE_PASTE_(maj, min) PIN_ABI_SIZE_##maj##_##min
+ #define PIN_ABI_SIZE_FOR(maj, min) PIN_ABI_SIZE_PASTE_(maj, min)
+ 
+@@ -885,6 +953,8 @@
+ PIN_ABI_ASSERT_SIZE(struct pin_pad_state, 32);
+ PIN_ABI_ASSERT_SIZE(struct pin_remote_status, 64);
+ PIN_ABI_ASSERT_SIZE(struct pin_remote_client, 120);
++PIN_ABI_ASSERT_SIZE(struct pin_suspend_info, 48);
++PIN_ABI_ASSERT_SIZE(struct pin_suspend_entry, 128);
+ PIN_ABI_ASSERT_SIZE(struct pin_abi, PIN_ABI_SIZE_1_0);   /* = PIN_ABI_SIZE_1_<PIN_ABI_MINOR> */
+ #undef PIN_ABI_ASSERT_SIZE
+ #endif

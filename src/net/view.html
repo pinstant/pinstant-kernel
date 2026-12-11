@@ -1,0 +1,398 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pinstant remote view</title>
+<style>
+:root { color-scheme: dark; --bg:#111318; --panel:#1b1e25; --line:#2c313b; --text:#e6e8ec; --dim:#9aa1ad; --acc:#4c8dff; }
+* { box-sizing: border-box; }
+body { margin:0; background:var(--bg); color:var(--text); font:14px/1.4 system-ui, sans-serif; display:flex; flex-direction:column; height:100vh; }
+header { display:flex; flex-wrap:wrap; gap:8px; align-items:center; padding:6px 10px; background:var(--panel); border-bottom:1px solid var(--line); }
+header b { margin-right:6px; }
+label { color:var(--dim); display:flex; gap:4px; align-items:center; }
+input, select, button { background:#252a33; color:var(--text); border:1px solid var(--line); border-radius:6px; padding:4px 8px; font:inherit; }
+button { cursor:pointer; }
+button.on { background:var(--acc); border-color:var(--acc); }
+#stats { color:var(--dim); margin-left:auto; font-variant-numeric:tabular-nums; }
+main { flex:1; display:flex; align-items:center; justify-content:center; min-height:0; position:relative; }
+canvas { max-width:100%; max-height:100%; background:#000; outline:none; cursor:crosshair; image-rendering:auto; }
+canvas:focus { box-shadow:0 0 0 2px var(--acc); }
+#login { position:absolute; inset:0; display:flex; align-items:center; justify-content:center; background:var(--bg); }
+#login .box { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:18px; width:min(520px, 92vw); display:flex; flex-direction:column; gap:10px; }
+#login input { width:100%; }
+#msg { color:#ffb454; min-height:1.4em; }
+#pad { display:none; position:absolute; bottom:12px; left:0; right:0; justify-content:space-between; padding:0 16px; pointer-events:none; user-select:none; }
+#pad.show { display:flex; }
+#pad .grp { display:grid; grid-template-columns:repeat(3, 56px); grid-template-rows:repeat(3, 56px); gap:4px; pointer-events:auto; }
+#pad .mid { display:flex; gap:6px; align-items:flex-end; pointer-events:auto; }
+#pad button { opacity:.75; font-weight:600; touch-action:none; }
+#pad button.down { background:var(--acc); }
+small { color:var(--dim); }
+</style>
+</head>
+<body>
+<header>
+  <b>Pinstant</b>
+  <label>Size <select id="size"><option>640</option><option selected>960</option><option>1280</option></select></label>
+  <label>Quality <input id="q" type="range" min="20" max="90" value="60" style="width:90px"></label>
+  <label>FPS <select id="fps"><option>5</option><option>15</option><option selected>30</option><option>60</option></select></label>
+  <label>CPU <select id="share"><option value="10">10%</option><option value="25" selected>25%</option><option value="40">40%</option></select></label>
+  <button id="lock" title="Pointer lock: relative mouse (Esc leaves)">Mouse lock</button>
+  <button id="padbtn" title="On-screen controller">Pad</button>
+  <button id="full">Fullscreen</button>
+  <button id="sound" disabled title="Listen to console sound">Unmute</button>
+  <small id="soundstatus" aria-live="polite">sound muted</small>
+  <button id="out" title="Forget the token on this browser">Sign out</button>
+  <span id="stats">not connected</span>
+</header>
+<main>
+  <canvas id="c" width="960" height="540" tabindex="0"></canvas>
+  <div id="pad">
+    <div class="grp">
+      <span></span><button data-b="12">&#9650;</button><span></span>
+      <button data-b="14">&#9664;</button><span></span><button data-b="15">&#9654;</button>
+      <span></span><button data-b="13">&#9660;</button><span></span>
+    </div>
+    <div class="mid"><button data-b="8">Select</button><button data-b="16">Home</button><button data-b="9">Start</button></div>
+    <div class="grp">
+      <button data-b="4">LB</button><button data-b="3">Y</button><button data-b="5">RB</button>
+      <button data-b="2">X</button><span></span><button data-b="1">B</button>
+      <span></span><button data-b="0">A</button><span></span>
+    </div>
+  </div>
+  <div id="login">
+    <div class="box">
+      <b>Connect to the console</b>
+      <small>Sign in with the Pinstant account linked to this console, or use a pairing code.</small>
+      <button id="account" class="on">Sign in with Pinstant</button>
+      <button id="pair">Use a pairing code&hellip;</button>
+      <details><summary>Advanced connection</summary>
+      <input id="tok" type="password" placeholder="64-character token" autocomplete="off" spellcheck="false">
+      <button id="go">Connect with token</button></details>
+      <div id="msg"></div>
+    </div>
+  </div>
+</main>
+<script>
+"use strict";
+// BEGIN ACCOUNT SIGN-IN (exercised by the Node regression).
+class PinstantAccountSignin {
+  constructor({origin, open, fetch, success, error,
+               timer = (...args) => setTimeout(...args), clear = (...args) => clearTimeout(...args)}) {
+    Object.assign(this, {origin, open, fetch, success, error, timer, clear});
+    this.store = "https://pinstant.ezmuze.co.uk"; this.epoch = 0; this.pending = null; this.popup = null; this.timeout = null;
+  }
+  cancel() {
+    this.epoch++; this.pending = null;
+    if (this.timeout !== null) this.clear(this.timeout);
+    this.timeout = null;
+    if (this.popup && !this.popup.closed) this.popup.close();
+    this.popup = null;
+  }
+  async start() {
+    this.cancel(); const epoch = this.epoch;
+    this.popup = this.open("about:blank", "pinstant_account", "popup,width=540,height=660");
+    if (!this.popup) { this.error("Allow the sign-in window, then try again."); return; }
+    try {
+      const response = await this.fetch("/v1/view/account/start", {method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({origin:this.origin})});
+      const request = await response.json();
+      if (epoch !== this.epoch) return;
+      if (!response.ok || !request.ok) throw new Error(request.error || "Could not start account sign-in.");
+      if (request.store !== this.store || !/^[0-9a-f]{64}$/.test(request.device) || !/^[0-9a-f]{64}$/.test(request.nonce))
+        throw new Error("Invalid console sign-in response.");
+      if (this.popup.closed) throw new Error("The sign-in window was closed.");
+      this.pending = {device:request.device,nonce:request.nonce,epoch};
+      const query = new URLSearchParams({device:request.device,nonce:request.nonce,origin:this.origin});
+      this.popup.location.href = this.store + "/viewer/authorize?" + query;
+      this.timeout = this.timer(() => { if (this.epoch === epoch) {this.cancel();this.error("Sign-in expired. Please try again.");} }, 90000);
+      this.error("Finish signing in in the Pinstant window.");
+    } catch (e) { if (epoch === this.epoch) {this.cancel();this.error(e.message || "Account sign-in failed.");} }
+  }
+  async receive(event) {
+    const pending=this.pending, grant=event.data;
+    if (!pending || event.origin !== this.store || event.source !== this.popup || !grant ||
+        grant.type !== "pinstant-view-grant" || grant.scope !== "view" || grant.origin !== this.origin ||
+        grant.device !== pending.device || grant.nonce !== pending.nonce || !/^[0-9a-f]{64}$/.test(grant.signature)) return;
+    this.pending=null; if(this.timeout !== null)this.clear(this.timeout);this.timeout=null;
+    try {
+      const response=await this.fetch("/v1/view/account/finish", {method:"POST",headers:{"Content-Type":"application/json"},
+        body:JSON.stringify({nonce:grant.nonce,signature:grant.signature,origin:this.origin})});
+      const result=await response.json();
+      if (this.epoch !== pending.epoch) return;
+      if (!response.ok || !result.ok || result.scope !== "view" || !/^[0-9a-f]{64}$/.test(result.token))
+        throw new Error(result.error || "This account could not authorize the console.");
+      this.cancel(); this.success(result.token);
+    } catch(e) {if(this.epoch===pending.epoch){this.cancel();this.error(e.message || "Account sign-in failed.");}}
+  }
+}
+// END ACCOUNT SIGN-IN
+// BEGIN AUDIO PLAYER (also exercised by the Node host regression).
+class PinstantAudio {
+  constructor({createContext = () => new (window.AudioContext || window.webkitAudioContext)({latencyHint:"interactive"}),
+               createSocket = url => new WebSocket(url), onState = () => {}} = {}) {
+    this.createContext = createContext; this.createSocket = createSocket; this.onState = onState;
+    this.ctx = null; this.socket = null; this.sources = new Set(); this.epoch = 0;
+    this.nextTime = 0; this.lastSequence = null; this.authed = false;
+  }
+  finish(record, acknowledge) {
+    if (!this.sources.delete(record)) return;
+    record.node.onended = null;
+    try { record.node.disconnect(); } catch (_) {}
+    if (acknowledge && record.epoch === this.epoch && this.authed && this.socket?.readyState === 1)
+      this.socket.send("a");
+  }
+  flush(acknowledge) {
+    for (const record of [...this.sources]) {
+      record.node.onended = null;
+      try { record.node.stop(); } catch (_) {}
+      this.finish(record, acknowledge);
+    }
+    this.nextTime = 0;
+  }
+  stop(message = "sound muted") {
+    ++this.epoch; this.authed = false; this.flush(false);
+    const socket = this.socket, context = this.ctx;
+    this.socket = null; this.ctx = null; this.lastSequence = null;
+    if (socket) { socket.onclose = socket.onerror = socket.onmessage = socket.onopen = null; try { socket.close(); } catch (_) {} }
+    if (context) { context.onstatechange = null; try { const result = context.close(); result?.catch(() => {}); } catch (_) {} }
+    this.onState(message);
+  }
+  async start(url, token) {
+    this.stop(); const epoch = this.epoch;
+    try {
+      const context = this.createContext(); this.ctx = context; this.onState("connecting sound…");
+      await context.resume();
+      if (epoch !== this.epoch || this.ctx !== context) return;
+      if (context.state !== "running") throw new Error("audio did not start");
+      context.onstatechange = () => {
+        if (epoch === this.epoch && context.state !== "running") this.stop("sound paused; click Unmute");
+      };
+      const socket = this.createSocket(url); this.socket = socket; socket.binaryType = "arraybuffer";
+      socket.onopen = () => { if (epoch === this.epoch) socket.send("auth " + token); };
+      socket.onmessage = event => {
+        if (epoch !== this.epoch || this.socket !== socket) return;
+        try {
+          if (typeof event.data === "string") {
+            if (event.data !== "audio 1 48000 2 s16le 960") throw new Error("unsupported audio");
+            this.authed = true; this.onState("sound on");
+          } else {
+            if (!this.authed) throw new Error("audio before authentication");
+            this.packet(event.data);
+          }
+        } catch (_) { this.stop("sound unavailable; click Unmute to retry"); }
+      };
+      socket.onclose = socket.onerror = () => {
+        if (epoch === this.epoch) this.stop("sound stopped; click Unmute to retry");
+      };
+    } catch (_) { if (epoch === this.epoch) this.stop("sound unavailable in this browser"); }
+  }
+  packet(buffer) {
+    if (!(buffer instanceof ArrayBuffer) || buffer.byteLength !== 32 + 960 * 4) throw new Error("bad audio length");
+    const data = new DataView(buffer);
+    if (data.getUint32(0, true) !== 0x44554150 || data.getUint32(8, true) !== 48000 ||
+        data.getUint16(12, true) !== 2 || data.getUint16(14, true) !== 16 ||
+        data.getUint32(16, true) !== 960 || (data.getUint32(20, true) & ~3)) throw new Error("bad audio format");
+    const sequence = data.getUint32(4, true), flags = data.getUint32(20, true);
+    if ((this.lastSequence !== null && ((sequence - this.lastSequence) >>> 0) !== 1) || (flags & 3)) this.flush(true);
+    this.lastSequence = sequence;
+    const context = this.ctx, now = context.currentTime;
+    if (this.sources.size >= 4 || this.nextTime > now + 0.13) this.flush(true);
+    const when = Math.max(this.nextTime, now + 0.04);
+    const audio = context.createBuffer(2, 960, 48000);
+    const left = audio.getChannelData(0), right = audio.getChannelData(1);
+    for (let i = 0; i < 960; i++) {
+      left[i] = data.getInt16(32 + i * 4, true) / 32768;
+      right[i] = data.getInt16(34 + i * 4, true) / 32768;
+    }
+    const node = context.createBufferSource(); node.buffer = audio; node.connect(context.destination);
+    const record = {node, epoch:this.epoch}; this.sources.add(record);
+    node.onended = () => this.finish(record, true);
+    try { node.start(when); } catch (error) { this.finish(record, true); throw error; }
+    this.nextTime = when + 0.02;
+  }
+}
+// END AUDIO PLAYER
+
+const $ = id => document.getElementById(id);
+const cv = $("c"), cx = cv.getContext("2d");
+let ws = null, scrW = 1920, scrH = 1080, frames = 0, bytes = 0, lastStat = performance.now(), padBits = 0, touchBits = 0;
+let lastPad = "", locked = false, wantOpen = false, padUsed = false;
+
+// KeyboardEvent.code -> USB HID usage
+const HID = { Enter:40, Escape:41, Backspace:42, Tab:43, Space:44, Minus:45, Equal:46, BracketLeft:47, BracketRight:48,
+  Backslash:49, Semicolon:51, Quote:52, Backquote:53, Comma:54, Period:55, Slash:56, CapsLock:57, PrintScreen:70,
+  ScrollLock:71, Pause:72, Insert:73, Home:74, PageUp:75, Delete:76, End:77, PageDown:78, ArrowRight:79, ArrowLeft:80,
+  ArrowDown:81, ArrowUp:82, NumLock:83, NumpadDivide:84, NumpadMultiply:85, NumpadSubtract:86, NumpadAdd:87,
+  NumpadEnter:88, NumpadDecimal:99, IntlBackslash:100, ContextMenu:101,
+  ControlLeft:0xE0, ShiftLeft:0xE1, AltLeft:0xE2, MetaLeft:0xE3, ControlRight:0xE4, ShiftRight:0xE5, AltRight:0xE6, MetaRight:0xE7 };
+for (let i = 0; i < 26; i++) HID["Key" + String.fromCharCode(65 + i)] = 4 + i;
+for (let i = 1; i <= 9; i++) { HID["Digit" + i] = 29 + i; HID["Numpad" + i] = 88 + i; }
+HID.Digit0 = 39; HID.Numpad0 = 98;
+for (let i = 1; i <= 12; i++) HID["F" + i] = 57 + i;
+
+const sound = new PinstantAudio({onState: text => {
+  $("sound").textContent = sound.ctx ? "Mute" : "Unmute";
+  $("sound").classList.toggle("on", !!sound.ctx);
+  $("soundstatus").textContent = text;
+}});
+$("sound").onclick = () => {
+  if (sound.ctx) { sound.stop(); return; }
+  if (!ws?.authed) return;
+  const token = localStorage.getItem("pinstant_token") || "";
+  sound.start(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/v1/view/audio`, token);
+};
+document.addEventListener("visibilitychange", () => { if (document.hidden) sound.stop(); });
+window.addEventListener("pagehide", () => sound.stop());
+function send(s) { if (ws && ws.readyState === 1 && ws.authed) ws.send(s); }
+function settings() { send(`s ${$("size").value} ${$("q").value} ${$("fps").value} ${$("share").value}`); }
+for (const id of ["size", "q", "fps", "share"]) $(id).addEventListener("change", settings);
+
+function msg(t) { $("msg").textContent = t; }
+
+function connect() {
+  const tok = localStorage.getItem("pinstant_token") || "";
+  if (!/^[0-9a-fA-F]{64}$/.test(tok)) { $("login").style.display = "flex"; return; }
+  wantOpen = true;
+  ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/v1/view`);
+  ws.binaryType = "blob";
+  ws.authed = false;
+  ws.onopen = () => ws.send("auth " + tok);
+  ws.onmessage = async ev => {
+    if (typeof ev.data === "string") {
+      const p = ev.data.split(" ");
+      if (p[0] === "ok") {
+        ws.authed = true; scrW = +p[1]; scrH = +p[2];
+        $("sound").disabled = false;
+        $("login").style.display = "none"; msg("");
+        settings(); cv.focus();
+      } else if (p[0] === "err") { msg(ev.data.slice(4)); }
+      return;
+    }
+    bytes += ev.data.size;
+    try {
+      const bmp = await createImageBitmap(ev.data);
+      if (cv.width !== bmp.width || cv.height !== bmp.height) { cv.width = bmp.width; cv.height = bmp.height; }
+      cx.drawImage(bmp, 0, 0);
+      bmp.close();
+    } catch (e) { /* a bad frame: skip it */ }
+    frames++;
+    send("a");
+  };
+  ws.onclose = ev => {
+    sound.stop(); $("sound").disabled = true;
+    const was = ws && ws.authed;
+    ws = null;
+    $("stats").textContent = "disconnected";
+    if (ev.code === 4001) { localStorage.removeItem("pinstant_token"); $("login").style.display = "flex"; msg("Your connection expired or was not accepted. Sign in again to reconnect."); return; }
+    if (ev.code === 4009) { msg("Another viewer is connected."); $("login").style.display = "flex"; return; }
+    if (wantOpen) setTimeout(connect, was ? 500 : 3000);
+  };
+}
+
+const accountSignin = new PinstantAccountSignin({origin:location.origin,
+  open:(...args)=>window.open(...args),fetch:(...args)=>fetch(...args),
+  success:token=>{localStorage.setItem("pinstant_token",token);msg("");connect();},error:msg});
+$("account").onclick=()=>accountSignin.start();
+window.addEventListener("message",event=>accountSignin.receive(event));
+window.addEventListener("pagehide",()=>accountSignin.cancel());
+
+$("go").onclick = () => {
+  const t = $("tok").value.trim();
+  if (!/^[0-9a-fA-F]{64}$/.test(t)) { msg("A token is 64 hex characters."); return; }
+  localStorage.setItem("pinstant_token", t); $("tok").value = ""; connect();
+};
+$("pair").onclick = async () => {
+  try {
+    const json = { "Content-Type": "application/json" };
+    let code = prompt("Enter the 8-digit code from `pinctl view` on your PC.\n(Leave it empty to show a pairing code on the TV instead.)");
+    if (code === null) return;
+    code = code.trim();
+    let r;
+    if (code) {
+      r = await fetch("/v1/view/pair", { method: "POST", headers: json, body: JSON.stringify({ code }) });
+    } else {
+      await fetch("/v1/pair/start", { method: "POST" });
+      code = prompt("Enter the pairing code shown on the console (Settings > Remote):");
+      if (!code) return;
+      r = await fetch("/v1/pair", { method: "POST", headers: json,
+        body: JSON.stringify({ code: code.trim(), name: "browser " + (navigator.platform || "") }) });
+    }
+    const j = await r.json();
+    if (!j.ok) { msg(j.error || "pairing failed"); return; }
+    localStorage.setItem("pinstant_token", j.token); connect();
+  } catch (e) { msg("pairing failed: " + e); }
+};
+$("out").onclick = () => { accountSignin.cancel(); sound.stop(); $("sound").disabled = true; localStorage.removeItem("pinstant_token"); wantOpen = false; if (ws) ws.close(); $("login").style.display = "flex"; };
+
+setInterval(() => {
+  const now = performance.now(), dt = (now - lastStat) / 1000;
+  if (ws && ws.authed) $("stats").textContent = `${(frames / dt).toFixed(1)} fps  ${(bytes * 8 / dt / 1e6).toFixed(1)} Mbit/s  ${cv.width}x${cv.height}`;
+  frames = 0; bytes = 0; lastStat = now;
+}, 1000);
+
+// ---- keyboard ----
+function key(e, down) {
+  if (!ws || !ws.authed || document.activeElement !== cv) return;
+  const u = HID[e.code];
+  if (u === undefined) return;
+  e.preventDefault();
+  if (down && e.repeat) return;              // the console repeats on its own
+  send(`k ${u} ${down ? 1 : 0}`);
+}
+cv.addEventListener("keydown", e => key(e, true));
+cv.addEventListener("keyup", e => key(e, false));
+cv.addEventListener("blur", () => send("x"));
+window.addEventListener("blur", () => send("x"));
+
+// ---- mouse ----
+let pend = null;
+function toScreen(e) {
+  const r = cv.getBoundingClientRect();
+  return [Math.round((e.clientX - r.left) / r.width * scrW), Math.round((e.clientY - r.top) / r.height * scrH)];
+}
+cv.addEventListener("mousemove", e => {
+  if (locked) {
+    const r = cv.getBoundingClientRect();
+    send(`r ${Math.round(e.movementX * scrW / r.width)} ${Math.round(e.movementY * scrH / r.height)}`);
+  } else pend = toScreen(e);
+});
+cv.addEventListener("mousedown", e => { cv.focus(); if (!locked) { const p = toScreen(e); send(`m ${p[0]} ${p[1]}`); } if (e.button <= 2) send(`b ${[0, 2, 1][e.button]} 1`); e.preventDefault(); });
+cv.addEventListener("mouseup", e => { if (e.button <= 2) send(`b ${[0, 2, 1][e.button]} 0`); e.preventDefault(); });
+cv.addEventListener("contextmenu", e => e.preventDefault());
+cv.addEventListener("wheel", e => { send(`w ${e.deltaY > 0 ? -1 : 1}`); e.preventDefault(); }, { passive: false });
+$("lock").onclick = () => cv.requestPointerLock();
+document.addEventListener("pointerlockchange", () => { locked = document.pointerLockElement === cv; $("lock").classList.toggle("on", locked); });
+$("full").onclick = () => document.fullscreenElement ? document.exitFullscreen() : document.querySelector("main").requestFullscreen();
+
+// ---- gamepad (W3C standard mapping) + on-screen pad ----
+$("padbtn").onclick = () => { $("pad").classList.toggle("show"); $("padbtn").classList.toggle("on"); };
+for (const b of document.querySelectorAll("#pad button")) {
+  const bit = 1 << +b.dataset.b;
+  const dn = e => { touchBits |= bit; b.classList.add("down"); e.preventDefault(); };
+  const up = e => { touchBits &= ~bit; b.classList.remove("down"); e.preventDefault(); };
+  b.addEventListener("pointerdown", dn); b.addEventListener("pointerup", up);
+  b.addEventListener("pointerleave", up); b.addEventListener("pointercancel", up);
+}
+function ax(v) { return Math.max(-32768, Math.min(32767, Math.round(v * 32767))); }
+function tick() {
+  if (pend) { send(`m ${pend[0]} ${pend[1]}`); pend = null; }
+  let bits = touchBits, a = [0, 0, 0, 0, 0, 0];
+  for (const g of (navigator.getGamepads ? navigator.getGamepads() : [])) {
+    if (!g || g.mapping !== "standard") continue;
+    g.buttons.forEach((b, i) => { if (i < 17 && (b.pressed || b.value > 0.5)) bits |= 1 << i; });
+    const dz = v => Math.abs(v) < 0.12 ? 0 : v;
+    a = [ax(dz(g.axes[0] || 0)), ax(dz(g.axes[1] || 0)), ax(dz(g.axes[2] || 0)), ax(dz(g.axes[3] || 0)),
+         ax(g.buttons[6] ? g.buttons[6].value : 0), ax(g.buttons[7] ? g.buttons[7].value : 0)];
+    break;
+  }
+  const s = `p ${bits >>> 0} ${a.join(" ")}`;
+  if (bits || a.some(v => v)) padUsed = true;  // no virtual pad until one is used
+  if (padUsed && s !== lastPad && ws && ws.authed) { send(s); lastPad = s; }
+  requestAnimationFrame(tick);
+}
+requestAnimationFrame(tick);
+connect();
+</script>
+</body>
+</html>

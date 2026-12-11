@@ -1,0 +1,275 @@
+diff --git a/src/broadcom/vulkan/v3dv_image.c b/src/broadcom/vulkan/v3dv_image.c
+index a61f995..b623272 100644
+--- a/src/broadcom/vulkan/v3dv_image.c
++++ b/src/broadcom/vulkan/v3dv_image.c
+@@ -36,6 +36,7 @@
+ 
+ #define V3D_VERSION 42
+ #include "v3dv_format_table.h"
++#include "v3dv_pgl_dump.h"
+ 
+ /**
+  * Computes the HW's UIFblock padding for a given height/cpp.
+@@ -372,6 +373,25 @@ v3d_setup_slices(struct v3dv_device *device, struct v3dv_image *image,
+       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+ 
+    image->non_disjoint_size = disjoint ? 0 : offset;
++   if (pgl_dump_enabled()) {
++      for (uint8_t p = 0; p < image->plane_count; p++) {
++         fprintf(stderr, "PGL IMAGE fmt=%d w=%u h=%u levels=%u tiled=%d cpp=%u "
++                 "plane_size=%u alignment=%u total=%llu\n",
++                 image->vk.format, image->planes[p].width,
++                 image->planes[p].height, image->vk.mip_levels, image->tiled,
++                 image->planes[p].cpp, (unsigned)image->planes[p].size,
++                 (unsigned)image->planes[p].alignment, (unsigned long long)offset);
++         for (uint32_t l = 0; l < image->vk.mip_levels; l++) {
++            const struct v3d_resource_slice *sl = &image->planes[p].slices[l];
++            fprintf(stderr, "PGL SLICE fmt=%d level=%u width=%u height=%u "
++                    "tiling=%d offset=%u stride=%u padded_height=%u size=%u "
++                    "ub_pad=%u padded_height_uif_blocks=%u\n",
++                    image->vk.format, l, sl->width, sl->height, sl->tiling,
++                    sl->offset, sl->stride, sl->padded_height, sl->size,
++                    sl->ub_pad, sl->padded_height_of_output_image_in_uif_blocks);
++         }
++      }
++   }
+    return VK_SUCCESS;
+ }
+ 
+diff --git a/src/broadcom/vulkan/v3dv_pgl_dump.h b/src/broadcom/vulkan/v3dv_pgl_dump.h
+new file mode 100644
+index 0000000..74fb16f
+--- /dev/null
++++ b/src/broadcom/vulkan/v3dv_pgl_dump.h
+@@ -0,0 +1,130 @@
++/*
++ * v3dv_pgl_dump.h - dev-PC instrumentation for the Pi400 "pgl" shader
++ * extraction (tools/v3d-ref/pgl). Prints machine-readable "PGL ..." lines
++ * on stderr when the environment variable PGL_DUMP is set. Not upstream.
++ */
++#ifndef V3DV_PGL_DUMP_H
++#define V3DV_PGL_DUMP_H
++
++#include <stdio.h>
++#include <stdlib.h>
++#include <stdint.h>
++#include "broadcom/compiler/v3d_compiler.h"
++
++static inline bool
++pgl_dump_enabled(void)
++{
++   return getenv("PGL_DUMP") != NULL;
++}
++
++static inline const char *
++pgl_quniform_name(enum quniform_contents c)
++{
++#define N(x) case x: return #x
++   switch (c) {
++   N(QUNIFORM_CONSTANT); N(QUNIFORM_UNIFORM);
++   N(QUNIFORM_VIEWPORT_X_SCALE); N(QUNIFORM_VIEWPORT_Y_SCALE);
++   N(QUNIFORM_VIEWPORT_Z_OFFSET); N(QUNIFORM_VIEWPORT_Z_SCALE);
++   N(QUNIFORM_TMU_CONFIG_P0); N(QUNIFORM_TMU_CONFIG_P1);
++   N(QUNIFORM_IMAGE_TMU_CONFIG_P0); N(QUNIFORM_TEXTURE_FIRST_LEVEL);
++   N(QUNIFORM_TEXTURE_WIDTH); N(QUNIFORM_TEXTURE_HEIGHT);
++   N(QUNIFORM_TEXTURE_DEPTH); N(QUNIFORM_TEXTURE_ARRAY_SIZE);
++   N(QUNIFORM_TEXTURE_LEVELS); N(QUNIFORM_TEXTURE_SAMPLES);
++   N(QUNIFORM_UBO_ADDR); N(QUNIFORM_TEXRECT_SCALE_X); N(QUNIFORM_TEXRECT_SCALE_Y);
++   N(QUNIFORM_SSBO_OFFSET); N(QUNIFORM_GET_SSBO_SIZE); N(QUNIFORM_GET_UBO_SIZE);
++   N(QUNIFORM_IMAGE_WIDTH); N(QUNIFORM_IMAGE_HEIGHT);
++   N(QUNIFORM_IMAGE_DEPTH); N(QUNIFORM_IMAGE_ARRAY_SIZE);
++   N(QUNIFORM_LINE_WIDTH); N(QUNIFORM_AA_LINE_WIDTH);
++   N(QUNIFORM_NUM_WORK_GROUPS); N(QUNIFORM_WORK_GROUP_BASE);
++   N(QUNIFORM_WORK_GROUP_SIZE); N(QUNIFORM_SPILL_OFFSET);
++   N(QUNIFORM_SPILL_SIZE_PER_THREAD); N(QUNIFORM_SHARED_OFFSET);
++   N(QUNIFORM_SHARED_SIZE); N(QUNIFORM_FB_LAYERS); N(QUNIFORM_VIEW_INDEX);
++   N(QUNIFORM_INLINE_UBO_0); N(QUNIFORM_INLINE_UBO_1);
++   N(QUNIFORM_INLINE_UBO_2); N(QUNIFORM_INLINE_UBO_3);
++   N(QUNIFORM_DRAW_ID); N(QUNIFORM_BLEND_CONSTANT_R);
++   N(QUNIFORM_BLEND_CONSTANT_G); N(QUNIFORM_BLEND_CONSTANT_B);
++   N(QUNIFORM_BLEND_CONSTANT_A);
++   }
++#undef N
++   return "QUNIFORM_UNKNOWN";
++}
++
++static inline void
++pgl_dump_bytes(const char *tag, const char *what, const void *p, unsigned len)
++{
++   if (!pgl_dump_enabled())
++      return;
++   const uint8_t *b = p;
++   fprintf(stderr, "PGL %s %s len=%u bytes=", tag, what, len);
++   for (unsigned i = 0; i < len; i++)
++      fprintf(stderr, "%02x", b[i]);
++   fprintf(stderr, "\n");
++}
++
++/* One compiled shader variant: stage, program id, QPU code, uniform
++ * descriptions (in exactly the order the code consumes them) and the
++ * prog_data fields the shader state record is built from.
++ */
++static inline void
++pgl_dump_variant(const char *stage, mesa_shader_stage gl_stage, int prog_id,
++                 const struct v3d_prog_data *pd,
++                 const uint64_t *qpu, uint32_t qpu_size)
++{
++   if (!pgl_dump_enabled())
++      return;
++   uint32_t n = qpu_size / 8;
++   fprintf(stderr, "PGL SHADER_BEGIN stage=%s prog=%d\n", stage, prog_id);
++   fprintf(stderr, "PGL QPU_COUNT %u\n", n);
++   for (uint32_t i = 0; i < n; i++)
++      fprintf(stderr, "PGL QPU %u 0x%016llx\n", i, (unsigned long long)qpu[i]);
++   fprintf(stderr, "PGL UNIF_COUNT %u\n", pd->uniforms.count);
++   for (uint32_t i = 0; i < pd->uniforms.count; i++)
++      fprintf(stderr, "PGL UNIF %u %d %s 0x%08x\n", i,
++              (int)pd->uniforms.contents[i],
++              pgl_quniform_name(pd->uniforms.contents[i]),
++              pd->uniforms.data[i]);
++   fprintf(stderr, "PGL PROG threads=%u single_seg=%d spill_size=%u "
++           "tmu_spills=%u tmu_fills=%u tmu_count=%u tmu_dirty_rcl=%d "
++           "has_control_barrier=%d has_global_address=%d\n",
++           pd->threads, pd->single_seg, pd->spill_size, pd->tmu_spills,
++           pd->tmu_fills, pd->tmu_count, pd->tmu_dirty_rcl,
++           pd->has_control_barrier, pd->has_global_address);
++   if (gl_stage == MESA_SHADER_VERTEX) {
++      const struct v3d_vs_prog_data *vs = (const void *)pd;
++      fprintf(stderr, "PGL VS uses_iid=%d uses_biid=%d uses_vid=%d "
++              "vpm_input_size=%u vpm_output_size=%u separate_segments=%d "
++              "vcm_cache_size=%u writes_psiz=%d\n",
++              vs->uses_iid, vs->uses_biid, vs->uses_vid, vs->vpm_input_size,
++              vs->vpm_output_size, vs->separate_segments, vs->vcm_cache_size,
++              vs->writes_psiz);
++      fprintf(stderr, "PGL VS_VATTR_SIZES");
++      for (unsigned i = 0; i < ARRAY_SIZE(vs->vattr_sizes); i++)
++         fprintf(stderr, " %u", vs->vattr_sizes[i]);
++      fprintf(stderr, "\nPGL VS_DRIVER_LOCATION_MAP");
++      for (unsigned i = 0; i < ARRAY_SIZE(vs->driver_location_map); i++)
++         fprintf(stderr, " %d", vs->driver_location_map[i]);
++      fprintf(stderr, "\n");
++   } else if (gl_stage == MESA_SHADER_FRAGMENT) {
++      const struct v3d_fs_prog_data *fs = (const void *)pd;
++      fprintf(stderr, "PGL FS num_inputs=%u uses_pid=%d writes_z=%d "
++              "writes_z_from_fep=%d disable_ez=%d uses_center_w=%d "
++              "uses_implicit_point_line_varyings=%d "
++              "lock_scoreboard_on_first_thrsw=%d force_per_sample_msaa=%d "
++              "flat_shade_flags0=0x%x noperspective_flags0=0x%x "
++              "centroid_flags0=0x%x\n",
++              fs->num_inputs, fs->uses_pid, fs->writes_z,
++              fs->writes_z_from_fep, fs->disable_ez, fs->uses_center_w,
++              fs->uses_implicit_point_line_varyings,
++              fs->lock_scoreboard_on_first_thrsw, fs->force_per_sample_msaa,
++              fs->flat_shade_flags[0], fs->noperspective_flags[0],
++              fs->centroid_flags[0]);
++      fprintf(stderr, "PGL FS_INPUT_SLOTS");
++      for (unsigned i = 0; i < fs->num_inputs; i++)
++         fprintf(stderr, " %u.%u", v3d_slot_get_slot(fs->input_slots[i]),
++                 v3d_slot_get_component(fs->input_slots[i]));
++      fprintf(stderr, "\n");
++   }
++   fprintf(stderr, "PGL SHADER_END\n");
++}
++
++#endif
+diff --git a/src/broadcom/vulkan/v3dv_pipeline.c b/src/broadcom/vulkan/v3dv_pipeline.c
+index dbe8088..0e09ae3 100644
+--- a/src/broadcom/vulkan/v3dv_pipeline.c
++++ b/src/broadcom/vulkan/v3dv_pipeline.c
+@@ -46,6 +46,7 @@
+ #include "vk_format.h"
+ #include "vk_nir_convert_ycbcr.h"
+ #include "vk_blend.h"
++#include "v3dv_pgl_dump.h"
+ 
+ static VkResult
+ compute_vpm_config(struct v3dv_pipeline *pipeline);
+@@ -1809,6 +1810,9 @@ pipeline_compile_shader_variant(struct v3dv_pipeline_stage *p_stage,
+                                     0, /* assembly_offset, no final value yet */
+                                     qpu_insts, qpu_insts_size,
+                                     out_vk_result);
++      pgl_dump_variant(broadcom_shader_stage_name(p_stage->stage), gl_stage,
++                       p_stage->program_id, prog_data,
++                       qpu_insts, qpu_insts_size);
+    }
+    /* At this point we don't need anymore the nir shader, but we are freeing
+     * all the temporary p_stage structs used during the pipeline creation when
+diff --git a/src/broadcom/vulkan/v3dv_uniforms.c b/src/broadcom/vulkan/v3dv_uniforms.c
+index 710db5d..fa916e8 100644
+--- a/src/broadcom/vulkan/v3dv_uniforms.c
++++ b/src/broadcom/vulkan/v3dv_uniforms.c
+@@ -28,6 +28,7 @@
+ #include "v3dv_device.h"
+ #include "v3dv_cmd_buffer.h"
+ #include "v3dv_image.h"
++#include "v3dv_pgl_dump.h"
+ 
+ /* Our Vulkan resource indices represent indices in descriptor maps which
+  * include all shader stages, so we need to size the arrays below
+@@ -705,6 +706,17 @@ v3dv_write_uniforms_wg_offsets(struct v3dv_cmd_buffer *cmd_buffer,
+ 
+    cl_end(&job->indirect, uniforms);
+ 
++   if (pgl_dump_enabled()) {
++      const uint32_t *w = (const uint32_t *)
++         ((uint8_t *)uniform_stream.bo->map + uniform_stream.offset);
++      fprintf(stderr, "PGL UNIFSTREAM stage=%s count=%u addr=0x%08x\n",
++              broadcom_shader_stage_name(variant->stage), uinfo->count,
++              uniform_stream.bo->offset + uniform_stream.offset);
++      for (int i = 0; i < uinfo->count; i++)
++         fprintf(stderr, "PGL UNIFVAL %d %s data=0x%08x value=0x%08x\n", i,
++                 pgl_quniform_name(uinfo->contents[i]), uinfo->data[i], w[i]);
++   }
++
+    for (int i = 0; i < MAX_TOTAL_TEXTURE_SAMPLERS; i++) {
+       if (tex_bos.tex[i])
+          v3dv_job_add_bo(job, tex_bos.tex[i]);
+diff --git a/src/broadcom/vulkan/v3dvx_device.c b/src/broadcom/vulkan/v3dvx_device.c
+index ec5e0e5..e252bbe 100644
+--- a/src/broadcom/vulkan/v3dvx_device.c
++++ b/src/broadcom/vulkan/v3dvx_device.c
+@@ -32,6 +32,7 @@
+ #include "broadcom/compiler/v3d_compiler.h"
+ #include "util/u_pack_color.h"
+ #include "util/half_float.h"
++#include "v3dv_pgl_dump.h"
+ 
+ static const enum V3DX(Wrap_Mode) vk_to_v3d_wrap_mode[] = {
+    [VK_SAMPLER_ADDRESS_MODE_REPEAT]          = V3D_WRAP_MODE_REPEAT,
+@@ -266,6 +267,8 @@ v3dX(pack_sampler_state)(const struct v3dv_device *device,
+       s.min_filter_nearest = pCreateInfo->minFilter == VK_FILTER_NEAREST;
+       s.mag_filter_nearest = pCreateInfo->magFilter == VK_FILTER_NEAREST;
+    }
++   pgl_dump_bytes("SAMPLER", "PGL_SAMPLER", sampler->sampler_state,
++                  cl_packet_length(SAMPLER_STATE));
+ }
+ 
+ uint32_t
+diff --git a/src/broadcom/vulkan/v3dvx_image.c b/src/broadcom/vulkan/v3dvx_image.c
+index 6107670..21abd52 100644
+--- a/src/broadcom/vulkan/v3dvx_image.c
++++ b/src/broadcom/vulkan/v3dvx_image.c
+@@ -27,6 +27,7 @@
+ #include "vk_format.h"
+ #include "v3dv_format_table.h"
+ #include "broadcom/compiler/v3d_compiler.h"
++#include "v3dv_pgl_dump.h"
+ 
+ /*
+  * Packs and ensure bo for the shader state (the latter can be temporal).
+@@ -162,6 +163,15 @@ pack_texture_shader_state_helper(struct v3dv_device *device,
+          tex.texture_base_pointer_cr = base_offset >> 6;
+ #endif
+       }
++      {
++         char what[96];
++         snprintf(what, sizeof(what), "PGL_TEX_VIEW fmt=%d base_offset_in_bo=%u",
++                  image_view->vk.format,
++                  (unsigned)v3dv_layer_offset(image, 0, image_view->vk.base_array_layer, iplane));
++         pgl_dump_bytes("TEXSTATE", what,
++                        image_view->planes[plane].texture_shader_state[index],
++                        cl_packet_length(TEXTURE_SHADER_STATE));
++      }
+    }
+ }
+ 

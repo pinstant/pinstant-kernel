@@ -1,0 +1,146 @@
+--- a/include/pinstant/pin_abi.h
++++ b/include/pinstant/pin_abi.h
+@@ -30,7 +30,8 @@
+  * ABI v1 status: DRAFT (1.0-rc6: rc2 + engines/overlay (rc3) + gamepads/audio rules (rc4)
+  * + system-drive root and remote tools (rc5) + Wi-Fi net_info fields and
+  * sys_open_page (rc6) + suspend to disk, "app" type, LOCAL root, sys_random,
+- * storage management, input_last_device and screensavers (rc7)). It is frozen once Quake runs as a
++ * storage management, input_last_device and screensavers (rc7) + app lifecycle
++ * requests and the app watcher (rc9)). It is frozen once Quake runs as a
+  * package through the kernel loader; after that only appends are allowed.
+  *
+  * ---------------------------------------------------------------------------
+@@ -98,6 +99,11 @@
+ #define PIN_E_RESET      (-20)   /* connection reset / aborted */
+ #define PIN_E_EOF        (-21)   /* peer closed and all data was read */
+ #define PIN_E_NOTFOUND   (-22)   /* name did not resolve */
++#define PIN_E_NOTSUP     (-23)   /* rc9: not supported for this kind of program (e.g. suspend
++                                    for a modal app, microapp, screensaver or shell) */
++#define PIN_E_NOSUSPEND  (-24)   /* rc9: app_launch / app_resume_id: the game in RAM can't be
++                                    suspended to the card (opted out, no space, snapshot failed);
++                                    ask the player, then call again with PIN_LAUNCH_F_QUIT_OK */
+ 
+ /* ------------------------------------------------------------- ELF note */
+ /* Put in section ".note.pinstant" (the SDK's crt0 does this). */
+@@ -374,7 +380,8 @@
+ /* Lifecycle (PLATFORM_PLAN.md 6c). The system overlay (Home key, HID 0x4A,
+  * which is reserved by the OS and never delivered to apps; pad guide
+  * button later) sits on its own HVS plane above the game. */
+-#define PIN_EV_QUIT_REQUEST   32  /* save and sys_exit within the grace period (value = ms, e.g. 5000), else force-quit */
++#define PIN_EV_QUIT_REQUEST   32  /* save and sys_exit within the grace period (value = ms, e.g. 5000), else force-quit.
++                                     Also the answer to your own sys_request_quit (rc9) */
+ #define PIN_EV_CARD_REMOVED   33  /* the SD card went away: files are gone (PIN_E_GONE); exit */
+ #define PIN_EV_PAUSED         34  /* overlay opened: stop game time, mute; your next present/vsync call
+                                      blocks until RESUMED (or the game is suspended/quit) */
+@@ -670,6 +677,8 @@
+     uint64_t _reserved[2];
+ };
+ #define PIN_LAUNCH_F_NONE 0
++#define PIN_LAUNCH_F_QUIT_OK 1u   /* rc9: the player agreed to quit the game that can't be suspended
++                                     (QUIT_REQUEST + the save window, as Quit), then launch */
+ 
+ /* rc7: storage management (apps.manage): Settings > Storage. Devices are
+  * the game card and the system drive (key); an index stays valid until
+@@ -787,6 +796,51 @@
+ #define PIN_SUSPEND_BAD_GAME     2   /* the game or its engine changed since */
+ #define PIN_SUSPEND_BAD_DAMAGED  3
+ 
++/* App lifecycle requests (rc9; games and apps). The program asks for what
++ * the player could choose in the mini-dash, and gets the same events, so one
++ * save path serves both:
++ *   sys_request_quit    -> PIN_EV_QUIT_REQUEST (value = grace ms): save, then
++ *                          sys_exit / return from pin_main. The dashboard is
++ *                          back as soon as you exit; after the grace period
++ *                          you are force-quit, as from the mini-dash. A modal
++ *                          app or microapp closes at once (as with Home).
++ *   sys_request_suspend -> PIN_EV_SUSPENDING at your next pause point; finish
++ *                          the frame, then you are frozen, written to the card
++ *                          and the dashboard comes back. PIN_EV_RESUMED (value =
++ *                          time away) when the player resumes you - maybe after
++ *                          a reboot. For "Save & return to dashboard" items.
++ * Both return 0 when accepted, or an error; the console may refuse:
++ *   PIN_E_NOTSUP  this kind of program can't: quit - shells and background
++ *                 microapps (just sys_exit); suspend - anything but a game or
++ *                 full-screen app (modal apps, microapps, screensavers, shells)
++ *   PIN_E_ACCES   suspend: you opted out ("suspend": "none" in the manifest,
++ *                 or suspend_mode(PIN_SUSPEND_NONE))
++ *   PIN_E_NOSPC   suspend: no game card, or no room for the snapshot within the
++ *                 console's suspend space (a cloud quota never refuses: the
++ *                 upload is skipped)
++ *   PIN_E_BUSY    a quit / suspend is already under way, or the mini-dash is
++ *                 open (the player's own choice wins)
++ *   PIN_E_AGAIN   suspend: no key or button press in the last 30 s - it must
++ *                 follow the player's action (a program can't push the player
++ *                 out on its own, e.g. right after every resume)
++ *   PIN_E_NOSYS   older kernel (check PIN_ABI_HAS first; libpin does)
++ * A second sys_request_quit while one is under way returns 0 and changes
++ * nothing; neither call extends a grace period or delays the mini-dash.
++ *
++ * The app watcher (rc9): a program that makes no progress (no present,
++ * vsync, event poll, yield or sleep) for 5 s (1.5 s for a microapp, 2 s for
++ * a screensaver; +5 s while inside a kernel call) is stopped and the player
++ * asked "<Game> stopped responding" - Wait (10 s more) or Close. Close tears
++ * it down like a force-quit (exit code -10) and writes a crash report to
++ * system/logs/app-hang.log. Microapps and screensavers are closed without
++ * asking, and so is a program still running past its QUIT_REQUEST grace.
++ * Long work without frames (loading a level, decompressing) should say so:
++ *   sys_loading(ms)     -> up to ms (capped at 30000) without progress is
++ *                          fine; call it again for more, 0 when done.
++ *                          Returns the ms granted. */
++#define PIN_REQUEST_CHECK (1u << 0)   /* flags: only say whether it would be accepted now
++                                         (e.g. to grey out a menu item); nothing happens */
++
+ /* sys_open_page (rc6, any app): open the kernel's system mini-dash on a
+  * page. The caller gets PIN_EV_PAUSED / PIN_EV_RESUMED around it, plus
+  * PIN_EV_NET_CHANGED if the network changed meanwhile. */
+@@ -909,7 +963,10 @@
+     int     (*app_launch)(const char *id, const char *args, uint32_t flags);       /* does not return on success:
+                                                                                      the shell is unloaded, the app runs, then the
+                                                                                      shell is started again with launch_reason
+-                                                                                     PIN_LAUNCH_APP_EXITED + last_exit_code */
++                                                                                     PIN_LAUNCH_APP_EXITED + last_exit_code.
++                                                                                     rc9: a game still in RAM is first suspended
++                                                                                     to the card (progress card shown); if it
++                                                                                     can't be: PIN_E_NOSUSPEND, see F_QUIT_OK */
+     int     (*app_suspended)(char id[65]);                         /* -> 1 + id of the suspended app, 0 none */
+     int     (*app_resume)(void);                                   /* does not return on success (shell unloaded, app resumes) */
+     int     (*app_quit_suspended)(uint32_t grace_ms);              /* resume it with QUIT_REQUEST and wait; returns its exit code */
+@@ -971,7 +1028,9 @@
+     int     (*suspend_info)(struct pin_suspend_info *out);         /* 0 ok, PIN_E_NOENT: not resuming */
+     /* shell (apps.manage) */
+     int     (*app_suspend_list)(struct pin_suspend_entry *out, uint32_t max, uint32_t first); /* -> count */
+-    int     (*app_resume_id)(const char *id);                      /* from RAM or the card; no return on success */
++    int     (*app_resume_id)(const char *id);                      /* from RAM or the card; no return on success.
++                                                                      rc9: a different game in RAM goes to the
++                                                                      card first; PIN_E_NOSUSPEND if it can't */
+     int     (*app_suspend_delete)(const char *id);                 /* 0 ok, PIN_E_NOENT */
+     int     (*app_suspend_import)(const char *id);                 /* check a downloaded suspend.pss (cloud) */
+ 
+@@ -1016,6 +1075,18 @@
+                                                                       work (downloads, installs, video); 0 =
+                                                                       allowed again (also when you exit) */
+ 
++    /* --- app lifecycle requests and the app watcher (rc9; games and apps, see above) --- */
++    int     (*sys_request_quit)(uint32_t flags);                   /* 0 accepted: QUIT_REQUEST follows; PIN_E_* */
++    int     (*sys_request_suspend)(uint32_t flags);                /* 0 accepted: SUSPENDING follows; PIN_E_* */
++    int     (*sys_loading)(uint32_t ms);                           /* app watcher: busy loading for up to ms (<= 30000),
++                                                                      0 = done; -> ms granted */
++    int     (*app_suspend_to_card)(void);                          /* shell (apps.manage): write the game held in
++                                                                      RAM (hold Home) to the card now; the
++                                                                      progress card shows. 0 ok (or already
++                                                                      there), PIN_E_NOENT none in RAM,
++                                                                      PIN_E_NOSUSPEND opted out / no space /
++                                                                      failed (it stays in RAM) */
++
+     /* --- end of v1.0. Append new entries below this line only. --- */
+ };
+ 
+@@ -1025,7 +1096,7 @@
+  * -DPIN_ABI_MIN_MINOR=<n> (pin.json "build": {"abi_min_minor": n}); then
+  * it asks only for minor n's table and MUST guard every newer entry with
+  * PIN_ABI_HAS. docs/versioning.md. */
+-#define PIN_ABI_SIZE_1_0 (16 + 8 * 98)
++#define PIN_ABI_SIZE_1_0 (16 + 8 * 102)
+ #define PIN_ABI_SIZE_PASTE_(maj, min) PIN_ABI_SIZE_##maj##_##min
+ #define PIN_ABI_SIZE_FOR(maj, min) PIN_ABI_SIZE_PASTE_(maj, min)
+ 

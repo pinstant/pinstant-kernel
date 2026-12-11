@@ -1,0 +1,13 @@
+W:1500
+K:DOWN
+W:500
+D:hint_keys
+J:pad
+W:200
+D:hint_xbox
+J:nintendo
+W:200
+D:hint_nintendo
+J:playstation
+W:200
+D:hint_playstation

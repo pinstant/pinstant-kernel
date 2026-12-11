@@ -1,0 +1,407 @@
+MESA: error: Opening  failed: No such file or directory
+MESA: warning: ../src/broadcom/vulkan/v3dv_device.c:1545: failed to stat DRM primary node (VK_ERROR_INITIALIZATION_FAILED)
+device: V3D 4.2.14.0
+image: size 262208 rowPitch 1024
+@createbuf_aligned 4096 default_vi_attributes_0x1000
+@createbuf_aligned 4096 device_alloc_0x9000
+@createbuf_aligned 4096 pipeline shader assembly_0x4a000
+@createbuf_aligned 4096 device_alloc_0x4b000
+@createbuf_aligned 4096 CL_0x4c000
+@createbuf_aligned 4096 CL_0x4d000
+@createbuf_aligned 4096 tile_alloc_0x4e000
+@createbuf_aligned 4096 TSDA_0x52000
+@createbuf_aligned 4096 CL_0x53000
+
+@buffer CL_0x4c000
+@format ctrllist  /* [CL_0x4c000+0x00000000] */
+NUMBER_OF_LAYERS
+    Number of Layers: 1
+TILE_BINNING_MODE_CFG
+    tile allocation initial block size: 1 /* tile allocation initial block size 128b */
+    tile allocation block size: 0 /* tile allocation block size 64b */
+    Number of Render Targets: 1
+    Maximum BPP of all render targets: 0 /* 32 */
+    Multisample Mode (4x): 0 /* false */
+    Double-buffer in non-ms mode: 0 /* false */
+    Width (in pixels): 256
+    Height (in pixels): 256
+CLEAR_VCD_CACHE
+START_TILE_BINNING
+VCM_CACHE_SIZE
+    Number of 16-vertex batches for binning: 4
+    Number of 16-vertex batches for rendering: 4
+GL_SHADER
+    number of attribute arrays: 2
+    address: [CL_0x4d000+0x00000080] /* 0x0004d080 */
+CFG_BITS
+    Enable Forward Facing Primitive: 1 /* true */
+    Enable Reverse Facing Primitive: 1 /* true */
+    Clockwise Primitives: 1 /* true */
+    Enable Depth Offset: 0 /* false */
+    Line Rasterization: 1 /* perp end caps */
+    Rasterizer Oversample Mode: 0
+    Direct3D Wireframe triangles mode: 0 /* false */
+    Depth-Test Function: 7 /* ALWAYS */
+    Z updates enable: 0 /* false */
+    Early Z enable: 0 /* false */
+    Early Z updates enable: 0 /* false */
+    Stencil enable: 0 /* false */
+    Blend enable: 0 /* false */
+    Direct3D 'Point-fill' mode: 0 /* false */
+    Direct3D Provoking Vertex: 1 /* true */
+ZERO_ALL_FLATSHADE_FLAGS
+ZERO_ALL_NOPERSPECTIVE_FLAGS
+ZERO_ALL_CENTROID_FLAGS
+CLIP
+    Clip Window Left Pixel Coordinate: 0
+    Clip Window Bottom Pixel Coordinate: 0
+    Clip Window Width in pixels: 256
+    Clip Window Height in pixels: 256
+CLIPPER_XY
+    Viewport Half-Width in 1/256th of pixel: 32768.000000
+    Viewport Half-Height in 1/256th of pixel: 32768.000000
+CLIPPER_Z
+    Viewport Z Scale (Zc to Zs): 1.000000
+    Viewport Z Offset (Zc to Zs): 0.000000
+CLIPZ
+    Minimum Zw: 0.000000
+    Maximum Zw: 1.000000
+VIEWPORT_OFFSET
+    Fine X: 128.000000
+    Coarse X: 0
+    Fine Y: 128.000000
+    Coarse Y: 0
+OCCLUSION_QUERY_COUNTER_ENABLE
+    address: [null]
+LINE_WIDTH
+    Line width: 1.000000
+POINT_SIZE
+    Point Size: 1.000000
+SAMPLE_STATE
+    Mask: 15
+    Coverage: 1.000000
+COLOR_WMASKS
+    Mask: 65520
+VERTEX_ARRAY_PRIMS
+    mode: 4 /* TRIANGLES */
+    Length: 3
+    Index of First Vertex: 0
+FLUSH
+
+
+
+@format blank 3988 /* [CL_0x4c000+0x0000006c..0x00000fff] */
+
+@buffer CL_0x4d000
+@format binary /* [CL_0x4d000+0x00000000] */
+0x47000000 0x00000000 0x00000001 0x00000002 0x00000003 0x00000004 0x47000000 0x00000005 
+0x00000006 0x00000000 0x00000000 0x00000001 0x00000002 0x3f800000 0x00000003 0x00000000 
+0x00000000 0x00000001 0x47000000 0x47000000 0x00000002 0x3f800000 0x00000003 0x00000004 
+0x00000005 
+@format blank 28 /* [CL_0x4d000+0x00000064..0x0000007f] */
+@format shadrec_gl_main
+    Point size in shaded vertex data: 0 /* false */
+    Enable clipping: 1 /* true */
+    Vertex ID read by coordinate shader: 0 /* false */
+    Instance ID read by coordinate shader: 0 /* false */
+    Base Instance ID read by coordinate shader: 0 /* false */
+    Vertex ID read by vertex shader: 0 /* false */
+    Instance ID read by vertex shader: 0 /* false */
+    Base Instance ID read by vertex shader: 0 /* false */
+    Fragment shader does Z writes: 0 /* false */
+    Turn off early-z test: 0 /* false */
+    Coordinate shader has separate input and output VPM blocks: 0 /* false */
+    Vertex shader has separate input and output VPM blocks: 0 /* false */
+    Fragment shader uses real pixel centre W in addition to centroid W2: 1 /* true */
+    Enable Sample Rate Shading: 0 /* false */
+    Any shader reads hardware-written Primitive ID: 0 /* false */
+    Insert Primitive ID as first varying to fragment shader: 0 /* false */
+    Turn off scoreboard: 0 /* false */
+    Do scoreboard wait on first thread switch: 0 /* false */
+    Disable implicit point/line varyings: 1 /* true */
+    No prim pack: 0 /* false */
+    Number of varyings in Fragment Shader: 3
+    Coordinate Shader output VPM segment size: 1
+    Min Coord Shader output segments required in play in addition to VCM cache size: 0
+    Coordinate Shader input VPM segment size: 1
+    Min Coord Shader input segments required in play: 1
+    Vertex Shader output VPM segment size: 1
+    Min Vertex Shader output segments required in play in addition to VCM cache size: 0
+    Vertex Shader input VPM segment size: 1
+    Min Vertex Shader input segments required in play: 1
+    Address of default attribute values: [default_vi_attributes_0x1000+0x00000000] /* 0x00001000 */
+    Fragment Shader 4-way threadable: 1 /* true */
+    Fragment Shader start in final thread section: 0 /* false */
+    Fragment Shader Propagate NaNs: 1 /* true */
+    Fragment Shader Code Address: [pipeline shader assembly_0x4a000+0x00000148] /* 0x0004a148 */
+    Fragment Shader Uniforms Address: [CL_0x4d000+0x00000000] /* 0x0004d000 */
+    Vertex Shader 4-way threadable: 1 /* true */
+    Vertex Shader start in final thread section: 1 /* true */
+    Vertex Shader Propagate NaNs: 1 /* true */
+    Vertex Shader Code Address: [pipeline shader assembly_0x4a000+0x00000000] /* 0x0004a000 */
+    Vertex Shader Uniforms Address: [CL_0x4d000+0x00000000] /* 0x0004d000 */
+    Coordinate Shader 4-way threadable: 1 /* true */
+    Coordinate Shader start in final thread section: 1 /* true */
+    Coordinate Shader Propagate NaNs: 1 /* true */
+    Coordinate Shader Code Address: [pipeline shader assembly_0x4a000+0x000000b8] /* 0x0004a0b8 */
+    Coordinate Shader Uniforms Address: [CL_0x4d000+0x0000003c] /* 0x0004d03c */
+@format shadrec_gl_attr /* 0 */
+    Address: [device_alloc_0x4b000+0x00000000] /* 0x0004b000 */
+    Vec size: 2
+    Type: 2 /* Attribute float */
+    Signed int type: 0 /* false */
+    Normalized int type: 0 /* false */
+    Read as int/uint: 0 /* false */
+    Number of values read by Coordinate shader: 2
+    Number of values read by Vertex shader: 2
+    Instance Divisor: 0
+    Stride: 20
+    Maximum Index: 3
+@format shadrec_gl_attr /* 1 */
+    Address: [device_alloc_0x4b000+0x00000008] /* 0x0004b008 */
+    Vec size: 3
+    Type: 2 /* Attribute float */
+    Signed int type: 0 /* false */
+    Normalized int type: 0 /* false */
+    Read as int/uint: 0 /* false */
+    Number of values read by Coordinate shader: 0
+    Number of values read by Vertex shader: 3
+    Instance Divisor: 0
+    Stride: 20
+    Maximum Index: 3
+
+@format ctrllist  /* [CL_0x4d000+0x000000c4] */
+IMPLICIT_TILE_COORDS
+END_LOADS
+PRIM_LIST_FORMAT
+    primitive type: 2 /* List Triangles */
+    tri strip or fan: 0 /* false */
+SET_INSTANCEID
+    Instance ID: 0
+BRANCH_IMPLICIT_TILE
+    tile list set number: 0
+STORE
+    Buffer to Store: 0 /* Render target 0 */
+    Memory Format: 0 /* Raster */
+    Flip Y: 0 /* false */
+    Dither Mode: 0 /* None */
+    Decimate mode: 0 /* sample 0 */
+    Output Image Format: 27 /* rgba8 */
+    Clear buffer being stored: 1 /* true */
+    Channel Reverse: 0 /* false */
+    R/B swap: 1 /* true */
+    Height in UB or Stride: 1024
+    Height: 0
+    Address: [device_alloc_0x9000+0x00000000] /* 0x00009000 */
+END_TILE
+RETURN
+
+
+@format blank 3874 /* [CL_0x4d000+0x000000de..0x00000fff] */
+
+@buffer CL_0x53000
+@format ctrllist  /* [CL_0x53000+0x00000000] */
+TILE_RENDERING_MODE_CFG_COMMON
+    Number of Render Targets: 1
+    Image Width (pixels): 256
+    Image Height (pixels): 256
+    Maximum BPP of all render targets: 0 /* 32 */
+    Multisample Mode (4x): 0 /* false */
+    Double-buffer in non-ms mode: 0 /* false */
+    Early-Z Test and Update Direction: 0 /* Early-Z direction LT/LE */
+    Early-Z disable: 1 /* true */
+    Internal Depth Type: 0 /* depth_32f */
+    Early Depth/Stencil Clear: 0 /* false */
+TILE_RENDERING_MODE_CFG_CLEAR_COLORS_PART1
+    Render Target number: 0
+    Clear Color low 32 bits: 4279897359
+    Clear Color next 24 bits: 0
+TILE_RENDERING_MODE_CFG_COLOR
+    Render Target 0 Internal BPP: 0 /* 32 */
+    Render Target 0 Internal Type: 2 /* 8 */
+    Render Target 0 Clamp: 0 /* none */
+    Render Target 1 Internal BPP: 0 /* 32 */
+    Render Target 1 Internal Type: 0 /* 8i */
+    Render Target 1 Clamp: 0 /* none */
+    Render Target 2 Internal BPP: 0 /* 32 */
+    Render Target 2 Internal Type: 0 /* 8i */
+    Render Target 2 Clamp: 0 /* none */
+    Render Target 3 Internal BPP: 0 /* 32 */
+    Render Target 3 Internal Type: 0 /* 8i */
+    Render Target 3 Clamp: 0 /* none */
+TILE_RENDERING_MODE_CFG_ZS_CLEAR_VALUES
+    Stencil Clear Value: 0
+    Z Clear Value: 1.000000
+TILE_LIST_INITIAL_BLOCK_SIZE
+    Size of first block in chained tile lists: 1 /* tile allocation block size 128b */
+    Use auto-chained tile lists: 1 /* true */
+MULTICORE_RENDERING_SUPERTILE_CFG
+    Supertile Width in Tiles: 1
+    Supertile Height in Tiles: 1
+    Total Frame Width in Supertiles: 4
+    Total Frame Height in Supertiles: 4
+    Total Frame Width in Tiles: 4
+    Total Frame Height in Tiles: 4
+    Multicore Enable: 0 /* false */
+    Supertile Raster Order: 0 /* false */
+    Number of Bin Tile Lists: 1
+TILE_COORDS
+    tile column number: 0
+    tile row number: 0
+END_LOADS
+STORE
+    Buffer to Store: 8 /* None */
+    Memory Format: 0 /* Raster */
+    Flip Y: 0 /* false */
+    Dither Mode: 0 /* None */
+    Decimate mode: 0 /* sample 0 */
+    Output Image Format: 0 /* srgb8_alpha8 */
+    Clear buffer being stored: 0 /* false */
+    Channel Reverse: 0 /* false */
+    R/B swap: 0 /* false */
+    Height in UB or Stride: 0
+    Height: 0
+    Address: [null]
+CLEAR
+    Clear all Render Targets: 1 /* true */
+    Clear Z/Stencil Buffer: 1 /* true */
+END_TILE
+TILE_COORDS
+    tile column number: 0
+    tile row number: 0
+END_LOADS
+STORE
+    Buffer to Store: 8 /* None */
+    Memory Format: 0 /* Raster */
+    Flip Y: 0 /* false */
+    Dither Mode: 0 /* None */
+    Decimate mode: 0 /* sample 0 */
+    Output Image Format: 0 /* srgb8_alpha8 */
+    Clear buffer being stored: 0 /* false */
+    Channel Reverse: 0 /* false */
+    R/B swap: 0 /* false */
+    Height in UB or Stride: 0
+    Height: 0
+    Address: [null]
+END_TILE
+CLEAR_VCD_CACHE
+MULTICORE_RENDERING_TILE_LIST_BASE
+    Tile List Set Number: 0
+    address: [tile_alloc_0x4e000+0x00000000] /* 0x0004e000 */
+GENERIC_TILE_LIST
+    start: [CL_0x4d000+0x000000c4] /* 0x0004d0c4 */
+    end: [CL_0x4d000+0x000000de] /* 0x0004d0de */
+SUPERTILE_COORDS
+    column number in supertiles: 0
+    row number in supertiles: 0
+SUPERTILE_COORDS
+    column number in supertiles: 1
+    row number in supertiles: 0
+SUPERTILE_COORDS
+    column number in supertiles: 2
+    row number in supertiles: 0
+SUPERTILE_COORDS
+    column number in supertiles: 3
+    row number in supertiles: 0
+SUPERTILE_COORDS
+    column number in supertiles: 0
+    row number in supertiles: 1
+SUPERTILE_COORDS
+    column number in supertiles: 1
+    row number in supertiles: 1
+SUPERTILE_COORDS
+    column number in supertiles: 2
+    row number in supertiles: 1
+SUPERTILE_COORDS
+    column number in supertiles: 3
+    row number in supertiles: 1
+SUPERTILE_COORDS
+    column number in supertiles: 0
+    row number in supertiles: 2
+SUPERTILE_COORDS
+    column number in supertiles: 1
+    row number in supertiles: 2
+SUPERTILE_COORDS
+    column number in supertiles: 2
+    row number in supertiles: 2
+SUPERTILE_COORDS
+    column number in supertiles: 3
+    row number in supertiles: 2
+SUPERTILE_COORDS
+    column number in supertiles: 0
+    row number in supertiles: 3
+SUPERTILE_COORDS
+    column number in supertiles: 1
+    row number in supertiles: 3
+SUPERTILE_COORDS
+    column number in supertiles: 2
+    row number in supertiles: 3
+SUPERTILE_COORDS
+    column number in supertiles: 3
+    row number in supertiles: 3
+END_RENDER
+
+
+
+@format blank 3945 /* [CL_0x53000+0x00000097..0x00000fff] */
+@buffer default_vi_attributes_0x1000
+@format binary /* [default_vi_attributes_0x1000+0x00000000] */
+0x00000000 0x00000000 0x00000000 0x3f800000 0x00000000 0x00000000 0x00000000 0x3f800000 
+0x00000000 0x00000000 0x00000000 0x3f800000 0x00000000 0x00000000 0x00000000 0x3f800000 
+0x00000000 0x00000000 0x00000000 0x3f800000 0x00000000 0x00000000 0x00000000 0x3f800000 
+0x00000000 0x00000000 0x00000000 0x3f800000 0x00000000 0x00000000 0x00000000 0x3f800000 
+0x00000000 0x00000000 0x00000000 0x3f800000 0x00000000 0x00000000 0x00000000 0x3f800000 
+0x00000000 0x00000000 0x00000000 0x3f800000 0x00000000 0x00000000 0x00000000 0x3f800000 
+0x00000000 0x00000000 0x00000000 0x3f800000 0x00000000 0x00000000 0x00000000 0x3f800000 
+0x00000000 0x00000000 0x00000000 0x3f800000 0x00000000 0x00000000 0x00000000 0x3f800000 
+
+@format blank 3840 /* [default_vi_attributes_0x1000+0x00000100..0x00000fff] */
+
+@buffer device_alloc_0x9000
+
+@format blank 266240 /* [device_alloc_0x9000+0x00000000..0x00040fff] */
+
+@buffer pipeline shader assembly_0x4a000
+@format binary /* [pipeline shader assembly_0x4a000+0x00000000] */
+0xbb800000 0x3c403186 0xbb800000 0x3d903186 0xbc800000 0x3d906183 0xbcb810c0 0x5590a044 
+0xbc802000 0x3d90e185 0xbc803000 0x3d912186 0xbc804000 0x3d902187 0xf81bc105 0x54402080 
+0xf8835180 0x3c402180 0xf6801000 0x3c003183 0xf88351c0 0x3c402180 0xf583b000 0x3c003180 
+0xf8805000 0x3c402180 0xf6802000 0x3d90b184 0xf583c000 0x3d90f181 0xf880a000 0x3c002180 
+0xf882b000 0x3c402180 0xbb800000 0x3d913186 0xf882c000 0x3c002180 0xbb816000 0x3c003186 
+0xbb800000 0x3c203186 0xbb800000 0x3c003186 0xbb800000 0x3c003186 0xbb800000 0x3c403186 
+0xbb800000 0x3d903186 0xbc800000 0x3d906183 0xbc801000 0x3d90a184 0xf85b00c0 0x559120c0 
+0xf89b1100 0x5590a040 0xf6803000 0x3c003180 0xf882a000 0x3c402180 0xf5838000 0x3d903183 
+0xf8828000 0x3c402180 0xf6801000 0x3c003184 0xf881d000 0x3c402180 0xf583c000 0x3c003181 
+0xf880d000 0x3c002180 0xbb816000 0x3c003186 0xbb800000 0x3c203186 0xbb800000 0x3c003186 
+0xbb800000 0x3c003186 0xbb800000 0x3d103186 0xbbc00000 0x5510b046 0x05ca9000 0x553120c3 
+0x05d2b000 0x54202004 0x05828000 0x3c002185 0x3583e0c4 0x3c203187 0x3583e168 0x3de03187 
+0xbb800000 0x3c003186 
+@format blank 3704 /* [pipeline shader assembly_0x4a000+0x00000188..0x00000fff] */
+
+@buffer device_alloc_0x4b000
+@format binary /* [device_alloc_0x4b000+0x00000000] */
+0x00000000 0xbf4ccccd 0x3f800000 0x00000000 0x00000000 0x3f4ccccd 0x3f4ccccd 0x00000000 
+0x3f800000 0x00000000 0xbf4ccccd 0x3f4ccccd 0x00000000 0x00000000 0x3f800000 
+@format blank 4036 /* [device_alloc_0x4b000+0x0000003c..0x00000fff] */
+
+@buffer tile_alloc_0x4e000
+
+@format blank 16384 /* [tile_alloc_0x4e000+0x00000000..0x00003fff] */
+
+@buffer TSDA_0x52000
+
+@format blank 4096 /* [TSDA_0x52000+0x00000000..0x00000fff] */
+
+@add_bin 0
+  [CL_0x4c000+0x00000000] /* 0x0004c000 */
+  [CL_0x4c000+0x0000006c] /* 0x0004c06c */
+  [tile_alloc_0x4e000+0x00000000] /* 0x0004e000 */
+  16384
+  [TSDA_0x52000+0x00000000] /* 0x00052000 */
+@wait_bin_all_cores
+@add_render 0
+  [CL_0x53000+0x00000000] /* 0x00053000 */
+  [CL_0x53000+0x00000097] /* 0x00053097 */
+  [tile_alloc_0x4e000+0x00000000] /* 0x0004e000 */
+@wait_render_all_cores
+submitted

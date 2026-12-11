@@ -1,0 +1,20 @@
+# Pi 400 bare-metal boot config (netboot / SD).
+# Needs bcm2711-rpi-400.dtb next to it: without a DTB this firmware never
+# starts the ARM (confirmed on hardware 2026-12-05).
+arm_64bit=1
+kernel_address=0x80000
+disable_splash=1
+boot_delay=0
+os_check=0
+disable_overscan=1
+# CEA 1080p60 (148.5 MHz) on both HDMI ports. Not VESA CVT (hdmi_group=2,
+# hdmi_mode=87, hdmi_cvt=1920 1080 60 0: 173 MHz), which many TVs can't lock to.
+hdmi_group=1
+hdmi_mode=16
+hdmi_group:1=1
+hdmi_mode:1=16
+config_hdmi_boost=4
+gpu_mem=64
+# Quake shareware data (id1/pak0.pak, 18689235 bytes): the firmware loads it
+# into RAM at 384 MB for the kernel's RAM file system (src/kernel/quake_glue.c).
+initramfs pak0.pak 0x18000000

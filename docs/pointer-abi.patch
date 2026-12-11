@@ -1,0 +1,56 @@
+Proposal (agent F, for agent E): the OS mouse pointer, docs/pointer.md.
+Append-only after the merged 112-entry table (SDK 4729916): entries 112..115.
+The kernel already serves them at those positions (abi.c ext[] 112..115 as a
+flagged hook, guest.c gtab; background instances get PIN_E_ACCES), and the
+SDK's include/pinstant/pin_pointer.h calls them by position until this lands.
+
+--- a/include/pinstant/pin_abi.h
++++ b/include/pinstant/pin_abi.h
+@@ after the virtual input section @@
++/* ------------------------------------------------------------ the OS pointer
++ * Opt in and the console draws a glass mouse pointer on its own display
++ * plane (no frame time for you). It follows the mouse in 1920x1080 screen
++ * space, hides after idle_hide_ms without movement and on pad / key input,
++ * and comes back when the mouse moves. Yours while you are on screen; it
++ * goes when you exit. docs: Pi400ConsoleProject docs/pointer.md */
++#define PIN_POINTER_OFF 0
++#define PIN_POINTER_ON  1
++#define PIN_POINTER_HIDE_ON_PAD (1u << 0)   /* default on */
++#define PIN_POINTER_HIDE_ON_KEY (1u << 1)   /* default on */
++#define PIN_POINTER_NO_JELLY    (1u << 2)   /* no wobble */
++#define PIN_POINTER_PLAIN       (1u << 3)   /* frosted only, no refraction */
++struct pin_pointer_state {
++    int32_t  x, y;            /* hotspot, 1920x1080 screen space */
++    uint32_t buttons;         /* bit 0 left, 1 right, 2 middle */
++    uint32_t visible;         /* drawn now (0 while auto-hidden) */
++    uint32_t _pad[4];
++};
++PIN_ABI_ASSERT_SIZE(struct pin_pointer_state, 32);
++struct pin_pointer_config {
++    uint32_t size;            /* sizeof(struct pin_pointer_config) */
++    uint32_t flags;           /* PIN_POINTER_HIDE_* | NO_JELLY | PLAIN */
++    uint32_t idle_hide_ms;    /* 0 = never hide when still (default 5000) */
++    uint32_t speed_pct;       /* mouse counts -> pixels (default 100) */
++    uint32_t height_px;       /* arrow height, 0 = default (58) */
++    uint32_t _pad[3];
++};
++PIN_ABI_ASSERT_SIZE(struct pin_pointer_config, 32);
+@@ struct pin_abi, after app_suspend_to_card (entry 111) @@
++    /* --- the OS pointer (entries 112..115) --- */
++    int     (*pointer_show)(uint32_t on);                          /* PIN_POINTER_ON / _OFF */
++    int     (*pointer_set_pos)(int32_t x, int32_t y);              /* owner only: a jump (no wobble) */
++    int     (*pointer_get)(struct pin_pointer_state *out);
++    int     (*pointer_config)(const struct pin_pointer_config *c); /* owner only, after pointer_show */
+
+Kernel: src/kernel/pointer.h has the same types behind #ifndef PIN_POINTER_ON,
+so merging them into the kernel's pin_abi.h needs no other change.
+
+Rust mirror (pinstant-sys / pinstant), proposed:
+    #[repr(C)] pub struct pin_pointer_state { pub x: i32, pub y: i32, pub buttons: u32, pub visible: u32, pub _pad: [u32; 4] }
+    #[repr(C)] pub struct pin_pointer_config { pub size: u32, pub flags: u32, pub idle_hide_ms: u32,
+                                               pub speed_pct: u32, pub height_px: u32, pub _pad: [u32; 3] }
+    pub pointer_show: Option<unsafe extern "C" fn(u32) -> c_int>,
+    pub pointer_set_pos: Option<unsafe extern "C" fn(i32, i32) -> c_int>,
+    pub pointer_get: Option<unsafe extern "C" fn(*mut pin_pointer_state) -> c_int>,
+    pub pointer_config: Option<unsafe extern "C" fn(*const pin_pointer_config) -> c_int>,
+    // pinstant: pointer::show(bool), pointer::get() -> Option<PointerState>, pointer::configure(...)

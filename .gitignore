@@ -1,0 +1,30 @@
+# build outputs
+build/
+dist/
+*.o
+*.elf
+*.img
+*.ppm
+kernel8.img
+frame*.jpg
+# game data (shareware; fetched separately, see QUAKE_PORT.md / README)
+*.pak
+*.wad
+# local tooling / secrets
+.orca/
+.env
+*.env
+!*.env.example
+server/data/
+__pycache__/
+*.pyc
+.venv/
+.msys*
+build-*/
+
+# Third-party style references (not ours to ship)
+design/reference/
+Thumbs.db
+
+# agents' temporary files
+scratchpad/

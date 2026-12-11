@@ -1,0 +1,174 @@
+--- a/include/pinstant/pin_abi.h
++++ b/include/pinstant/pin_abi.h
+@@ -30,7 +30,8 @@
+  * ABI v1 status: DRAFT (1.0-rc6: rc2 + engines/overlay (rc3) + gamepads/audio rules (rc4)
+  * + system-drive root and remote tools (rc5) + Wi-Fi net_info fields and
+  * sys_open_page (rc6) + suspend to disk, "app" type, LOCAL root, sys_random,
+- * storage management, input_last_device and screensavers (rc7)). It is frozen once Quake runs as a
++ * storage management, input_last_device and screensavers (rc7) + modal apps, microapps,
++ * the theme, background ticks and toasts (rc8)). It is frozen once Quake runs as a
+  * package through the kernel loader; after that only appends are allowed.
+  *
+  * ---------------------------------------------------------------------------
+@@ -162,6 +163,37 @@
+                                      (no QUIT_REQUEST, no grace time): keep nothing you can't lose.
+                                      No sound, no mini-dash, no suspend; "net" only if asked for.
+                                      docs: Pi400ConsoleProject docs/screensavers.md */
++#define PIN_LAUNCH_MODAL       7  /* rc8: a modal app ("type": "app", "presentation": "modal" or
++                                     "micro") opened over the dashboard, which stays frozen under a
++                                     dim scrim. display_commit's first plane is the WINDOW: shown at
++                                     its source size (no scaling), centred, or at dst_x/dst_y when
++                                     dst_w/dst_h are set; PIN_FMT_ARGB8888 = per-pixel alpha (not
++                                     premultiplied), e.g. rounded corners. B/Esc: exit yourself;
++                                     Home: the window goes at once, then QUIT_REQUEST with 500 ms
++                                     to save. No suspend, no mini-dash. "net" only if asked for.
++                                     docs: Pi400ConsoleProject docs/modal-apps.md */
++#define PIN_LAUNCH_MICRO       8  /* rc8: a microapp ("presentation": "micro") opened from the
++                                     mini-dash, in its own 32 MB slot; a game may be paused under it
++                                     (it stays paused while you run). The window rules of
++                                     PIN_LAUNCH_MODAL, over the mini-dash, no scrim, no sound.
++                                     Home closes you (back to the mini-dash). argv[1] may be
++                                     "open=<arg>": opened from one of your toasts (pin_toast
++                                     action "self"), go straight to what <arg> names. */
++#define PIN_LAUNCH_BACKGROUND  9  /* rc8: the BACKGROUND instance of a microapp whose manifest has
++                                     "background": true. Loaded by the console (not the player) in
++                                     its own resident 32 MB slot, separate from the UI instance (they
++                                     share only the save folder). Do your setup, then call
++                                     micro_background(tick): it does not return. From then on the
++                                     KERNEL calls tick(budget_us) at most once every 10 frames with
++                                     a hard 2 ms budget, plus spare slices when the game in front has
++                                     headroom before its vblank; return nonzero to ask for more time.
++                                     A timer interrupt stops a slice that runs over (it carries on in
++                                     the next one); 5 base ticks in a row over budget parks the app
++                                     until reboot. Only the network, time, memory, log, badges,
++                                     notify_at and toasts work: no drawing, input, audio or files
++                                     (other calls return PIN_E_ACCES; event_poll returns 0;
++                                     sys_yield and time_sleep_us end the slice). Setup gets 2 s of
++                                     CPU in total. docs: Pi400ConsoleProject docs/modal-apps.md */
+ 
+ /* Engines (PLATFORM_PLAN.md 6d, rc3). An engine is a native program that
+  * runs games of some format ("nes", "doom-wad"...). When the player starts
+@@ -360,6 +392,73 @@
+ 
+ #define PIN_COMMIT_WAIT  (1u << 0)  /* return after the new set is on screen (vblank) */
+ 
++/* ------------------------------------------------------------------ theme */
++/* rc8: theme_get() - the dashboard's look (Settings > Theme), so modal apps
++ * and microapps match it. Colours are 0xAARRGGBB, alpha 0xFF except
++ * PIN_TC_SCRIM (its alpha is the strength of the dim behind a modal). */
++#define PIN_THEME_DARK   0
++#define PIN_THEME_LIGHT  1
++#define PIN_TC_BG        0   /* window background */
++#define PIN_TC_SURFACE   1   /* cards, fields, list rows */
++#define PIN_TC_RAISED    2   /* buttons, the focused row */
++#define PIN_TC_LINE      3   /* dividers, outlines */
++#define PIN_TC_TEXT      4
++#define PIN_TC_TEXT_DIM  5
++#define PIN_TC_ACCENT    6   /* primary buttons, selection */
++#define PIN_TC_ACCENT_HI 7   /* focus ring, highlights */
++#define PIN_TC_ACCENT_LO 8   /* pressed */
++#define PIN_TC_ON_ACCENT 9   /* text on PIN_TC_ACCENT */
++#define PIN_TC_SUCCESS   10
++#define PIN_TC_WARNING   11
++#define PIN_TC_ERROR     12
++#define PIN_TC_INFO      13
++#define PIN_TC_SCRIM     14
++#define PIN_TC_FOCUS_GAP 15  /* between a control and its focus ring */
++#define PIN_TC_COUNT     16
++#define PIN_THEME_REDUCE_MOTION (1u << 0)
++struct pin_theme {
++    uint32_t size;                /* in: sizeof(struct pin_theme); out: bytes filled */
++    uint32_t mode;                /* PIN_THEME_DARK / _LIGHT */
++    uint32_t color[PIN_TC_COUNT];
++    uint32_t radius;              /* corner radius, px at 1920x1080 */
++    uint32_t focus_ring;          /* focus ring width, px */
++    uint32_t text_scale;          /* percent (100 = design sizes) */
++    uint32_t flags;               /* PIN_THEME_* */
++    char     font[32];            /* family, "Plus Jakarta Sans" (SDK pinui has it baked) */
++    uint32_t _reserved[2];
++};                                /* 128 bytes */
++
++/* ------------------------------------------------------------------ toasts */
++/* rc8: toast() - a small card the CONSOLE draws in a corner (top right by
++ * default) over whatever runs, games included, for about 4 s (6 s when
++ * PIN_TOAST_HIGH); several queue. Microapps (the UI or the background tick)
++ * and shells only; games get PIN_E_ACCES for now. Per app at most one per
++ * 10 s is shown: more in that window are merged into one ("3 new: <the
++ * latest body>", with the latest action) shown when it ends. Nothing shows
++ * under Do Not Disturb, for a muted app (Settings > Notifications), over a
++ * screensaver, the mini-dash or the recovery screen.
++ * Home / Guide while it shows follows its action:
++ *   "self"   - (microapps) the mini-dash opens with you on top, the game paused
++ *              under it, argv[1] = "open=<action_arg>" (PIN_LAUNCH_MICRO);
++ *   a route  - (shells only) the dashboard goes there (PIN_EV_OPEN_ROUTE,
++ *              route_take); over a game the mini-dash offers "Open in
++ *              dashboard", which suspends the game first. Routes:
++ *              "library" [app id], "app" <app id>, "updates", "downloads"
++ *              [id], "store" <app id>, "settings" [page].
++ * Without an action (NULL) Home does what it always does. */
++#define PIN_TOAST_HIGH     (1u << 0)   /* urgent: longer, accent edge */
++#define PIN_TOAST_NO_OPEN  (1u << 1)   /* Home ignores it */
++struct pin_toast {
++    uint32_t size;                /* sizeof(struct pin_toast) */
++    uint32_t flags;               /* PIN_TOAST_* */
++    const char *title;            /* <= 47 bytes; NULL/"" = your app's title */
++    const char *body;             /* <= 95 bytes, two lines at most */
++    const uint32_t *icon;         /* reserved, NULL: your app's icon is used */
++    uint32_t icon_w, icon_h;
++    const char *action_target;    /* "self", a route (shells), or NULL */
++    const char *action_arg;       /* <= 63 bytes, handed back as is */
++};
++
+ /* ------------------------------------------------------------ events/input */
+ #define PIN_EV_NONE        0
+ #define PIN_EV_KEY_DOWN    1      /* code = HID usage (page 7), value = repeat count (0 = first) */
+@@ -402,6 +501,9 @@
+ #define PIN_RESTORE_HANDLES_RESET   (1u << 2)   /* sockets reset / some fds stale (PIN_E_GONE) */
+ #define PIN_RESTORE_SAVES_CHANGED   (1u << 3)   /* the save folder changed since the suspend
+                                                    (cloud sync); the player chose to resume anyway */
++#define PIN_EV_OPEN_ROUTE     41  /* rc8, shells: the player followed a toast's link (Home / Guide on
++                                     a system toast, or "Open in dashboard" in the mini-dash). Call
++                                     route_take() for the route and its argument and go there */
+ /* 64..79 reserved: PIN_EV_SESSION_* (multiplayer sessions / invites, later) */
+ #define PIN_EV_SESSION_FIRST  64
+ #define PIN_EV_SESSION_LAST   79
+@@ -1016,6 +1118,30 @@
+                                                                       work (downloads, installs, video); 0 =
+                                                                       allowed again (also when you exit) */
+ 
++    /* --- modal apps, microapps, theme (rc8; docs/modal-apps.md) --- */
++    int     (*theme_get)(struct pin_theme *t);                     /* any program: the current theme, filled up
++                                                                      to t->size; 0 ok */
++    int     (*micro_badge)(uint32_t count, const char *text);      /* this app's badge on its mini-dash tile
++                                                                      (count and/or <= 39 bytes of text); 0,
++                                                                      NULL clears. Kept until cleared or reboot */
++    int     (*micro_notify_at)(uint64_t when_us, const char *text); /* at time_us() >= when_us the console
++                                                                      raises this app's badge (count + 1,
++                                                                      text) and the mini-dash may show the
++                                                                      text; none of your code runs. One per
++                                                                      app (a new call replaces it), 0 cancels.
++                                                                      PIN_E_NOMEM: too many apps waiting.
++                                                                      It also shows a toast (action "self",
++                                                                      arg "alarm") */
++    int     (*micro_background)(int (*tick)(uint32_t budget_us));   /* PIN_LAUNCH_BACKGROUND only: register
++                                                                      the tick; never returns. PIN_E_ACCES
++                                                                      anywhere else */
++    int     (*toast)(const struct pin_toast *t);                   /* 0 shown or queued, 1 merged into a
++                                                                      held one, PIN_E_BUSY dropped (DND,
++                                                                      muted, queue full), PIN_E_ACCES */
++    int     (*route_take)(char *route, uint32_t route_n, char *arg, uint32_t arg_n); /* shells, after
++                                                                      PIN_EV_OPEN_ROUTE: 1 = route + arg
++                                                                      filled, 0 = none */
++
+     /* --- end of v1.0. Append new entries below this line only. --- */
+ };
+ 
+@@ -1025,7 +1151,7 @@
+  * -DPIN_ABI_MIN_MINOR=<n> (pin.json "build": {"abi_min_minor": n}); then
+  * it asks only for minor n's table and MUST guard every newer entry with
+  * PIN_ABI_HAS. docs/versioning.md. */
+-#define PIN_ABI_SIZE_1_0 (16 + 8 * 98)
++#define PIN_ABI_SIZE_1_0 (16 + 8 * 104)
+ #define PIN_ABI_SIZE_PASTE_(maj, min) PIN_ABI_SIZE_##maj##_##min
+ #define PIN_ABI_SIZE_FOR(maj, min) PIN_ABI_SIZE_PASTE_(maj, min)
+ 
