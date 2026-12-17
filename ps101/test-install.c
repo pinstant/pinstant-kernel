@@ -2,6 +2,10 @@
 #include <stdlib.h>
 #define HOST
 #include "card-install.c"
+#ifdef DASH_INSTALL
+DSTATUS disk_initialize(BYTE d){return d?STA_NOINIT:0;}
+DSTATUS disk_status(BYTE d){return disk_initialize(d);}
+#endif
 BYTE *pak,*engine;
 static BYTE *input(const char *name,unsigned size){
     FILE *f=fopen(name,"rb");

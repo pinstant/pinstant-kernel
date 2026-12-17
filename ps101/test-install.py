@@ -1,7 +1,10 @@
 """Exercise real FatFs writes and failure paths on a disposable MBR image."""
-import os, struct, subprocess as sp, tempfile, shutil, zlib
+import argparse, os, struct, subprocess as sp, tempfile, shutil, zlib
 from pathlib import Path
 from update import validate
+ap=argparse.ArgumentParser(description=__doc__)
+ap.add_argument("--dashboard",action="store_true",help="Use the Home updater and cart FatFs configuration")
+args=ap.parse_args()
 os.chdir(Path(__file__).resolve().parent)
 os.environ['PATH']=str(Path.home()/'ps101-build/tools/usr/bin')+':/usr/sbin:'+os.environ['PATH']
 archive=Path('../../../pinstant')
@@ -15,7 +18,10 @@ with tempfile.TemporaryDirectory() as tmp:
     img=root/'disk'
     part=root/'fat'
     test=root/'installer'
-    sp.run(['cc','-O2','-Iout/updatefat','test-install.c','out/updatefat/ff.c','-o',test],check=True)
+    fat = "out/cartfat" if args.dashboard else "out/updatefat"
+    flags = (["-DDASH_INSTALL", "-Ddisk_read=update_read", "-Ddisk_write=update_write",
+              "-Ddisk_ioctl=update_ioctl"] if args.dashboard else [])
+    sp.run(["cc","-O2",*flags,"-I"+fat,"test-install.c",fat+"/ff.c","-o",test],check=True)
     sectors=196608
     with part.open('wb') as f:f.truncate(sectors*512)
     sp.run(['mkfs.fat','-F','32','-i','00000000',part],check=True)

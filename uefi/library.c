@@ -103,7 +103,7 @@ const void *library_open(int i,unsigned *size){
 #ifdef PIN_DASH_CARTS
 #include <pinstant/pin_abi.h>
 #include <pinstant/pin_shell.h>
-#include "../cart/shelf.h"
+#include "../cart/ui_scale.h"
 int bank_open(int writing){return volume!=NULL;}
 void bank_close(void){}
 static EFI_STATUS bank_status;
@@ -139,6 +139,7 @@ int bank_read(const char *name,void *dst,unsigned size){
     UINTN n=size;
     if(EFI_ERROR(f->Read(f,&n,dst)))n=0;
     f->Close(f);
+    if(!strcmp(name,scale_path))return scale_record(dst,n)?(int)n:-1;
     if(n<48)return -1;
     if(!memcmp((uint8_t*)dst+32,"PSV1",4))return (int)n;
     uint32_t len;memcpy(&len,(uint8_t*)dst+44,4);
@@ -148,7 +149,9 @@ int bank_write(const char *name,const void *src,unsigned size){
     EFI_FILE_HANDLE f=bank_file(name,1);
     if(!f)return 0;
     uint8_t prefix[80];UINTN n=sizeof prefix;
-    int ok=!EFI_ERROR(f->Read(f,&n,prefix))&&(!n||bank_owner(prefix,n,src,size));
+    int ok=!EFI_ERROR(f->Read(f,&n,prefix))&&
+        (!strcmp(name,scale_path)?scale_record(src,size)&&(!n||scale_record(prefix,n)):
+         !n||bank_owner(prefix,n,src,size));
     n=size;
     ok=ok&&!EFI_ERROR(f->SetPosition(f,0))&&!EFI_ERROR(f->Write(f,&n,(void*)src))&&
         n==size&&!EFI_ERROR(f->Flush(f));

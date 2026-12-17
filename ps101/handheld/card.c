@@ -12,11 +12,18 @@ extern unsigned held_buttons(void);
 static FATFS fs;
 static FIL f;
 #ifdef PIN_DASH_CARTS
+extern int updating;
+DRESULT update_read(BYTE,BYTE *,LBA_t,UINT);
+DRESULT update_write(BYTE,const BYTE *,LBA_t,UINT);
+DRESULT update_ioctl(BYTE,BYTE,void *);
 #include "carts.h"
 #endif
 DSTATUS disk_initialize(BYTE d){return d?STA_NOINIT:0;}
 DSTATUS disk_status(BYTE d){return disk_initialize(d);}
 DRESULT disk_read(BYTE d,BYTE *dst,LBA_t sector,UINT n) {
+#ifdef PIN_DASH_CARTS
+    if(updating)return update_read(d,dst,sector,n);
+#endif
     if(d || !n) return RES_ERROR;
     while(n--) {
         feed();

@@ -11,7 +11,7 @@ int snake(void);
 struct pin_image snake_art(int k);
 int pin_shell_apps_loading(void){return 0;}
 #ifdef PIN_DASH_CARTS
-#include "../../cart/shelf.h"
+#include "../../cart/ui_scale.h"
 uint32_t pin_shell_apps_generation(void){extra=module_scan();return shelf_generation();}
 #else
 uint32_t pin_shell_apps_generation(void){return 1;}
@@ -217,6 +217,10 @@ void menu(void){
     unsigned t=ticks();
     ui_clock_us=pin_time_us;
 #ifdef PIN_PROFILE_UEFI
+#ifdef PIN_DASH_CARTS
+    ui_scale_load=dash_scale_read;
+    ui_scale_save=dash_scale_write;
+#endif
     if(ui_init(1920,1080))return;
 #else
     if(ui_init(800,600))return;

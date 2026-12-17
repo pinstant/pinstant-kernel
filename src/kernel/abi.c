@@ -3607,6 +3607,72 @@ static const struct pin_guide_api guide_api = { PIN_GUIDE_ABI, 0, sizeof guide_a
 const void *guide_abi_table(uint32_t min_size) { return min_size <= sizeof guide_api ? &guide_api : 0; }
 _Static_assert(sizeof(struct pin_guide_doc) == 48, "GDO1 doc layout");
 _Static_assert(sizeof(struct pin_guide_api) == 16 + 8 * 4, "GDO1 table: 4 entries");
+// WFI1 is available to the foreground shell only. Check every call too,
+// since a function pointer could outlive the shell that looked it up.
+#include "pin_wifi.h"
+#include "../net/net.h"
+static int wifi_shell(void) { return P() && P()->slot == SLOT_SHELL; }
+static int a_wifi_status(struct pin_wifi_status *out)
+{
+    if (!wifi_shell() || !media_range_ok(P(), out, sizeof *out)) return PIN_E_ACCES;
+    struct wifi_status s;
+    wifi_status(&s);
+    struct pin_wifi_status result = {0};
+    result.state = !wifi_enabled() ? PIN_WFI_DISABLED :
+        s.state == WIFI_CONNECTED ? PIN_WFI_UP :
+        s.state == WIFI_CONNECTING ? PIN_WFI_JOINING :
+        wifi_scan_busy() ? PIN_WFI_SCANNING :
+        s.state == WIFI_READY ? PIN_WFI_IDLE : PIN_WFI_UNAVAILABLE;
+    result.count = wifi_scan_count();
+    result.rssi = s.rssi;
+    if (result.state == PIN_WFI_UP) {
+        snprintf(result.ssid, sizeof result.ssid, "%s", s.ssid);
+        struct net_status net = {0};
+        net_status(&net);
+        if (net.wifi_has_ip) net_ip_str(net.wifi_ip, result.address);
+    }
+    *out = result;
+    return 0;
+}
+static int a_wifi_scan(void) { return wifi_shell() ? wifi_scan_start() : PIN_E_ACCES; }
+static int a_wifi_get(uint32_t i, struct pin_wifi_ap *out)
+{
+    if (!wifi_shell() || !media_range_ok(P(), out, sizeof *out)) return PIN_E_ACCES;
+    struct wifi_bss ap;
+    if (i >= (uint32_t)wifi_scan_count() || wifi_scan_get((int)i, &ap)) return PIN_E_INVAL;
+    struct pin_wifi_ap entry = {0};
+    snprintf(entry.ssid, sizeof entry.ssid, "%s", ap.ssid);
+    entry.rssi = ap.rssi;
+    entry.channel = ap.channel;
+    entry.security = ap.sec == WIFI_SEC_OPEN ? PIN_WFI_OPEN :
+        (ap.sec == WIFI_SEC_WPA2 || ap.sec == WIFI_SEC_WPA2_WPA3) ? PIN_WFI_PSK : PIN_WFI_UNSUPPORTED;
+    entry.saved = wifi_store_known(entry.ssid) == 1;
+    *out = entry;
+    return 0;
+}
+static int a_wifi_join(const char *ssid, const char *pass)
+{
+    if (!wifi_shell()) return PIN_E_ACCES;
+    char name[34] = {0}, key[65] = {0};
+    int rc = PIN_E_INVAL;
+    if (guide_str(P(), ssid, name, sizeof name) || !name[0] || name[32]) return rc;
+    if (!pass) return wifi_store_join(name);
+    if (!guide_str(P(), pass, key, sizeof key) && !key[63] && (!key[0] || strlen(key) >= 8))
+        rc = wifi_join(name, key);
+    volatile char *p = key;
+    for (unsigned i = 0; i < sizeof key; ++i) p[i] = 0;
+    return rc;
+}
+static int a_wifi_leave(void)
+{
+    if (!wifi_shell()) return PIN_E_ACCES;
+    wifi_leave();
+    return 0;
+}
+static const struct pin_wifi_api wifi_api = {
+    PIN_WIFI_ABI, 0, sizeof wifi_api, 0, a_wifi_status, a_wifi_scan, a_wifi_get, a_wifi_join, a_wifi_leave
+};
+
 // ---- OSK1: the on-screen keyboard (osk_ov.c, docs/on-screen-keyboard.md) ------
 // Any program; the keyboard belongs to the one that opened it.
 static int a_osk_open(const struct pin_osk_params *q)
@@ -3705,6 +3771,8 @@ const struct pin_abi *abi_get_abi(uint32_t major, uint32_t min_size)
     if (major == PIN_GUIDE_ABI) return (const struct pin_abi *)guide_abi_table(min_size);
     if (major == PIN_HINTS_ABI) return (const struct pin_abi *)inputhint_abi_table(min_size);
     if (major == PIN_INPUT_ABI) return min_size <= sizeof input_api ? (const struct pin_abi *)&input_api : 0;
+    if (major == PIN_WIFI_ABI)
+        return wifi_shell() && min_size <= sizeof wifi_api ? (const struct pin_abi *)&wifi_api : 0;
     if (major == PIN_OSK_ABI) return (const struct pin_abi *)osk_abi_table(min_size);
     if(major==PIN_ENGINE_SETTINGS_ABI)return min_size<=sizeof engset_api?(const struct pin_abi *)&engset_api:0;
     if(major==PIN_DYNRES_ABI)return min_size<=sizeof dynres_api?(const struct pin_abi *)&dynres_api:0;

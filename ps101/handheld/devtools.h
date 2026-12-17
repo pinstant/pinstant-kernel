@@ -216,6 +216,9 @@ static void dev_stop(void){
 }
 static void dev_start(void){
     dev_stop();
+    unsigned paired=0;
+    for(unsigned i=0;i<32;i++)paired|=station_cfg.token_hash[i];
+    if(!paired)return;
     struct tcp_pcb *pcb=tcp_new();
     if(!pcb)return;
     if(tcp_bind(pcb,IP_ADDR_ANY,7800)!=ERR_OK||!(listener=tcp_listen(pcb))){

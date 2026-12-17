@@ -7,7 +7,7 @@
 if [[ $kind == uefi ]]; then
  sed 's/^#if __has_include(<pgl\/pgl_fx.h>)/#if 0/' "$U/ui_gfx.c" > "$B/gfx.c"
 else
-sed -e 's/^#if __has_include(<pgl\/pgl_fx.h>)/#if 0/' -e 's/pgl_init(w, h);/pgl_init(640, 480);/' -e 's/glViewport(0, 0, W, H);/glViewport(0, 0, 640, 480);/g' -e 's/glViewport(x, H - (y + h), w, h);/glViewport(x*640\/W, (H-y-h)*480\/H, (x+w)*640\/W-x*640\/W, (H-y)*480\/H-(H-y-h)*480\/H);/' $U/ui_gfx.c > "$B/gfx.c"
+sed -e '1i#define UI_RASTER_W 640\n#define UI_RASTER_H 480' -e 's/^#if __has_include(<pgl\/pgl_fx.h>)/#if 0/' "$U/ui_gfx.c" > "$B/gfx.c"
 fi
  python3 adapt.py "$kind"
  python3 offline.py >"$B/offline.c"

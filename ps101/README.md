@@ -4,6 +4,14 @@ This development profile boots the Pinstant Dashboard and launches a
 separate GLQuake engine with the shareware episode. It runs bare metal on
 the MT6592. All measurements below are from the bench handheld.
 
+## Dashboard size
+
+The PS101 starts at 200% UI scale. Choose Settings > Theme > UI scale
+and press Left or Right for 25% steps between 100% and 200%. A cycles
+the values. Tabs, icons, focus rings and text resize together. Games
+keep their own resolution. SD builds with cart storage save the choice
+in PINUI.DAT on the supported bench card. RAM trials are temporary.
+
 ## Play
 
 Hold **A** on Play until the game starts. The D-pad moves forward and back and turns left
@@ -14,10 +22,11 @@ and progress disappear on exit. The sticks and persistent Quake saves are unavai
 uses the SDK audio stream with firmware services v3.
 
 From Home, **Select** opens [Wi-Fi](handheld/WIFI.md). Connect to a visible
-2.4 GHz WPA2-Personal network over trusted USB with `python wireless.py "SSID"`.
+2.4 GHz WPA2-Personal network using the D-pad and on-screen keyboard.
+For developer access, pair instead over trusted USB with `python wireless.py "SSID"`.
 After setup, unplug USB and use `pinctl --host <IP> status`, `perf`,
 `shot`, `pad` and `release` over Wi-Fi. Select shows the address while
-connected. **A** disconnects and **B** returns to Home. Pair again after each
+connected. Choose **Disconnect** with **A** or return with **B**. Pair again after each
 restart. Store downloads and remote deployment remain unfinished.
 
 ## Repeat a RAM session
@@ -132,7 +141,42 @@ metadata writes can still damage FAT32. Inspect the card after an error.
 Use `--restart` only to recheck and restart the initial migration with
 SD02 as backup and the same local build.
 
-### Subsequent kernel updates
+### Signed dashboard updates from Home
+
+On the PS101 bench card, start Pinstant normally and connect USB to the
+development PC. Stay on the dashboard. Use the same RSA signing key as
+the installed cart-enabled build. The Windows client uses OpenSSL in
+Ubuntu WSL by default. With PIN_CART_KEY set, it uses local OpenSSL.
+The private key stays on the PC.
+
+Build with PIN_CART_KEY and PS101_INSTALLED_ENGINE pointing at the exact
+on-card GLQUAKE.ARM. Then run these commands from kernel/ps101.
+
+```powershell
+python -B home_update.py --status
+python -B home_update.py
+python -B home_update.py --install
+```
+
+The first command reports the active starter CRC. The second verifies
+the signed transfer in memory. Only --install requests a write and reboot.
+The signed PS101UP1 envelope binds that choice, the expected active CRC,
+the kernel-only UP01 request and the exact starter and core together.
+The receiver accepts updates over USB only. A host cannot supply a helper
+program or a filename. Keep the console powered throughout the update.
+The installer checks the FAT layout and game dependencies, writes and
+verifies the new core, stages the starter and swaps the two directory
+entries. PINBACK.BIN retains the previous starter. Old cores stay on disk.
+The client checks the new CRC after the device returns from SD.
+
+Run `python3 -B test-install.py --dashboard` in the build environment
+to exercise the transaction with the dashboard FatFs configuration.
+Keep U01 for initial provisioning, recovery if the dashboard cannot
+start, or running unsigned development tests in RAM. A RAM trial can
+return to its resident monitor via the four-byte USB command `U01!`
+from Home. Normal SD boots never accept that command.
+
+### Kernel updates from Recovery
 
 Preserve the exact installed `PINSTANT.BIN` on the PC before rebuilding.
 If the engine is unchanged, build the new profile and the installer

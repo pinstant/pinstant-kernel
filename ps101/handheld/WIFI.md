@@ -31,7 +31,7 @@ python $ctl --host $ip release
 Use `pad lb --down`, then `pad rb`, then `release` to return from the game.
 Held remote buttons expire after 30 seconds. The physical pad stays active.
 **Select** at Home shows the network and address. **B** closes the panel.
-**A** disconnects. The USB equivalent is `python wireless.py --disconnect`.
+Highlight **Disconnect** and press **A** to disconnect. The USB equivalent is `python wireless.py --disconnect`.
 After a restart or disconnect, pair again. If pairing is interrupted after
 DHCP, disconnect before retrying. Use the explicit host address. There is
 no mDNS, network installer, Store transport or remote shell on this build.
@@ -43,16 +43,21 @@ The PC derives a WPA2 key locally and sends it over USB with fresh entropy
 and a hash of a random session token. Neither the passphrase nor the key
 is saved to the card. Never share a USB trace or capture of this traffic.
 
-## Offline discovery
+## Connect without a PC
 
-**Select** at Home and the dashboard network settings callback open the
-same survey. It listens for 2.4 GHz beacons, displays up to 32 visible
-network names ordered by signal, and turns WLAN and CONNSYS off.
-**A** repeats the scan, **Up / Down** change pages and **B** closes the
-panel. A scan takes a few seconds. Hidden SSIDs are skipped. Unprintable
-and non-ASCII bytes display as question marks. Multiple access points
-with the same name share the strongest entry. No credentials are requested
-or stored. The USB log contains counts and device diagnostics.
+Open **Settings > Network** or press **Select** at Home. The shared
+dashboard uses the WFI1 interface to display up to 32 visible networks
+by signal strength. Scanning takes a few seconds. The PS101 skips hidden
+and non-ASCII names and keeps the strongest entry for each name.
+
+Use **Up / Down** to highlight a WPA2-Personal network and **A** to open
+the keyboard. **X** rescans from the list and **B** returns to Home.
+On the keyboard use **A** to type, **X** to shift, **Y** for space,
+**B** to delete, **L1 / R1** to move the cursor, **Start** to submit or
+**Select** to cancel. Enter 8 to 63 printable ASCII characters.
+
+A local join is session-only. It leaves developer access disabled.
+Disconnect first to switch networks or pair with the PC.
 
 ## Hardware path
 

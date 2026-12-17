@@ -38,7 +38,20 @@ static unsigned virt_rx,virt_count;
 static const int keys[]={128,129,130,131,133,32,13,27,',','.','/','1','2','3','4','5','6','7','8',134,9,'y','n'};
 extern void report_game(void);
 extern void debug_control(unsigned);
-void cancel_upload(void) {current=0;}
+static int update_request;
+void cancel_upload(void) {current=0;update_request=0;}
+#ifdef PIN_DASH_CARTS
+extern int remote_in_dash(void),ps101_survey;
+extern int ps101_update(int request,unsigned *events);
+void dashboard_update_poll(void){
+    int op=update_request;
+    update_request=0;
+    if(op && !ps101_survey && remote_in_dash()){
+        current=0;
+        ps101_update(op,&events);
+    }
+}
+#endif
 /* While the host is enumerating, service EP0 independently of the
  * dashboard frame rate. In particular, the new address must be set as
  * soon as the SET_ADDRESS status packet has gone out. */
@@ -90,6 +103,12 @@ void input_frame(unsigned frame) {
             int n=usb_read(buf);
             if(from_sd && resets!=events)enumerate_usb(PS101_TICKS);
             if(!n)break;
+#ifdef PIN_DASH_CARTS
+            if(n==4 && !memcmp(buf,"SDU",3) && remote_in_dash() && !ps101_survey){
+                if(buf[3]=='?'||buf[3]=='1')update_request=buf[3];
+                break;
+            }
+#endif
             for(int j=0;j+4<=n;j+=4){
                 if(buf[j]=='K')current=buf[j+1]|buf[j+2]<<8|buf[j+3]<<16;
                 if(buf[j]=='?')report_game();

@@ -3,11 +3,19 @@
 #include "board.h"
 #include "out/provider.h"
 #include "handheld/profile.h"
+#ifdef DASH_INSTALL
+#include "ff.h"
+#include "diskio.h"
+#define disk_read update_read
+#define disk_write update_write
+#define disk_ioctl update_ioctl
+#else
 #ifndef HOST
 #include "card-cache.h"
 #endif
 #include "out/updatefat/ff.h"
 #include "out/updatefat/diskio.h"
+#endif
 #include <string.h>
 #define ACTIVE "PINSTANT.BIN"
 #define BACKUP "PINBACK.BIN"
@@ -34,8 +42,10 @@ static int header_ok(const BYTE *p,unsigned n) {
         get32(p+8)==n-24 && get32(p+16)==DEST && get32(p+20)==1 &&
         get32(p+60)==0x016f2818 && !get32(p+64) && get32(p+68)==n-24;
 }
+#ifndef DASH_INSTALL
 DSTATUS disk_initialize(BYTE drive) {return drive ? STA_NOINIT : 0;}
 DSTATUS disk_status(BYTE drive) {return disk_initialize(drive);}
+#endif
 DRESULT disk_ioctl(BYTE drive,BYTE cmd,void *p) {
     (void)p;
     return (!drive && cmd==CTRL_SYNC && !io_failed) ? RES_OK : RES_ERROR;
@@ -251,6 +261,23 @@ static const char *install(const BYTE *plan,unsigned bytes) {
     if(f_getfree("",&free_clusters,&vol)!=FR_OK||vol!=&fs)return "FREE SPACE";
     value(1,"FREE SECTORS",free_clusters*fs.csize);
     if(!op){
+#if defined(SESSION) && !defined(HOST)
+        /* Optional read-only recovery of the active starter, never the card contents. */
+        if(oldcrc==0 && old.size<=32768){
+            extern void (*session_put)(const char *);
+            if(f_open(&file,ACTIVE,FA_READ)!=FR_OK)return "STARTER OPEN";
+            for(unsigned i=0;i<old.size;){
+                unsigned n=old.size-i,got;
+                if(n>24)n=24;
+                if(f_read(&file,scratch,n,&got)!=FR_OK||got!=n)return "STARTER READ";
+                char s[50];s[0]='@';
+                for(unsigned k=0;k<n*2;k++)
+                    s[k+1]="0123456789abcdef"[(scratch[k/2]>>(k%2?0:4))&15];
+                s[1+2*n]=0;session_put(s);feed();i+=n;
+            }
+            if(f_close(&file)!=FR_OK)return "STARTER CLOSE";
+        }
+#endif
         FRESULT a=f_open(&file,"GLQUAKE.ARM",FA_READ);
         if(a==FR_OK){value(2,"ENGINE SIZE",f_size(&file));f_close(&file);}
         else if(a!=FR_NO_FILE)return "ENGINE OPEN";
@@ -326,7 +353,7 @@ static const char *install(const BYTE *plan,unsigned bytes) {
     value(4,"PREVIOUS",old.crc);
     return 0;
 }
-#ifndef HOST
+#if !defined(HOST) && !defined(DASH_INSTALL)
 void run(unsigned platform,unsigned outer_crc,unsigned size) {
     (void)platform;(void)outer_crc;
     display(0,"PINSTANT UPDATE");

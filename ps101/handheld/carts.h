@@ -11,9 +11,11 @@ static unsigned le32(const BYTE *p){
     return p[0]|p[1]<<8|p[2]<<16|(unsigned)p[3]<<24;
 }
 DRESULT disk_ioctl(BYTE d,BYTE cmd,void *p){
+    if(updating)return update_ioctl(d,cmd,p);
     return !d&&cmd==CTRL_SYNC&&!failed?RES_OK:RES_ERROR;
 }
 DRESULT disk_write(BYTE d,const BYTE *src,LBA_t lba,UINT n){
+    if(updating)return update_write(d,src,lba,n);
     if(d||!writing||failed||!n||lba<=part||lba>=end||n>end-lba||
        (lba<fs.fatbase&&(lba!=part+1||n!=1)))return RES_ERROR;
     for(;n;n--,lba++,src+=512){
@@ -67,12 +69,15 @@ int bank_read(const char *path,void *data,unsigned capacity){
     f_close(&f);
     return ok&&n?(int)n:-1;
 }
+#include "../../cart/ui_scale.h"
 int bank_write(const char *path,const void *data,unsigned size){
     if(!writing)return 0;
     FRESULT r=f_open(&f,path,FA_READ);
     if(r==FR_OK){
         BYTE prefix[80];unsigned n;
-        int owned=f_read(&f,prefix,sizeof prefix,&n)==FR_OK&&bank_owner(prefix,n,data,size);
+        int owned=f_read(&f,prefix,sizeof prefix,&n)==FR_OK&&
+            (!strcmp(path,scale_path)?scale_record(prefix,n)&&scale_record(data,size):
+             bank_owner(prefix,n,data,size));
         f_close(&f);
         if(!owned)return 0;
     }else if(r!=FR_NO_FILE)return 0;

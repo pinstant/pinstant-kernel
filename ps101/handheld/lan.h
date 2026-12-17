@@ -80,6 +80,7 @@ void network_stop(void){
     debug_line("WIFI OFF");
 }
 static void network_start(void){
+    authorised=0;
     memset(&sta,0,sizeof sta);
     tx_count=rx_count=tx_pending=last_ip=0;
     debug_line("WIFI START");
@@ -142,29 +143,4 @@ void network_usb(const byte *p){
         network_start();return;
     }
     received=0;wc_wipe(&pending,sizeof pending);debug_line("CONFIG ERROR");
-}
-static void connected_panel(void){
-    unsigned last=~0u,shown=~0u;
-    while(online){
-        feed();input_frame(0);
-        if(!online)break;
-        if(shown!=last_ip){
-            shown=last_ip;
-            unsigned char *old=fb;unsigned h=height;
-            fb=(unsigned char*)canvas;height=360;
-            fillRect(0,0,640,360,0x101727);
-            drawStringAA("Wi-Fi",28,19,0xf5faff,4);
-            drawStringAA("WPA2    /    2.4 GHz",379,28,0x64e8c6,2);
-            char name[33]={0};
-            for(int i=0;i<station_cfg.length;i++){byte c=station_cfg.name[i];name[i]=c>=32&&c<127?c:'?';}
-            drawStringAA(name,30,99,0xf5faff,2);
-            drawStringAA(last_ip?ip4addr_ntoa(netif_ip4_addr(&wlan)):"Getting IP address...",30,148,0x64e8c6,3);
-            drawStringAA("A   Disconnect      B   Back",28,319,0xb8c8de,2);
-            fb=old;height=h;pgl_soft_present(canvas,640,360);
-        }
-        unsigned mask=held_buttons(),edge=mask&~last;last=mask;
-        if(edge&16){network_stop();break;}
-        if(edge&32)break;
-    }
-    while(held_buttons()&48){feed();input_frame(0);}
 }

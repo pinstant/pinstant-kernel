@@ -50,9 +50,9 @@ if [[ -n ${PIN_CART_KEY:-} ]]; then
     fat=out/cartfat
     mkdir -p "$fat"
     cp out/fat/{ff.c,ff.h,ff_smp.h,diskio.h,LICENSE.txt} "$fat/"
-    sed -E 's/^#define FF_FS_READONLY[[:space:]]+1/#define FF_FS_READONLY 0/;s/^#define FF_FS_NORTC[[:space:]]+0/#define FF_FS_NORTC 1/' out/fat/ffconf.h >"$fat/ffconf.h"
+    sed -E 's/^#define FF_FS_READONLY[[:space:]]+1/#define FF_FS_READONLY 0/;s/^#define FF_FS_MINIMIZE[[:space:]]+3/#define FF_FS_MINIMIZE 0/;s/^#define FF_FS_NORTC[[:space:]]+0/#define FF_FS_NORTC 1/' out/fat/ffconf.h >"$fat/ffconf.h"
     flags=(-I"$fat" "${flags[@]}" -DPIN_DASH_CARTS -DSD_UPDATE)
-    cart_sources+=(../cart/shelf.c ../cart/graphics.c)
+    cart_sources+=(handheld/update.c ../cart/shelf.c ../cart/graphics.c)
 fi
 objects=()
 for f in "$work"/libc/*.c "$work"/pgl/pgl.c; do objects+=("$work/obj/$(basename "$f").o"); done
