@@ -40,6 +40,8 @@ struct hvs_view_plane {
 };
 
 // vc4_get_scaling_mode(): PPF while 3 * dst >= 2 * src, else TPZ.
+// Fit the complete logical canvas to the left of a right-docked panel.
+int hvsview_beside(uint32_t w, uint32_t h, uint32_t panel, struct hvs_view_rect *r);
 int hvsview_mode(uint32_t src, uint32_t dst);
 // vc4_write_ppf(): the PPF scaling word (hvs.c ppf_word()).
 uint32_t hvsview_ppf(uint32_t src, uint32_t dst);

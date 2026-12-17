@@ -50,6 +50,8 @@ static struct safestop S;
 static int pend_how, pend_flags;                     // asked for; taken at the next pause point
 static char game_title[64];
 static char wait_title[64];                          // the game an unattended restart waits for
+uint64_t st_ms(void);                                 // storage.c: monotonic ms
+static uint64_t deferred_at;                         // st_ms() when the restart was put off
 static uint32_t *card_px;
 
 static void beat(void)
@@ -186,7 +188,8 @@ static void run(int act)
             st_log("safe stop: unattended restart put off (%s): %s stays open", S.deferred_fail == SS_FAIL_NOSNAPSHOT ? "can't be suspended"
                    : S.deferred_fail == SS_FAIL_FULL ? "no room for its resume point" : "writing its resume point failed", wait_title);
             card_hide();
-            toast_post(0, "Update waiting", body, TOAST_HIGH, TT_NONE, 0);
+            deferred_at = st_ms();
+            toast_post(0, S.deferred_flags & SAFESTOP_F_TIMEOUT ? "Restart waiting" : "Update waiting", body, TOAST_HIGH, TT_NONE, 0);
             return;
         }
         default:
@@ -207,11 +210,20 @@ void safestop_request_stop(int how, int flags)
     __atomic_store_n(&pend_how, how, __ATOMIC_RELEASE);
     if (!cur) {                                      // nothing is running (boot, recovery): no pause point will come
         pend_how = 0; S.how = how; S.state = SS_FINISHING;
-        if (spin_live && smp_core_id() != 1) pi_reboot();   // not the foreground core: no card, as before
+        if (spin_live && !smp_on_fg_core()) pi_reboot();   // not the foreground core: no card, as before
         finish();
     }
 }
 int safestop_pending(void) { return pend_how || safestop_busy(&S); }
+// A stop that the next pause point of p would start now: asked for and not
+// yet taken, or a PC's put-off restart whose minute is up. The mini-dash's
+// paused loop closes for it (abi.c), else it would wait as long as the panel is open.
+int safestop_due(const struct prog *p)
+{
+    if (p != cur || safestop_busy(&S) || (p->slot != SLOT_GAME && p->slot != SLOT_SHELL)) return 0;
+    if (__atomic_load_n(&pend_how, __ATOMIC_ACQUIRE)) return 1;
+    return S.deferred && (S.deferred_flags & SAFESTOP_F_TIMEOUT) && st_ms() - deferred_at >= SAFESTOP_DEFER_MAX_MS;
+}
 int safestop_waiting(char *title, int n)
 {
     if (!S.deferred) return 0;
@@ -234,7 +246,7 @@ void safestop_pause_point(struct prog *p)
     int game = SS_GAME_NONE, can = 0;
     if (p->slot == SLOT_GAME) {
         game = SS_GAME_FRONT;
-        can = !appthreads_owned(p) && p->susp_mode != PIN_SUSPEND_NONE;
+        can = appthreads_suspendable(p) && p->susp_mode != PIN_SUSPEND_NONE;
         snprintf(game_title, sizeof game_title, "%s", sysui_program_title());
     } else if (g->state == PROG_SUSPENDED && !g->persisted) {
         game = SS_GAME_HELD;
@@ -242,12 +254,18 @@ void safestop_pause_point(struct prog *p)
         const char *id = g->egame_id[0] ? g->egame_id : g->id, *dot = strrchr(id, '.');
         snprintf(game_title, sizeof game_title, "%s", dot && dot[1] ? dot + 1 : id);
     } else game_title[0] = 0;
-    if (!how) {
+    if (!how && (how = safestop_deferred_timeout(&S, (unsigned long)(st_ms() - deferred_at))) != 0) {
+        // A PC's restart (pinctl reboot, a deploy's tryboot or its fallback)
+        // waits a minute at most: the game is then closed with its quit
+        // window, so it saves what it can itself.
+        st_log("safe stop: the restart waited %d s for %s: closing it (its own saves get their window)", SAFESTOP_DEFER_MAX_MS / 1000, wait_title);
+        pend_flags = SAFESTOP_F_TOLD;
+    } else if (!how) {
         // A restart that was put off: again once no unsaved game is open.
         how = safestop_deferred_due(&S, game);
         if (!how) return;
         st_log("safe stop: the restart that was waiting for %s goes ahead", wait_title);
-        pend_flags = SAFESTOP_F_UNATTENDED;
+        pend_flags = S.deferred_flags & SAFESTOP_F_TIMEOUT ? SAFESTOP_F_UNATTENDED | SAFESTOP_F_TIMEOUT : SAFESTOP_F_UNATTENDED;
     }
     pend_how = 0;
     run(safestop_request(&S, how, pend_flags, game, can));

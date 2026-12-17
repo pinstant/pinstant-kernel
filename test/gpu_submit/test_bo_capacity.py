@@ -22,6 +22,7 @@ prefix = r'''
 #include <string.h>
 #include "pin_abi.h"
 #include "v3d.h"
+#define liverun_forget_frame(p) ((void)(p))
 struct prog_bo {uint32_t handle, flags; struct v3d_bo bo; uint64_t gpu_ticket; uint32_t scanned;};
 static int flips_queued,settles;
 static int hvs_flip_queued(void){if(flips_queued){flips_queued--;settles++;return 1;}return 0;}

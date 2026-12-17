@@ -13,6 +13,7 @@ mail=headers+r'''
 #define SLOT_GAME 0
 #define SLOT_SHELL 1
 #define SLOT_SAVER 2
+#define SLOT_MICRO 3
 #define PROG_RUNNING 1
 static struct { uint64_t job; uint32_t alive; } smp_cpu[4];
 static void one(void){} static void two(void){}
@@ -21,9 +22,20 @@ static unsigned context; static int front,overlay;
 static unsigned appthreads_context(void){return context;}
 static int loader_front(void *unused){(void)unused;return front;}
 static int loader_overlay_active(void){return overlay;}
+static int loader_live_panel(const struct prog *p){(void)p;return 0;}
 #define PIN_THREADS_ABI 0x50544831u
 static int table;
 static const void *appthreads_table(uint32_t size){return size<=120 ? &table : NULL;}
+#define PIN_SOCIAL_ABI 0x534F4331u                        // SOC1: not this test's
+static const void *social_abi_table(uint32_t size){(void)size;return NULL;}
+#define PIN_GUIDE_ABI 0x314F4447u                         // GDO1: not this test's
+static const void *guide_abi_table(uint32_t size){(void)size;return NULL;}
+#define PIN_OSK_ABI 0x314B534Fu                           // OSK1: not this test's
+static const void *osk_abi_table(uint32_t size){(void)size;return NULL;}
+#define PIN_HINTS_ABI 0x31544E48u                         // HNT1: not this test's
+static const void *inputhint_abi_table(uint32_t size){(void)size;return NULL;}
+#define PIN_DYNRES_ABI 0x31524450u                        // PDR1: not this test's
+static const void *abi_get_abi(uint32_t major,uint32_t size){(void)major;(void)size;return NULL;}
 '''
 mail+=body('src/kernel/smp.c','int smp_run_on(')+'\n'
 mail+=body('src/kernel/appthreads_platform.c','struct prog *appthreads_foreground(')
@@ -55,7 +67,8 @@ int main(void) {
     front=SLOT_SHELL;assert(!guest_get_abi(PIN_THREADS_ABI,120));front=SLOT_SAVER;
     p.slot=SLOT_SHELL;assert(!appthreads_foreground());
     front=SLOT_SHELL;assert(appthreads_foreground()==cur);
-    p.slot=3;front=3;assert(!appthreads_foreground());
+    p.slot=SLOT_MICRO;front=SLOT_MICRO;assert(appthreads_foreground()==cur);   // a microapp in front has workers too
+    p.slot=4;front=4;assert(!appthreads_foreground());                       // a background microapp (bgsched) does not
     assert(!guest_get_abi(PIN_THREADS_ABI,120));
     p.slot=SLOT_GAME;front=SLOT_GAME;
     pthread_barrier_init(&start,NULL,3);pthread_barrier_init(&end,NULL,3);
@@ -80,6 +93,7 @@ watch=headers+r'''
 static uint32_t watchdog_emergency;
 static unsigned spin_live,core=1,fg_alive=1;
 static unsigned smp_core_id(void){return core;}
+static int smp_on_fg_core(void){return smp_core_id()==1;}
 static void chore_fg_beat(void){}
 static uint64_t chore_fg_beat_ms(void){return 0;}
 static int chore_fg_alive(uint64_t a,uint64_t b){(void)a;(void)b;return fg_alive;}
@@ -88,7 +102,7 @@ static uint64_t now,reset_at; static jmp_buf reset;
 static uint64_t read_cntfrq(void){return 65536000;}
 static uint64_t read_cntpct(void){
     now+=1000;
-    if(late_override){late_override=0;reset_at=now+200000;}
+    if(late_override && last_ticks==1){late_override=0;reset_at=now+200000;}
     if(armed && now>=reset_at)longjmp(reset,1);
     return now;
 }
@@ -103,6 +117,29 @@ static void mmio_write(unsigned reg,unsigned value){
 for signature in ('static void watchdog_arm_raw(', 'void pi_watchdog_emergency(', 'void pi_watchdog_arm('):
     watch+='\n'+body('src/kernel/kernel.c',signature)
 watch+=r'''
+// Run the real restart path against the watchdog model above, including
+// the period after unmount when no foreground heartbeat can be assumed.
+static int stop_prepared,marked,flushed;
+static void (*perfboot_before_restart)(void);
+static void pi_stop_prepare(void){stop_prepared=1;}
+static void dbg_log(const char *s){(void)s;}
+#define KLOG_F_REBOOT 1
+static void klog_mark(unsigned f,uint64_t t){(void)t;assert(f==KLOG_F_REBOOT && stop_prepared);marked++;}
+static void console_flush(int ms){assert(ms==1000 && marked);flushed++;}
+'''
+watch+='\n'+body('src/kernel/kernel.c','void pi_reboot(void)')
+watch+=r'''
+static void check_reboot(unsigned cpu,unsigned alive,unsigned late){
+    core=cpu;fg_alive=alive;late_override=late;stop_prepared=marked=flushed=0;
+    if(!setjmp(reset)){pi_reboot();assert(0);}
+    assert(stop_prepared && marked==1 && flushed==1);
+    assert(watchdog_emergency && last_ticks==1 && !beats);
+    assert(writes>=2+late);
+    // Another core can still try a normal feed after shutdown has committed.
+    if(!setjmp(reset)){pi_watchdog_arm(15<<16);assert(0);}
+    assert(last_ticks==1 && !beats);
+}
+
 static void fresh(void){watchdog_emergency=beats=writes=last_ticks=inject_beat=inject_write=late_override=armed=0;now=reset_at=0;}
 int main(void){
     fresh();pi_watchdog_arm(15<<16);assert(beats==1 && last_ticks==(15<<16));
@@ -118,6 +155,9 @@ int main(void){
     assert(last_ticks==1 && writes==2);
     fresh();late_override=1;if(!setjmp(reset)){pi_watchdog_emergency();assert(0);}
     assert(last_ticks==1 && writes>=2);
+    fresh();check_reboot(0,0,0);   // remote restart, stale foreground
+    fresh();check_reboot(1,1,1);   // safe stop, normal write already in flight
+    puts("Restart PASS: stale foreground, in-flight write and later feed");
     puts("Terminal reset PASS: normal feeds cannot undo emergency; in-flight feed reasserted");
 }
 '''

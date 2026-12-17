@@ -10,29 +10,49 @@ def body(path,signature):
     depth=1;end=brace+1
     while depth:
         depth+=(source[end]=='{')-(source[end]=='}');end+=1
-    return source[start:end].replace('__asm__ volatile("sev" ::: "memory");','(void)0;').replace('__asm__ volatile("yield" ::: "memory");','host_relax();')
+    return (source[start:end].replace('__asm__ volatile("sev" ::: "memory");','(void)0;').replace('__asm__ volatile("yield" ::: "memory");','host_relax();')
+        .replace('__asm__ volatile("mrs %0, fpcr; mrs %1, fpsr" : "=r"(n->fpcr), "=r"(n->fpsr));','n->fpcr=n->fpsr=0;'))
 common='#define _GNU_SOURCE\n#include <assert.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\n#include <pthread.h>\n#include <setjmp.h>\n'
 mail=common+r'''
 #define SMP_CORES 4
 #define USE_APP_THREADS 1
+#define USE_FG_CORE3 0
 #define USE_SMP 2
 #define SLOT_GAME 1
+#define SLOT_SHELL 0
+#define SLOT_SAVER 2
+#define SLOT_MICRO 3
+#define PIN_THREAD_MAX_WORKERS 16u
+#define APPTHREADS_CONTEXTS 24u
 #define PROG_RUNNING 1
 #define PIN_E_BUSY -16
 static uint32_t spin_live=1,core_id=1;
 static struct {uint64_t job;uint32_t alive;}smp_cpu[4];
 static uint32_t smp_core_id(void){return core_id;}
+static uint32_t spin_fg_core=1;
 struct prog{uint64_t base,size,image_size,heap_base,heap_size;int slot,state;};
 static struct prog program,*cur=&program;
 static int front=SLOT_GAME,overlay;
 static int loader_front(void*p){(void)p;return front;}
 static int loader_overlay_active(void){return overlay;}
+static int live_panel;
+static int loader_live_panel(const struct prog *p){return p==cur && live_panel;}
 struct ctx{uint64_t x[12],sp;};
-static struct native_worker{struct ctx kernel,app;struct prog*owner;}native_workers[2];
+static struct native_worker{struct ctx app;struct prog*owner;uint32_t ready,finished,blocked,claimed;uint64_t wait_start,wait_timeout,last_run;uint64_t fpcr,fpsr;}native_workers[APPTHREADS_CONTEXTS];
+static struct scheduler_core{struct ctx kernel;unsigned started,current;uint64_t entered;}schedulers[2];
 static void run_one(void){}static void run_two(void){}static void appthreads_trampoline(void){}
+static uint64_t read_cntpct(void){static uint64_t t;return ++t;}
+static void boot_motion_yield_core(unsigned c){(void)c;}
+static int live;static int liverun_is(const struct prog*p){(void)p;return live;}
+int smp_run_on(uint32_t core, void (*fn)(void));
+static int appthreads_core3_loop(void){if(!schedulers[1].started){if(smp_run_on(3,run_two))return -1;schedulers[1].started=1;}return 0;}
+static uint32_t asked;   // what appthreads.c would hold: 0 = no request yet
+uint32_t appthreads_default_cores(const struct prog *p);
+static uint32_t appthreads_worker_cores(const struct prog *p){return asked?asked:appthreads_default_cores(p);}
+static uint32_t (*const keep_cores_)(const struct prog *)=appthreads_worker_cores;
 '''
 mail+='\n'+body('src/kernel/smp.c','int smp_run_on(')
-for signature in ('int appthreads_available(', 'unsigned appthreads_context(', 'struct prog *appthreads_foreground(', 'static struct prog *calling_program(', 'int appthreads_range(', 'int appthreads_launch('):
+for signature in ('int appthreads_available(', 'unsigned appthreads_context(', 'struct prog *appthreads_foreground(', 'static struct prog *calling_program(', 'int appthreads_range(', 'uint32_t appthreads_default_cores(', 'int appthreads_launch('):
     mail+='\n'+body('src/kernel/appthreads_platform.c',signature)
 mail+=r'''
 static pthread_barrier_t start,end;
@@ -47,21 +67,39 @@ static void*submit(void*arg){
     return 0;
 }
 int main(void){
+    (void)keep_cores_;
     smp_cpu[2].alive=smp_cpu[3].alive=1;
     assert(appthreads_available());assert(!smp_run_on(2,run_one));
     assert(smp_run_on(2,run_two)==-1&&smp_cpu[2].job==(uintptr_t)run_one);
     assert(smp_run_on(3,0)==-1&&smp_run_on(0,run_one)==-1&&smp_run_on(4,run_one)==-1);
     program.slot=SLOT_GAME;program.state=PROG_RUNNING;
-    assert(appthreads_foreground()==cur);overlay=1;assert(!appthreads_foreground());overlay=0;
+    assert(appthreads_foreground()==cur);overlay=1;assert(!appthreads_foreground());
+    live_panel=1;assert(appthreads_foreground()==cur && calling_program()==cur);
+    live_panel=0;overlay=0;
     front=0;assert(!appthreads_foreground());front=SLOT_GAME;
     program.state=0;assert(!appthreads_foreground());program.state=PROG_RUNNING;
-    smp_cpu[3].job=(uintptr_t)run_one;
-    assert(appthreads_launch(2,(void*)0x100000,65536)==PIN_E_BUSY);
-    assert(!native_workers[1].owner&&smp_cpu[3].job==(uintptr_t)run_one);
+    // Launch: core 2's scheduler starts with the first worker of any program,
+    // core 3's (the spill core) too while the foreground thread is not there.
+    smp_cpu[2].job=0;smp_cpu[3].job=(uintptr_t)run_one;      // core 3 busy with a boot job
+    assert(!appthreads_launch(1,cur,(void*)0x100000,65536));
+    assert(smp_cpu[2].job==(uintptr_t)run_one&&schedulers[0].started&&!schedulers[1].started);
+    assert(native_workers[0].owner==cur&&native_workers[0].ready&&!native_workers[0].claimed);
+    assert(native_workers[0].app.sp==0x110000&&native_workers[0].app.x[0]==1);
     smp_cpu[3].job=0;
-    assert(!appthreads_launch(2,(void*)0x100000,65536));
-    assert(smp_cpu[3].job==(uintptr_t)run_two&&native_workers[1].owner==cur);
-    assert(native_workers[1].app.sp==0x110000&&native_workers[1].app.x[0]==2);
+    static struct prog shell;shell.slot=SLOT_SHELL;shell.state=PROG_RUNNING;
+    assert(!appthreads_launch(2,&shell,(void*)0x100000,65536));       // another program's worker
+    assert(native_workers[1].owner==&shell&&schedulers[1].started&&smp_cpu[3].job==(uintptr_t)run_two);
+    assert(appthreads_default_cores(&shell)==1&&appthreads_default_cores(&program)==1);   // core 2 for all; core 3 when asked
+    // Core 2 busy with something else before any worker ran: refused, nothing published.
+    memset(native_workers,0,sizeof native_workers);schedulers[0].started=0;smp_cpu[2].job=(uintptr_t)run_two;
+    assert(appthreads_launch(3,cur,(void*)0x100000,65536)==PIN_E_BUSY&&!native_workers[2].ready&&!native_workers[2].owner);
+    smp_cpu[2].job=0;
+    // The main context's program: the one in front, or a game under the dashboard (live-run).
+    front=SLOT_SHELL;assert(!appthreads_foreground()&&!calling_program());
+    live=1;assert(calling_program()==cur);live=0;front=SLOT_GAME;
+    memset(native_workers,0,sizeof native_workers);
+    assert(!appthreads_launch(2,cur,(void*)0x100000,65536));       // the checks below use context 2 on core 3
+    schedulers[1].current=2;
     program.base=0x100000;program.size=0x200000;program.image_size=0x1000;
     program.heap_base=0x110000;program.heap_size=0x10000;
     assert(appthreads_range((void*)0x110000,65536,2));
@@ -70,6 +108,7 @@ int main(void){
     assert(!appthreads_range((void*)0x100000,UINT64_MAX,0));
     core_id=3;cur=0;assert(appthreads_range((void*)0x110000,32,2));
     native_workers[1].owner=0;assert(!appthreads_range((void*)0x110000,32,2));core_id=1;cur=&program;
+    schedulers[1].current=0;
     pthread_barrier_init(&start,0,3);pthread_barrier_init(&end,0,3);pthread_t peers[2];
     pthread_create(peers,0,submit,(void*)0);pthread_create(peers+1,0,submit,(void*)1);
     for(unsigned i=0;i<20000;i++){
@@ -79,7 +118,7 @@ int main(void){
         assert(smp_cpu[3].job==(uintptr_t)(result[0]==0?run_one:run_two));
     }
     pthread_join(peers[0],0);pthread_join(peers[1],0);
-    puts("production mailbox/platform PASS: 20000 concurrent claims, core3busy, foreground/range/stack checks");
+    puts("production mailbox/platform PASS: 20000 concurrent claims, scheduler start (core 2, spill core 3, busy), live-run main, foreground/range/stack checks");
 }
 '''
 watch=common+r'''
@@ -93,6 +132,7 @@ static unsigned beat,fgbeat,alive_calls,alive=1,writes,last_ticks,inject_beat,in
 static uint64_t now,reset_at;static int armed;
 static jmp_buf reset;
 static uint32_t smp_core_id(void){return core_id;}
+static int smp_on_fg_core(void){return smp_core_id()==1;}
 static uint64_t read_cntfrq(void){return 65536000;}
 static uint64_t read_cntpct(void){
     now+=1000;

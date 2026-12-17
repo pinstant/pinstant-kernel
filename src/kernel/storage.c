@@ -1,5 +1,6 @@
 #if defined(STORAGE_HOST)
 #define FS_GUARD ((void)0)
+#define FS_TRY_GUARD(ok) int ok = 1
 #else
 #include "subsystem_guard.h"
 #endif
@@ -197,7 +198,7 @@ void st_busy_tick(void)
     // Disk I/O may now run on core 0. A foreground painter/network callback
     // cannot run there or under FS/USB/NET (NET must precede those locks).
     // Public foreground file entries service the hook before taking L_FS.
-    if (spin_live && (smp_core_id()!=1 || spin_held_by_me(L_FS) ||
+    if (spin_live && (!smp_on_fg_core() || spin_held_by_me(L_FS) ||
                      spin_held_by_me(L_USB) || spin_held_by_me(L_NET))) return;
 #endif
     uint64_t now = st_ms();
@@ -226,16 +227,43 @@ static void set_pub(card_state_t p)
     st.gen++;
 }
 
-card_state_t storage_state(void) {
-    FS_GUARD; return st.pub; }
-uint32_t storage_generation(void) {
-    FS_GUARD; return st.gen; }
-int storage_progress(void) {
-    FS_GUARD; return st.job ? st.progress : -1; }
+// sd-stall: these run on every frame (the ABI pump, the dashboard's calls)
+// and read single words that only change under L_FS: no lock, so a frame
+// never waits behind the card work core 0 does with it held.
+#define ST_LOAD(x) __atomic_load_n(&(x), __ATOMIC_ACQUIRE)
+card_state_t storage_state(void) { return ST_LOAD(st.pub); }
+uint32_t storage_generation(void) { return ST_LOAD(st.gen); }
+int storage_progress(void) { return ST_LOAD(st.job) ? ST_LOAD(st.progress) : -1; }
 
+// sd-stall: the dashboard reads this every few frames. With L_FS held by
+// another core (an install unit on core 0) it gets the copy the last
+// reader took (a seqlock: written only with L_FS held) instead of waiting.
+static storage_info_t info_snap;
+static uint32_t info_seq;
 void storage_info(storage_info_t *out)
 {
-    FS_GUARD;
+    {
+        FS_TRY_GUARD(fs_ok);
+        if (fs_ok) {
+            *out = st.info;
+            out->state = st.pub;
+            __atomic_store_n(&info_seq, info_seq + 1, __ATOMIC_RELEASE);   // odd: being written
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+            info_snap = *out;
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+            __atomic_store_n(&info_seq, info_seq + 1, __ATOMIC_RELEASE);
+            return;
+        }
+    }
+    for (int tries = 0; tries < 100; tries++) {
+        uint32_t s0 = __atomic_load_n(&info_seq, __ATOMIC_ACQUIRE);
+        if (!s0) break;                           // no copy yet
+        if (s0 & 1) continue;
+        *out = info_snap;
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&info_seq, __ATOMIC_ACQUIRE) == s0) return;
+    }
+    FS_GUARD;                                     // no usable copy: wait as before
     *out = st.info;
     out->state = st.pub;
 }
@@ -287,8 +315,7 @@ static void sdq_service(int force)
         if (!allow && !sdq.flying) break;
     } while (sdq.count && st_us() < end);
 }
-int storage_write_pending(void) {
-    FS_GUARD; return (int)sdq.count; }
+int storage_write_pending(void) { return (int)__atomic_load_n(&sdq.count, __ATOMIC_ACQUIRE); }   // (lock-free: sd-stall)
 int storage_write_flush(uint32_t stall_ms)
 {
     FS_GUARD;
@@ -683,15 +710,90 @@ static void job_done(int job, int r);
 // in the order games.c always used (crash recovery unchanged); the card stays
 // mounted and usable meanwhile (storage_mounted), only its state reads BUSY
 // for the progress UI. Afterwards the registry is rescanned without a remount.
-static void install_slice(void)
+// Units for slice_us; 1 = more to do, else the job's result. L_FS held.
+static int install_units(uint32_t slice_us)
 {
     if (!st.job_t0) { st.job_t0 = st_ms(); st_set_progress(0); }
     uint64_t now = st_us();
     st.last_hook = st_ms();                   // no busy-hook frame inside a slice: frames run anyway
-    int r = games_install_step(now + (st.slice_us ? st.slice_us : SLICE_DEFAULT_US));
-    if (r == 1) return;
+    return games_install_step(now + slice_us);
+}
+
+static void install_finish(int r)
+{
     st_log("sd: install job took %llu ms", (unsigned long long)(st_ms() - st.job_t0));
     job_done(J_INSTALL, r);
+}
+
+// sd-stall: an install's units on core 0. Timing on the Pi 400 (scratch
+// engine, 2.6 MB): units of 50-465 ms (each FatFs file create/close is a run
+// of single-sector writes at ~2 ms, spikes to 53 ms) ran inside the
+// dashboard's present (pump -> storage_poll, L_FS held), 150-540 ms frames.
+// Here a slice is INST_SLICE_US of units (a unit can run over), then
+// INST_GAP_US with L_FS free so the foreground's own card calls get in.
+// The foreground starts the job and finishes it (job_done: the registry,
+// set_pub) in storage_poll; this side only runs units and fills in the
+// card's free space at the end.
+//
+// The foreground comes first (measured, 7.0.1 build: with plain slices the
+// dashboard's own card calls - card info, the suspend list, fs_stat/read -
+// waited behind units, ~1.4 s per 5 s, 0.6-2.4 fps): a slice ends at the
+// next unit boundary once the foreground waits for L_FS, and no slice starts
+// until the foreground has gone INST_FG_QUIET_US without waiting for it. A
+// unit still runs every INST_STARVE_US so an install always finishes.
+#define INST_SLICE_US    4000
+#define INST_GAP_US      2000
+#define INST_FG_QUIET_US 30000
+#define INST_STARVE_US   100000
+static uint32_t inst_bg;                      // core 0 runs the units (atomic; set by the first chore pass)
+static int inst_fin, inst_res, inst_info;     // L_FS: the units ended (result); fill_fs_info done
+static uint64_t inst_next_us, inst_last_us;   // core 0 only
+
+int st_install_yield(void)                    // games_install_step: end this slice now
+{
+#if !defined(STORAGE_HOST) && !defined(HOST)
+    return spin_live && !smp_on_fg_core() && spin_fg_waiting(L_FS);
+#else
+    return 0;
+#endif
+}
+
+void storage_chore(void)
+{
+    if (!__atomic_load_n(&inst_bg, __ATOMIC_ACQUIRE)) __atomic_store_n(&inst_bg, 1, __ATOMIC_RELEASE);
+    uint64_t now = st_us();
+    if (!storage_installing() || now < inst_next_us) return;
+    uint32_t slice = INST_SLICE_US;
+#if !defined(STORAGE_HOST) && !defined(HOST)
+    if (spin_fg_idle_us(L_FS) < INST_FG_QUIET_US) {   // the foreground is using the card
+        if (now - inst_last_us < INST_STARVE_US) return;
+        slice = 1;                                    // starving: one unit
+    }
+#endif
+    {
+        FS_GUARD;
+        if (st.job != J_INSTALL || st.s != S_MOUNTED || inst_fin || migration_active()) return;
+        int r = install_units(slice);
+        inst_last_us = st_us();
+        if (r != 1) {
+            if (st.mounted) { fill_fs_info(); inst_info = 1; }
+            inst_res = r;
+            inst_fin = 1;
+        }
+    }
+    inst_next_us = st_us() + INST_GAP_US;
+}
+
+static void install_slice(void)               // the foreground's part (L_FS held)
+{
+    if (!__atomic_load_n(&inst_bg, __ATOMIC_ACQUIRE)) {   // no chore loop (yet): units here, as before
+        int r = install_units(st.slice_us ? st.slice_us : SLICE_DEFAULT_US);
+        if (r != 1) install_finish(r);
+        return;
+    }
+    if (!inst_fin) return;                    // core 0 is on it
+    inst_fin = 0;
+    install_finish(inst_res);
 }
 
 static void run_job(void)
@@ -705,8 +807,13 @@ static void run_job(void)
     job_done(job, r);
 }
 
+static volatile uint32_t install_n;           // storage_install_last
+static volatile int install_r;
+int storage_install_last(uint32_t *count) { if (count) *count = install_n; return install_r; }
+
 static void job_done(int job, int r)
 {
+    if (job == J_INSTALL) { install_r = r; __atomic_add_fetch(&install_n, 1, __ATOMIC_RELEASE); }
     st_set_progress(1000);
     st.job_t0 = 0;
     st.job = J_NONE;
@@ -717,8 +824,11 @@ static void job_done(int job, int r)
     }
     if (job == J_INSTALL && st.mounted) {    // still mounted and READY: no remount
         set_pub(CARD_READY);
-        games_on_mount(1);
-        fill_fs_info();
+        // sd-stall: the installed games as read by the job's last step; a
+        // full rescan (every manifest: ~0.5 s) only if that is missing
+        if (games_install_publish()) games_on_mount(1);
+        if (!inst_info) fill_fs_info();       // (core 0 filled it at the end of its units)
+        inst_info = 0;
         st.gen++;
         st.s = S_MOUNTED;
         st.next_ms = st_ms() + 1000;
@@ -813,7 +923,11 @@ static void poll_timed(int k, uint64_t t0)
 
 void storage_poll(void)
 {
-    FS_GUARD;
+    // sd-stall: never wait for the card lock here (the frame pump calls this
+    // inside every present): another core holding it is doing card work, and
+    // this poll's own work can wait a frame.
+    FS_TRY_GUARD(fs_ok);
+    if (!fs_ok) return;
     if (st.in_poll || st.in_hook) return;     // re-entered from the busy hook
     st.in_poll = 1;
     sdq_service(0);
@@ -893,9 +1007,12 @@ void storage_poll(void)
 // Called by games_launch etc.: is the card mounted and readable right now?
 // (agent E) a sliced install keeps the card mounted, readable and writable:
 // programs keep running (and saving) meanwhile.
-int storage_installing(void) { return st.job == J_INSTALL && st.s == S_MOUNTED; }
-int storage_mounted(void) {
-    FS_GUARD; return !migration_active() && st.mounted && (st.pub == CARD_READY || st.pub == CARD_NEWER || storage_installing()); }
+int storage_installing(void) { return ST_LOAD(st.job) == J_INSTALL && ST_LOAD(st.s) == S_MOUNTED; }
+int storage_mounted(void)                  // (lock-free like storage_state)
+{
+    card_state_t p = ST_LOAD(st.pub);
+    return !migration_active() && ST_LOAD(st.mounted) && (p == CARD_READY || p == CARD_NEWER || storage_installing());
+}
 
 int storage_fs_mounted(void) { return !migration_active() && st.mounted && (st.pub != CARD_BUSY || storage_installing()); }
 

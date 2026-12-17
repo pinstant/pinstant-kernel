@@ -116,6 +116,17 @@ static unsigned int hid_map(const unsigned char *r) {
 static unsigned int hid_keys;
 #endif
 
+// A nested foreground may have drained the opening key's release.
+void kbd_rebase_report(const unsigned char report[8])
+{
+#ifndef HOST
+    for (int i = 0; i < 8; ++i) hid_report[i] = report[i];
+    hid_keys = hid_map(hid_report);
+#else
+    (void)report;
+#endif
+}
+
 const unsigned char *kbd_report(void)
 {
 #ifndef HOST

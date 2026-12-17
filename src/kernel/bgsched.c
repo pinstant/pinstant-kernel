@@ -17,8 +17,10 @@
 #include <string.h>
 #include <stdio.h>
 #include "bgsched.h"
+#include "social.h"
 #include "watch.h"                  // agent A: the app watcher's tick (CNTP, PPI 30) shares this IRQ entry
 #include "media.h"
+#include "fgrelay.h"                // foreground-only calls from a loop on a worker core
 #if USE_V3D
 #include "v3d.h"
 #endif
@@ -104,9 +106,85 @@ int bg_next(const int *usable, int n, int last)
     return -1;
 }
 
+// Eviction (all slots full, an app needs one). evictable[i]: loaded, not
+// busy (playing, a session, commands waiting). used_us[i]: last activity.
+// -> the least recently used evictable slot, -1 = none.
+int bg_victim(const int *evictable, const uint64_t *used_us, int n)
+{
+    int v = -1;
+    for (int i = 0; i < n; i++)
+        if (evictable[i] && (v < 0 || used_us[i] < used_us[v])) v = i;
+    return v;
+}
+// May `want` evict another? An app evicted earlier only when something asked
+// for it (asked: commands in its media inbox), so two apps never take turns.
+int bg_may_evict_for(int was_evicted, int asked) { return !was_evicted || asked; }
+
+// ---- the background program pool -------------------------------------------
+void bgpool_init(struct bgpool *p, uint64_t arm_ram_end)
+{
+    uint64_t hi_end = arm_ram_end < BGPOOL_HI_CAP ? arm_ram_end : BGPOOL_HI_CAP;
+    hi_end &= ~(BGPOOL_GRANULE - 1);
+    p->n = 0;
+    for (uint64_t a = BGPOOL_LO_BASE; a < BGPOOL_LO_END && p->n < BGPOOL_MAX; a += BGPOOL_GRANULE) { p->addr[p->n] = a; p->owner[p->n++] = -1; }
+    for (uint64_t a = BGPOOL_HI_BASE; a < hi_end && p->n < BGPOOL_MAX; a += BGPOOL_GRANULE) { p->addr[p->n] = a; p->owner[p->n++] = -1; }
+}
+unsigned bgpool_granules(int mb)
+{
+    if (mb <= 0) mb = BGPOOL_DEFAULT_MB;
+    if (mb > BGPOOL_MAX_MB) mb = BGPOOL_MAX_MB;
+    return (unsigned)(((uint64_t)mb << 20) + BGPOOL_GRANULE - 1) / (unsigned)BGPOOL_GRANULE;
+}
+int bgpool_place(const struct bgpool *p, unsigned need, const int *evictable, const uint64_t *used_us, int nrec, uint32_t *victims)
+{
+    int best = -1;
+    uint32_t best_v = 0;
+    uint64_t best_newest = 0;
+    int best_count = 0;
+    *victims = 0;
+    if (!need || need > p->n) return -1;
+    for (unsigned i = 0; i + need <= p->n; i++) {
+        uint32_t v = 0;
+        int ok = 1;
+        for (unsigned k = i; k < i + need && ok; k++) {
+            if (k > i && p->addr[k] != p->addr[k-1] + BGPOOL_GRANULE) ok = 0;   // not across the regions
+            else if (p->owner[k] >= 0) {
+                int r = p->owner[k];
+                if (r >= nrec || !evictable[r]) ok = 0; else v |= 1u << r;
+            }
+        }
+        if (!ok) continue;
+        uint64_t newest = 0;
+        int count = 0;
+        for (int r = 0; r < nrec; r++) if (v >> r & 1) { count++; if (used_us[r] > newest) newest = used_us[r]; }
+        int better = best < 0 ||
+                     (!v && best_v) ||
+                     (v && best_v && (newest < best_newest || (newest == best_newest && count < best_count)));
+        if (better) { best = (int)i; best_v = v; best_newest = newest; best_count = count; }
+        if (best >= 0 && !best_v) break;                 // free space: the first fit
+    }
+    if (best >= 0) *victims = best_v;
+    return best;
+}
+void bgpool_claim(struct bgpool *p, int first, unsigned need, int rec)
+{
+    for (unsigned k = (unsigned)first; k < (unsigned)first + need && k < p->n; k++) p->owner[k] = (int8_t)rec;
+}
+void bgpool_release(struct bgpool *p, int rec)
+{
+    for (unsigned k = 0; k < p->n; k++) if (p->owner[k] == rec) p->owner[k] = -1;
+}
+unsigned bgpool_free(const struct bgpool *p)
+{
+    unsigned f = 0;
+    for (unsigned k = 0; k < p->n; k++) f += p->owner[k] < 0;
+    return f;
+}
+
 // ===================================================== kernel part ======
 #ifndef BGSCHED_HOST
 #include <stdlib.h>
+#include "appthreads.h"            // appthreads_context_owner: a loop on a worker core
 #include "pin_abi.h"
 #include "loader.h"
 #include "loader_int.h"
@@ -121,6 +199,8 @@ int bg_next(const int *usable, int n, int last)
 #include "vinput.h"
 #include "pointer.h"
 #include "smp.h"
+#include "liverun.h"
+#include "mmu.h"
 #if USE_AUDIO
 #include "audio.h"
 #include "hdmi_audio.h"
@@ -129,7 +209,8 @@ int bg_next(const int *usable, int n, int last)
 #ifndef USE_BGSCHED
 #define USE_BGSCHED 1
 #endif
-#define BG_N          2                 // resident background instances (SLOT_BG0, SLOT_BG1)
+#define BG_N          8                 // background program records (SLOT_BG0..; memory: the pool, bgsched.h)
+#define BG_EVICTED_N  8                 // ids evicted this boot (reloaded on demand or into a free slot)
 #define TICK_STACK    (128 * 1024)
 #define DEFER_US      50                // in kernel code: look again this soon
 #define INIT_MAX_US   2000000           // CPU time to reach micro_background(), else parked
@@ -177,16 +258,25 @@ struct bgapp {
     int (*tick)(uint32_t budget_us);
     struct ctx resume;                  // a preempted / yielded slice continues here
     int resume_live;
-    struct ctx parked_main;             // the init context after micro_background() (never resumed)
+    struct ctx parked_main;             // (unused since the loops moved to core 2)
     uint8_t *stack;
     uint32_t init_us;
     struct bg_acct a;
+    // its loop on core 2 (appthreads_bg_*): context APPTHREADS_BG_FIRST + its index
+    uint64_t due_us;                    // its next tick
+    uint32_t period_us;                 // between ticks (a player that underran gets a shorter one)
+    uint32_t underruns_seen;            // the mixer's count for its streams, last look
+    uint64_t late, underruns, boosted;  // ticks started a period late; stream underruns; ticks run boosted
+    int spare;                          // this run is one it asked for (tick returned "more")
+    uint64_t used_us;                   // last load / audio / media activity: the LRU order for eviction
 };
 
 static struct {
     int ok;                             // the timer interrupt works (self-test)
     struct bg_cfg cfg;
     struct bgapp app[BG_N];
+    struct bgpool pool;                 // their memory (bgsched.h)
+    unsigned mem_g[BG_N];               // granules each record holds
     struct bgapp *running;
     struct ctx sched;                   // where every slice comes back to
     volatile int preempted, irq_seen;
@@ -195,6 +285,7 @@ static struct {
     int last;
     uint64_t next_load_us;
     int scan_done;
+    char evicted[BG_EVICTED_N][72];      // evicted this boot: no eviction for them unless asked for (media inbox)
     uint32_t games_gen;                  // a newly mounted/installed app may arrive after an empty scan
     // CPU time the front program spends per frame: from the last flip's
     // latch to its next present (what decides whether ticks fit, and
@@ -293,9 +384,10 @@ void bg_irq_c(uint64_t *frame)
     }
     timer_off();
     w32(GICC_EOIR, iar);
+    if (appthreads_timer_irq(frame)) return;             // core 2/3: a worker-core context's slice (appthreads_platform.c)
     B.irq_seen = 1;
     struct bgapp *b = B.running;
-    if (!b) return;
+    if (!b) { liverun_timer_irq(frame); return; }        // agent D: the slice of a game running under the dashboard (liverun.c)
     uint64_t elr = frame[31];
     if (elr >= b->p->base && elr < b->p->base + b->p->size) {   // in its own code: stop it here
         B.preempted = 1;
@@ -308,58 +400,74 @@ void bg_irq_c(uint64_t *frame)
     timer_arm_us(DEFER_US);
 }
 
+// agent D (liverun.c): the same timer bounds the slices of a game that runs
+// under the dashboard. Never armed while a background tick runs.
+int  bgsched_slice_timer_ok(void) { return B.ok; }
+void bgsched_slice_timer(uint32_t us) { if (us) timer_arm_us(us); else timer_off(); }
+
 // ---- slices --------------------------------------------------------------
-enum { OUT_DONE = 0, OUT_MORE, OUT_PREEMPTED, OUT_EXITED, OUT_REGISTERED };
-static int out_why;
 
-void bg_tick_main(struct bgapp *b)
+void bg_tick_main(struct bgapp *b) { (void)b; for (;;) ; }   // (the old tick trampoline's target; unused)
+
+// ---- the loop on core 2 -------------------------------------------------------
+// A background program's main runs as a context of the worker scheduler on
+// core 2 (appthreads_platform.c), in the same run queue as workers: after
+// the front program's workers and a game running under the dashboard. Once
+// it calls micro_background(tick) its main stays in this loop for good: the
+// tick runs every period (10 frames), at once again when it returned "more"
+// (spare), and never while it is parked. The slice timer stops it in its own
+// code after 20 ms; budget overruns (CPU time over the 2 ms base) still park
+// it after 5 in a row. A music player gets a deadline boost: its ticks run in
+// the front program's class, and a stream underrun halves its period.
+static int music_only;                                   // set at the front's presents (bgsched_present)
+uint32_t ax_owner_underruns(const void *owner) __attribute__((weak));
+static struct bgapp *bg_self(void)
 {
-    int more = b->tick(B.budget);                    // this slice's budget (2 ms base, or the spare share)
-    irq_off();
-    out_why = more ? OUT_MORE : OUT_DONE;
-    b->resume_live = 0;
-    struct ctx dead;
-    ctx_switch(&dead, &B.sched);
-    for (;;) ;
+    unsigned k = appthreads_bg_self();
+    return k && k <= BG_N ? &B.app[k-1] : 0;
 }
-
-static int run_slice(struct bgapp *b, uint32_t budget, uint32_t *used)
+static void bg_loop(struct bgapp *b) __attribute__((noreturn));
+static void bg_loop(struct bgapp *b)
 {
-    struct prog *prev = cur;
-    const struct ctx *target;
-    struct ctx fresh;
-    if (b->resume_live) target = &b->resume;
-    else if (b->phase == PH_INIT) target = &b->p->ctx;
-    else {
-        memset(&fresh, 0, sizeof fresh);
-        fresh.x[0] = (uint64_t)(uintptr_t)b;             // x19
-        fresh.x[11] = (uint64_t)(uintptr_t)bg_tick_tramp; // x30
-        fresh.sp = ((uint64_t)(uintptr_t)(b->stack + TICK_STACK)) & ~15ULL;
-        target = &fresh;
+    unsigned slot = (unsigned)(b - B.app);
+    uint32_t base_period = B.cfg.period_frames * B.cfg.frame_us;
+    b->period_us = base_period;
+    b->due_us = us_now();
+    for (;;) {
+        appthreads_bg_sleep_until(b->due_us);
+        uint64_t now = us_now();
+        if (now < b->due_us) continue;                   // woken early
+        int playing = bgsched_bg_playing(b->p);
+        int allowed = !music_only || playing || media_waiting(b->p->id) > 0 || media_app_buffering(b->p->id);
+        if (b->a.parked || !allowed) { b->due_us = now + (b->a.parked ? 1000000 : base_period); continue; }
+        if (!b->spare && now > b->due_us + b->period_us) { b->late++; b->a.starved++; }
+        int kind = b->spare ? BG_SPARE : BG_BASE;
+        uint32_t budget = b->spare ? B.cfg.spare_cap_us : B.cfg.tick_us;
+        if (playing) b->boosted++;
+        uint64_t c0 = appthreads_bg_cpu_us(slot);
+        int more = b->tick(budget);
+        uint32_t used = (uint32_t)(appthreads_bg_cpu_us(slot) - c0);
+        if (bg_account(&B.cfg, &b->a, kind, used, used > budget, more))
+            st_log("bgsched: %s parked: over its %u us budget %u times in a row (longest %llu us)",
+                   b->p->id, B.cfg.tick_us, B.cfg.park_overruns, (unsigned long long)b->a.max_us);
+        // the deadline boost: a player's ticks share the front program's class
+        playing = bgsched_bg_playing(b->p);
+        appthreads_bg_class(slot, playing ? 0 : 2);
+        uint32_t u = ax_owner_underruns ? ax_owner_underruns(b->p) : 0;
+        if (u > b->underruns_seen) {                      // it ran dry: tick it more often
+            b->underruns += u - b->underruns_seen;
+            if (b->period_us > 2 * B.cfg.frame_us) b->period_us /= 2;
+        } else if (!playing) b->period_us = base_period;
+        b->underruns_seen = u;
+        b->spare = more;
+        b->due_us = more ? now + B.cfg.frame_us : b->due_us + b->period_us;
+        if (b->due_us + b->period_us < now) b->due_us = now;   // far behind: no burst to catch up
     }
-    b->resume_live = 0;
-    b->p->ret = &B.sched;                                // sys_exit comes back here too
-    b->p->state = PROG_RUNNING;
-    cur = b->p;
-    B.running = b;
-    B.preempted = 0;
-    B.budget = budget;
-    out_why = OUT_DONE;
-    uint64_t t0 = us_now();
-    uint64_t daif;                                       // agent H: the caller's IRQ state (on once the audio timer runs)
-    __asm__ volatile("mrs %0, daif" : "=r"(daif));
-    timer_arm_us(budget);
-    irq_on();
-    ctx_switch(&B.sched, target);
-    irq_off();
-    timer_off();
-    __asm__ volatile("msr daif, %0" :: "r"(daif) : "memory");
-    *used = (uint32_t)(us_now() - t0);
-    B.running = 0;
-    cur = prev;
-    if (b->p->state == PROG_EXITED) return OUT_EXITED;
-    if (B.preempted) return OUT_PREEMPTED;
-    return out_why;
+}
+static int bg_sys_exit_(int code)
+{
+    if (bg_self()) appthreads_bg_end(code);              // torn down on the foreground (bg_housekeeping)
+    return PIN_E_INVAL;
 }
 
 // ---- the restricted table a background instance gets ----------------------
@@ -368,16 +476,11 @@ static int run_slice(struct bgapp *b, uint32_t budget, uint32_t *used)
 // micro_notify_at, micro_background, toast, route_take.
 static struct { struct pin_abi t; void *ext[ABI_EXT_N]; } bg_table;   // layout: bgsched.h ABI_EXT_*
 static long bg_denied_(void) { return PIN_E_ACCES; }
-static int bg_request_quit(uint32_t flags) { return cur ? loader_app_request_quit(cur, flags) : PIN_E_INVAL; }
-_Static_assert(sizeof bg_table == 16 + 8 * 151, "rc7 + extensions: 151 entries");
+_Static_assert(sizeof bg_table == 16 + 8 * 152, "rc7 + extensions: 152 entries (151 audio_viz_read: denied in background)");
 static long denied(void) { return PIN_E_ACCES; }
+static int bg_request_quit(uint32_t flags);
 
 static int bg_event_poll(struct pin_event *out, uint32_t max) { (void)out; (void)max; return 0; }
-static struct bgapp *bg_of(struct prog *p)
-{
-    for (int i = 0; i < BG_N; i++) if (B.app[i].p == p && B.app[i].phase != PH_EMPTY) return &B.app[i];
-    return 0;
-}
 // Only the currently executing resident owns this separately allocated tick stack.
 // Do not grant access to another resident, an init/main stack, or a parked slice.
 int bgsched_stack_range_ok(const struct prog *p, const void *m, uint64_t n)
@@ -388,37 +491,52 @@ int bgsched_stack_range_ok(const struct prog *p, const void *m, uint64_t n)
     uintptr_t a = (uintptr_t)m, base = (uintptr_t)b->stack;
     return a >= base && n <= TICK_STACK && a - base <= TICK_STACK - n;
 }
-static void bg_yield(void)                               // sys_yield / sleep: this slice is over, carry on next time
-{
-    struct bgapp *b = bg_of(cur);
-    if (!b || B.running != b) return;
-    irq_off();
-    out_why = OUT_MORE;
-    b->resume_live = 1;
-    ctx_switch(&b->resume, &B.sched);
-    irq_on();                                            // resumed in a later slice
-}
-static void bg_sleep(uint64_t us) { (void)us; bg_yield(); }
+static void bg_yield(void) { if (bg_self()) appthreads_relax(); }           // others first, then on
+static void bg_sleep(uint64_t us) { if (bg_self()) appthreads_bg_sleep_until(us_now() + us); }
 static int bg_micro_background(int (*tick)(uint32_t))
 {
-    struct bgapp *b = bg_of(cur);
+    struct bgapp *b = bg_self();
     if (!b || b->phase != PH_INIT || !tick) return PIN_E_ACCES;
     // Register/pin before reporting ready: empty resident inboxes must survive
     // unrelated foreground consumers until the first queue arrives.
     int r = media_resident_register(b->p, b->p->id);
     if (r) return r;
-    irq_off();
     b->tick = tick;
+    b->init_us = (uint32_t)appthreads_bg_cpu_us((unsigned)(b - B.app));
     b->phase = PH_READY;
     st_log("bgsched: %s ready (init took %u us of CPU)", b->p->id, b->init_us);
-    out_why = OUT_REGISTERED;
-    ctx_switch(&b->parked_main, &B.sched);               // its main context stays here for good
-    for (;;) ;
+    bg_loop(b);                                          // its main context stays here for good
 }
-static int bg_toast(const void *t) { return toast_abi(cur, t); }
-static int bg_badge(uint32_t c, const char *t) { return guest_abi_micro_badge(c, t); }
-static int bg_notify_at(uint64_t w, const char *t) { return guest_abi_micro_notify_at(w, t); }
-static int bg_theme(void *t) { return guest_abi_theme_get(t); }
+// Foreground-only entries (toasts, badges, the theme, quit, virtual input,
+// the shell's screensaver): run where they are called on the foreground
+// thread; from a loop on a worker core they are relayed to it (fgrelay.c)
+// and run there as the caller, at the next present.
+#define RELAY(fn, a, b, c, d) fgrelay_call(appthreads_context_owner(), fn, (uint64_t)(uintptr_t)(a), \
+                                           (uint64_t)(uintptr_t)(b), (uint64_t)(uintptr_t)(c), (uint64_t)(uintptr_t)(d))
+static int64_t r_toast(uint64_t t, uint64_t b, uint64_t c, uint64_t d) { (void)b; (void)c; (void)d; return toast_abi(cur, (const void *)(uintptr_t)t); }
+static int64_t r_badge(uint64_t n, uint64_t t, uint64_t c, uint64_t d) { (void)c; (void)d; return guest_abi_micro_badge((uint32_t)n, (const char *)(uintptr_t)t); }
+static int64_t r_notify(uint64_t w, uint64_t t, uint64_t c, uint64_t d) { (void)c; (void)d; return guest_abi_micro_notify_at(w, (const char *)(uintptr_t)t); }
+static int64_t r_theme(uint64_t t, uint64_t b, uint64_t c, uint64_t d) { (void)b; (void)c; (void)d; return guest_abi_theme_get((void *)(uintptr_t)t); }
+static int64_t r_quit(uint64_t f, uint64_t b, uint64_t c, uint64_t d) { (void)b; (void)c; (void)d; return cur ? loader_app_request_quit(cur, (uint32_t)f) : PIN_E_INVAL; }
+static int64_t r_vin_create(uint64_t a, uint64_t b, uint64_t c, uint64_t d) { (void)b; (void)c; (void)d; return vinput_abi_create((const void *)(uintptr_t)a); }
+static int64_t r_vin_push(uint64_t h, uint64_t e, uint64_t n, uint64_t d) { (void)d; return vinput_abi_push((int)h, (const void *)(uintptr_t)e, (uint32_t)n); }
+static int64_t r_vin_release(uint64_t h, uint64_t b, uint64_t c, uint64_t d) { (void)b; (void)c; (void)d; return vinput_abi_release((int)h); }
+static int64_t r_vin_destroy(uint64_t h, uint64_t b, uint64_t c, uint64_t d) { (void)b; (void)c; (void)d; return vinput_abi_destroy((int)h); }
+static int (*full_ss_run)(const char *);
+static int (*full_ss_inhibit)(uint32_t);
+static int64_t r_ss_run(uint64_t i, uint64_t b, uint64_t c, uint64_t d) { (void)b; (void)c; (void)d; return full_ss_run ? full_ss_run((const char *)(uintptr_t)i) : PIN_E_NOSYS; }
+static int64_t r_ss_inhibit(uint64_t o, uint64_t b, uint64_t c, uint64_t d) { (void)b; (void)c; (void)d; return full_ss_inhibit ? full_ss_inhibit((uint32_t)o) : PIN_E_NOSYS; }
+static int bg_toast(const void *t) { return (int)RELAY(r_toast, t, 0, 0, 0); }
+static int bg_badge(uint32_t c, const char *t) { return (int)RELAY(r_badge, c, t, 0, 0); }
+static int bg_notify_at(uint64_t w, const char *t) { return (int)RELAY(r_notify, w, t, 0, 0); }
+static int bg_theme(void *t) { return (int)RELAY(r_theme, t, 0, 0, 0); }
+static int bg_vin_create(const void *a) { return (int)RELAY(r_vin_create, a, 0, 0, 0); }
+static int bg_vin_push(int h, const void *e, uint32_t n) { return (int)RELAY(r_vin_push, h, e, n, 0); }
+static int bg_vin_release(int h) { return (int)RELAY(r_vin_release, h, 0, 0, 0); }
+static int bg_vin_destroy(int h) { return (int)RELAY(r_vin_destroy, h, 0, 0, 0); }
+static int bg_ss_run(const char *i) { return (int)RELAY(r_ss_run, i, 0, 0, 0); }
+static int bg_ss_inhibit(uint32_t o) { return (int)RELAY(r_ss_inhibit, o, 0, 0, 0); }
+static int bg_request_quit(uint32_t flags) { return (int)RELAY(r_quit, flags, 0, 0, 0); }
 
 static void table_build(void)
 {
@@ -430,7 +548,7 @@ static void table_build(void)
     bg_table.t.size = sizeof bg_table;
     // allowed as they are
     bg_table.t.sys_log = full->sys_log;
-    bg_table.t.sys_exit = full->sys_exit;
+    bg_table.t.sys_exit = (void *)bg_sys_exit_;          // the loop ends; the foreground tears it down
     bg_table.t.sys_info = full->sys_info;
     bg_table.t.mem_region = full->mem_region;
     bg_table.t.mem_cache_clean = full->mem_cache_clean;
@@ -460,18 +578,20 @@ static void table_build(void)
     bg_table.t.time_sleep_us = bg_sleep;
     bg_table.t.event_poll = bg_event_poll;
 #if PIN_ABI_SIZE_1_0 >= 16 + 8 * 98
-    bg_table.t.screensaver_run = full->screensaver_run;           // shell-only checks are E's
-    bg_table.t.screensaver_inhibit = full->screensaver_inhibit;
+    full_ss_run = full->screensaver_run;                          // shell-only checks are E's
+    full_ss_inhibit = full->screensaver_inhibit;
+    bg_table.t.screensaver_run = bg_ss_run;
+    bg_table.t.screensaver_inhibit = bg_ss_inhibit;
 #endif
     bg_table.ext[EXT_THEME] = (void *)bg_theme;
     bg_table.ext[EXT_BADGE] = (void *)bg_badge;
     bg_table.ext[EXT_NOTIFY_AT] = (void *)bg_notify_at;
     bg_table.ext[EXT_BACKGROUND] = (void *)bg_micro_background;
     bg_table.ext[EXT_TOAST] = (void *)bg_toast;
-    bg_table.ext[EXT_VIN_CREATE] = (void *)vinput_abi_create;     // "input.inject" checked inside
-    bg_table.ext[EXT_VIN_PUSH] = (void *)vinput_abi_push;
-    bg_table.ext[EXT_VIN_RELEASE] = (void *)vinput_abi_release;
-    bg_table.ext[EXT_VIN_DESTROY] = (void *)vinput_abi_destroy;
+    bg_table.ext[EXT_VIN_CREATE] = (void *)bg_vin_create;     // "input.inject" checked inside
+    bg_table.ext[EXT_VIN_PUSH] = (void *)bg_vin_push;
+    bg_table.ext[EXT_VIN_RELEASE] = (void *)bg_vin_release;
+    bg_table.ext[EXT_VIN_DESTROY] = (void *)bg_vin_destroy;
     bg_table.ext[EXT_REQ_QUIT] = (void *)bg_request_quit;        // 108; 109..111 and the pointer: not for background ticks
     bg_table.ext[EXT_REQ_SUSPEND] = (void *)bg_denied_;
     bg_table.ext[EXT_LOADING] = (void *)bg_denied_;
@@ -489,6 +609,7 @@ static void table_build(void)
 
 const void *bgsched_get_abi(uint32_t major, uint32_t min_size)
 {
+    if (major == PIN_SOCIAL_ABI) return social_abi_table(min_size);   // the Social app's tick fills it (docs/social.md)
     if (major != 1 || min_size > sizeof bg_table) return 0;
     return &bg_table;
 }
@@ -500,6 +621,9 @@ void bgsched_init(void)
 {
     bg_cfg_default(&B.cfg);
     table_build();
+    _Static_assert(BG_N <= APPTHREADS_BG && SLOT_BG0 + BG_N == SLOT_COUNT, "a loop context and a loader slot per record");
+    bgpool_init(&B.pool, mmu_arm_ram_end ? mmu_arm_ram_end : 0x3B400000UL);
+    st_log("bgsched: background pool %u MB, ARM RAM end 0x%lx", B.pool.n * 4, mmu_arm_ram_end);   // (fits a log line)
 #if USE_BGSCHED
     // route physical IRQs to EL2 (nothing runs at EL1), then the GIC
     uint64_t hcr;
@@ -560,11 +684,73 @@ void bgsched_init(void)
 }
 
 // ---- loading (dashboard idle time) ------------------------------------------
+static void finish(struct bgapp *b, const char *why);
+// Busy: playing, buffering, a media session, or commands waiting for it. A
+// busy instance is never evicted.
+static int bg_busy(const struct bgapp *b)
+{
+    return bgsched_bg_playing(b->p) || media_owner_session(b->p) ||
+           media_waiting(b->p->id) > 0 || media_app_buffering(b->p->id);
+}
+static int evicted_has(const char *id)
+{
+    for (int i = 0; i < BG_EVICTED_N; i++) if (B.evicted[i][0] && !strcmp(B.evicted[i], id)) return 1;
+    return 0;
+}
+static void evicted_set(const char *id, int on)
+{
+    for (int i = 0; i < BG_EVICTED_N; i++) if (B.evicted[i][0] && !strcmp(B.evicted[i], id)) { if (!on) B.evicted[i][0] = 0; return; }
+    if (!on) return;
+    for (int i = 0; i < BG_EVICTED_N; i++) if (!B.evicted[i][0]) { snprintf(B.evicted[i], sizeof B.evicted[i], "%s", id); return; }
+    snprintf(B.evicted[0], sizeof B.evicted[0], "%s", id);   // full: forget the oldest slot's
+}
+static void evict(int v, const char *want, unsigned need)
+{
+    char id[72];
+    snprintf(id, sizeof id, "%s", B.app[v].p->id);
+    char why[140];
+    snprintf(why, sizeof why, "evicted (least recently used, not playing; %u MB) to make room for %s (%u MB)",
+             B.mem_g[v] * 4, want, need * 4);
+    finish(&B.app[v], why);
+    B.app[v].phase = PH_EMPTY;
+    evicted_set(id, 1);
+}
+// Room for `want` (need granules): a free record and a contiguous run of
+// the pool, evicting the least recently used idle instances when it must
+// (never a busy one: playing, buffering, a session, commands waiting). An
+// app evicted earlier evicts others only when something asked for it (a
+// command in its media inbox), so two apps never evict each other in turn.
+// -> the record, with *first its first granule; -1 = no room.
+static int make_room(const char *want, unsigned need, int *first)
+{
+    int may = bg_may_evict_for(evicted_has(want), media_waiting(want) > 0);
+    int ev[BG_N];
+    uint64_t used[BG_N];
+    int rec = -1;
+    for (int i = 0; i < BG_N; i++) {
+        struct bgapp *b = &B.app[i];
+        if (b->phase == PH_EMPTY && rec < 0) rec = i;
+        ev[i] = may && (b->phase == PH_INIT || b->phase == PH_READY) && b->p && !bg_busy(b);
+        used[i] = b->used_us;
+    }
+    uint32_t victims;
+    int f = bgpool_place(&B.pool, need, ev, used, BG_N, &victims);
+    if (f < 0) return -1;
+    if (rec < 0 && !victims) {                            // memory is there but every record is taken
+        int v = bg_victim(ev, used, BG_N);
+        if (v < 0) return -1;
+        victims = 1u << v;
+    }
+    for (int v = 0; v < BG_N; v++) if (victims >> v & 1) { evict(v, want, need); if (rec < 0) rec = v; }
+    static const int none[BG_N];
+    f = bgpool_place(&B.pool, need, none, used, BG_N, &victims);   // now free
+    if (f < 0 || rec < 0) return -1;
+    *first = f;
+    return rec;
+}
 static void load_one(void)
 {
-    int free_i = -1;
-    for (int i = 0; i < BG_N; i++) if (B.app[i].phase == PH_EMPTY) { free_i = i; break; }
-    if (free_i < 0) return;
+    int waiting_for_room = 0;
     for (int gi = 0; gi < games_all_count(); gi++) {
         game_info_t info;
         int type = 0;
@@ -574,18 +760,24 @@ static void load_one(void)
         int have = 0;
         for (int i = 0; i < BG_N; i++) if (B.app[i].phase != PH_EMPTY && !strcmp(B.app[i].p->id, info.id)) have = 1;
         if (have) continue;
+        unsigned need = bgpool_granules(info.background_mb);
+        int first = -1, free_i = make_room(info.id, need, &first);
+        if (free_i < 0) { if (!evicted_has(info.id)) waiting_for_room = 1; continue; }
         struct bgapp *b = &B.app[free_i];
+        bgpool_claim(&B.pool, first, need, free_i);
+        B.mem_g[free_i] = need;
         char gdir[128], sdir[128], err[96] = "";
         snprintf(gdir, sizeof gdir, PIN_GAMES "/%s", info.id);
         snprintf(sdir, sizeof sdir, PIN_SAVES "/%s", info.id);
         st_mkdir_p(sdir);
-        if (!b->stack) b->stack = malloc(TICK_STACK);
         struct prog *p = 0;
-        if (!b->stack || loader_start_bg(SLOT_BG0 + free_i, info.id, gdir, sdir, entry, PIN_LAUNCH_BACKGROUND,
+        if (loader_start_bg(SLOT_BG0 + free_i, B.pool.addr[first], (uint64_t)need * BGPOOL_GRANULE, info.id, gdir, sdir, entry, PIN_LAUNCH_BACKGROUND,
                                          bgsched_get_abi, &p, err, sizeof err)) {
             st_log("bgsched: %s not loaded: %s", info.id, err[0] ? err : "no memory");
             B.app[free_i].phase = PH_DEAD;               // don't retry every 2 s; a reboot does
             B.app[free_i].p = &progs[SLOT_BG0 + free_i];
+            bgpool_release(&B.pool, free_i);             // (the record stays, its memory does not)
+            B.mem_g[free_i] = 0;
             return;
         }
         memset(&b->a, 0, sizeof b->a);
@@ -593,11 +785,19 @@ static void load_one(void)
         b->phase = PH_INIT;
         b->resume_live = 0;
         b->init_us = 0;
-        b->a.wants_more = 1;                              // init runs in spare slices too
-        b->a.since = B.cfg.period_frames;                 // and starts at the next present
+        b->used_us = us_now();
+        evicted_set(info.id, 0);
+        st_log("bgsched: %s loading into background record %d: %u MB at 0x%llx (%u MB of the pool free)", info.id, free_i,
+               need * 4, (unsigned long long)B.pool.addr[first], bgpool_free(&B.pool) * 4);
+        b->late = b->underruns = b->boosted = 0;
+        b->underruns_seen = 0;
+        b->spare = 0;
+        p->state = PROG_RUNNING;
+        int lr = appthreads_bg_launch((unsigned)free_i, p, &p->ctx);   // its main from the entry, on core 2
+        if (lr) { st_log("bgsched: %s not started on core 2: %d", info.id, lr); finish(b, "not started"); }
         return;
     }
-    B.scan_done = 1;                                      // nothing more until the registry changes
+    if (!waiting_for_room) B.scan_done = 1;               // nothing more until the registry changes (or a slot is asked for)
 }
 
 static int migration_quiesced;
@@ -611,7 +811,12 @@ void bgsched_shell_frame(struct prog *shell)
         B.scan_done = 0;
         B.next_load_us = 0;
     }
-    if (B.scan_done) return;
+    if (B.scan_done) {                                    // an evicted app asked for (its UI sent its instance a command)
+        int asked = 0;
+        for (int i = 0; i < BG_EVICTED_N; i++) if (B.evicted[i][0] && media_waiting(B.evicted[i]) > 0) asked = 1;
+        if (!asked) return;
+        B.scan_done = 0;
+    }
     uint64_t now = us_now();
     if (now < B.next_load_us) return;
     B.next_load_us = now + LOAD_EVERY_US;
@@ -621,9 +826,13 @@ void bgsched_shell_frame(struct prog *shell)
 static void finish(struct bgapp *b, const char *why)
 {
     st_log("bgsched: %s %s", b->p->id, why);
+    appthreads_bg_stop((unsigned)(b - B.app));           // off core 2 for good, before its memory goes
+    fgrelay_owner_dropped(b->p);                         // a call it had posted goes with it
     abi_teardown(b->p);
     b->p->state = PROG_FREE;
     b->phase = PH_DEAD;
+    bgpool_release(&B.pool, (int)(b - B.app));            // its granules back to the pool
+    B.mem_g[b - B.app] = 0;
 }
 int bgsched_migration_quiesce(int enable)
 {
@@ -659,18 +868,19 @@ static void front_measure(const struct prog *p)
 // and builds without the network have none). Agent H.
 void view_present(uint32_t headroom_us) __attribute__((weak));
 
-static void bg_round(int music_only, uint32_t head);
+static void bg_housekeeping(void);
 void bgsched_present(struct prog *p)
 {
+    if (!B.running) fgrelay_run();                        // calls relayed from background loops / workers (fgrelay.c)
     pointer_present(p);                                   // the OS pointer plane for this frame
     if (view_present && p && !bgsched_is_bg(p) && !B.running)   // agent H: the remote viewer, in the time to the vblank
         view_present(bg_headroom_us(&B.cfg, us_now(), hvs_last_latch_us()));
     if (p && !bgsched_is_bg(p) && !B.running && p->slot < SLOT_SAVER && !loader_overlay_active()) front_measure(p);
-    if (!B.ok || B.running || !p || bgsched_is_bg(p)) return;
+    if (!p || bgsched_is_bg(p)) return;
     // guests, screensaver, mini-dash: no ticks, except for music players (the
     // user's rule: music never drops; docs/media-session.md)
-    int music_only = p->slot >= SLOT_SAVER || loader_overlay_active();
-    bg_round(music_only, bg_headroom_us(&B.cfg, us_now(), hvs_last_latch_us()));
+    music_only = p->slot >= SLOT_SAVER || loader_overlay_active();
+    bg_housekeeping();
 }
 
 // agent H: a background instance with a stream or voice playing
@@ -682,58 +892,31 @@ int audio_owner_unmuted(const void *owner) { return bgsched_is_bg((const struct 
 void bgsched_overlay_frame(void)
 {
     static uint64_t last_us;
-    if (!B.ok || B.running) return;
+    if (!B.running) fgrelay_run();
     uint64_t now = us_now();
     if (now - last_us < B.cfg.frame_us) return;          // one "frame" per refresh period
     last_us = now;
-    bg_round(1, B.cfg.frame_us);                          // the program underneath is paused: the whole frame is spare
+    music_only = 1;                                       // the program underneath is paused
+    bg_housekeeping();
 }
 
-static void bg_round(int music_only, uint32_t head)
+// Foreground, at presents: loops that ended (sys_exit, a fault) are torn
+// down here, and one that never reached micro_background() is stopped.
+static void bg_housekeeping(void)
 {
-    int usable[BG_N], any = 0;
     for (int i = 0; i < BG_N; i++) {
         struct bgapp *b = &B.app[i];
-        usable[i] = (b->phase == PH_INIT || b->phase == PH_READY) && !b->a.parked;
-        // A player must be able to receive its first play-queue command and
-        // buffer HTTP data while its UI is open, before an audio voice exists.
-        // Idle non-media ticks remain suppressed under overlays.
-        if (music_only && usable[i])
-            usable[i] = b->phase == PH_INIT || bgsched_bg_playing(b->p) ||
-                        media_waiting(b->p->id) > 0 || media_app_buffering(b->p->id);
-        any |= usable[i];
+        if (b->phase != PH_INIT && b->phase != PH_READY) continue;
+        int code = 0;
+        if (appthreads_bg_ended((unsigned)i, &code)) { finish(b, code == -11 ? "faulted" : "exited"); continue; }
+        if (b->phase == PH_INIT && appthreads_bg_cpu_us((unsigned)i) > INIT_MAX_US) {
+            b->a.parked = 1;
+            st_log("bgsched: %s: no micro_background() after %llu us of CPU", b->p->id,
+                   (unsigned long long)appthreads_bg_cpu_us((unsigned)i));
+            finish(b, "stopped");
+        }
+        if (b->phase == PH_READY && bg_busy(b)) b->used_us = us_now();   // LRU: in use while it plays or has work
     }
-    if (!any) return;
-    // one slice per present, round robin; the others still count the frame
-    int pick = -1, kind = BG_NONE;
-    uint32_t budget = 0;
-    for (int k = 0, i = B.last; k < BG_N; k++) {
-        i = bg_next(usable, BG_N, i);
-        if (i < 0) break;
-        int kd;
-        uint32_t bu = bg_plan(&B.cfg, &B.app[i].a, pick < 0 ? head : 0, &kd);
-        if (pick < 0 && bu) { pick = i; kind = kd; budget = bu; }
-        else if (bu && kd != BG_SPARE) B.app[i].a.since = B.cfg.period_frames;   // still due next time
-        if (k + 1 >= BG_N) break;
-    }
-    if (pick < 0) return;
-    B.last = pick;
-    struct bgapp *b = &B.app[pick];
-    uint32_t used = 0;
-    int why = run_slice(b, budget, &used);
-    if (why == OUT_EXITED) { finish(b, "exited"); return; }
-    if (b->phase == PH_INIT && why != OUT_REGISTERED) {
-        b->init_us += used;
-        b->a.wants_more = 1;
-        b->a.since = B.cfg.period_frames;                 // keep going at the next present
-        if (b->init_us > INIT_MAX_US) { b->a.parked = 1; st_log("bgsched: %s parked: no micro_background() after %u us", b->p->id, b->init_us); }
-        return;
-    }
-    if (why == OUT_REGISTERED) return;
-    int parked = bg_account(&B.cfg, &b->a, kind, used, why == OUT_PREEMPTED, why == OUT_MORE);
-    if (parked)
-        st_log("bgsched: %s parked: over its %u us budget %u times in a row (longest %llu us)",
-               b->p->id, B.cfg.tick_us, B.cfg.park_overruns, (unsigned long long)b->a.max_us);
 }
 
 int bgsched_perf_json(char *out, int n)
@@ -748,13 +931,16 @@ int bgsched_perf_json(char *out, int n)
         struct bgapp *b = &B.app[i];
         if (b->phase == PH_EMPTY || !b->p) continue;
         o += snprintf(out + o, n - o, ",\"%s\":{\"state\":\"%s\",\"cpu_ms\":%llu,\"ticks\":%llu,\"slices\":%llu,"
-                      "\"spare_ms\":%llu,\"overruns\":%llu,\"forced\":%llu,\"starved\":%llu,\"max_us\":%llu}",
+                      "\"spare_ms\":%llu,\"overruns\":%llu,\"forced\":%llu,\"starved\":%llu,\"max_us\":%llu,"
+                      "\"core\":2,\"late\":%llu,\"underruns\":%llu,\"boosted\":%llu,\"period_ms\":%u,\"mem_mb\":%u}",
                       b->p->id, b->a.parked ? "parked" : b->phase == PH_READY ? "ready" : b->phase == PH_INIT ? "init" : "dead",
                       (unsigned long long)(b->a.cpu_us / 1000), (unsigned long long)b->a.ticks,
                       (unsigned long long)b->a.slices, (unsigned long long)(b->a.spare_us / 1000),
                       (unsigned long long)b->a.overruns, (unsigned long long)b->a.forced, (unsigned long long)b->a.starved,
-                      (unsigned long long)b->a.max_us);
+                      (unsigned long long)b->a.max_us, (unsigned long long)b->late, (unsigned long long)b->underruns,
+                      (unsigned long long)b->boosted, b->period_us / 1000, B.mem_g[i] * 4);
     }
+    if (o < n) o += snprintf(out + o, n - o, ",\"pool\":{\"mb\":%u,\"free_mb\":%u}", B.pool.n * 4, bgpool_free(&B.pool) * 4);
     if (o + 10 < n) {                                     // SMP stage 1: which cores are up
         o += snprintf(out + o, n - o, ",\"cores\":");
         o += smp_cores_json(out + o, n - o - 2);

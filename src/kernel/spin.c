@@ -4,6 +4,7 @@
 #include "spin.h"
 
 struct spin spin_locks[SPIN_N] = {
+    [SPIN_FG]   = { .rank = SPIN_FG,   .name = "fg" },
     [SPIN_NET]  = { .rank = SPIN_NET,  .name = "net" },
     [SPIN_FS]   = { .rank = SPIN_FS,   .name = "fs" },
     [SPIN_USB]  = { .rank = SPIN_USB,  .name = "usb" },
@@ -15,6 +16,7 @@ struct spin spin_locks[SPIN_N] = {
     [SPIN_LOG]  = { .rank = SPIN_LOG,  .name = "log" },
 };
 volatile uint32_t spin_live;
+volatile uint32_t spin_fg_core = 1;
 uint32_t spin_violations;
 
 // Per core: the ranks it holds (bit per rank) and the recursion depth per
@@ -101,13 +103,27 @@ static void taken(struct spin *l, uint32_t c)
     l->taken++;
 }
 
+uint64_t spin_fg_idle_us(const struct spin *l)
+{
+    uint64_t t = l->fg_t, n = now_ticks();
+    if (!t) return ~0ull;                       // never waited
+    if (n <= t) return 0;
+    if (n - t >= (1ull << 32)) return ~0ull;    // over a minute (ticks_to_us would overflow)
+    return ticks_to_us(n - t);
+}
+
 void spin_lock(struct spin *l)
 {
     if (!spin_live) return;
     uint32_t c = smp_core_id();
     if (!check_order(l, c)) return;
-    while (!try_take(&l->v, c + 1))
-        while (peek(&l->v)) cpu_relax();        // WFE until the holder's SEV (or the event stream)
+    if (!try_take(&l->v, c + 1)) {
+        int fg = c == spin_fg_core;
+        if (fg) { l->fg_t = now_ticks(); __atomic_store_n(&l->fg_waiting, 1, __ATOMIC_RELEASE); }
+        while (!try_take(&l->v, c + 1))
+            while (peek(&l->v)) cpu_relax();    // WFE until the holder's SEV (or the event stream)
+        if (fg) __atomic_store_n(&l->fg_waiting, 0, __ATOMIC_RELEASE);
+    }
     taken(l, c);
 }
 

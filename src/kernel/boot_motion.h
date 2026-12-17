@@ -16,10 +16,19 @@ int boot_motion_io_active(void);
 int boot_motion_before_app(void (*service)(void *), void *ctx);
 void boot_motion_release_app(void);
 void boot_motion_cancel(void); /* recovery takes ownership immediately */
+/* Before claiming core 2 or 3 for long-lived work (app worker schedulers,
+ * the foreground's hop to core 3): the boot animation stops using it
+ * within one frame (bounded wait). Any core, any time; idempotent. */
+void boot_motion_yield_core(unsigned core);
 #ifdef BOOT_MOTION_HOST
 uint64_t boot_motion_host_ms(void);
 unsigned boot_motion_test_frame(void);
 unsigned boot_motion_test_alpha(void);
 int boot_motion_test_done(void);
+unsigned boot_motion_test_fade(void);
+int boot_motion_test_anim(void);
+unsigned boot_motion_test_idle_paints(void);
+/* Host stand-in for smp_run_on: run fn on another thread, 0 = posted. */
+int boot_motion_host_run_on(unsigned core, void (*fn)(void));
 #endif
 #endif

@@ -6,8 +6,17 @@
 static int defer(struct safestop *s, int fail)
 {
     s->state = SS_IDLE; s->fail = SS_FAIL_NONE;
-    s->deferred = s->how; s->deferred_fail = fail;
+    s->deferred = s->how; s->deferred_fail = fail; s->deferred_flags = s->flags;
     return SS_DO_DEFER;
+}
+
+int safestop_deferred_timeout(struct safestop *s, unsigned long waiting_ms)
+{
+    if (s->state != SS_IDLE || !s->deferred || !(s->deferred_flags & SAFESTOP_F_TIMEOUT) ||
+        waiting_ms < SAFESTOP_DEFER_MAX_MS) return 0;
+    int how = s->deferred;
+    s->deferred = 0; s->deferred_fail = SS_FAIL_NONE; s->deferred_flags = 0;
+    return how;
 }
 
 int safestop_deferred_due(const struct safestop *s, int game)

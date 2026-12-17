@@ -1,0 +1,74 @@
+Pinstant   /   PC64 LAN preview
+================================
+
+One-time setup
+--------------
+Use an empty FAT32 USB stick or your existing Pinstant PC64 stick. Leave
+the computer's internal drives alone. Back up the old EFI folder if you
+are replacing the first preview and keep your roms directory.
+
+Extract this ZIP at the root of the stick. Replace the old Pinstant
+BOOTX64.EFI if present. A paired kit has these three files.
+
+    EFI/BOOT/BOOTX64.EFI
+    EFI/PINSTANT/BASE.EFI
+    EFI/PINSTANT/LAN.KEY
+
+The key authorises software updates. Keep the paired ZIP and stick private.
+An unpaired build can browse the Store. Do not replace LAN.KEY with a different
+one when updating. Keep at least 160 MiB free.
+
+Plug in wired Ethernet, the keyboard and a display. Choose the UEFI USB
+entry from the one-time boot menu. Leave the stick in the machine. The
+image is unsigned and may be rejected by Secure Boot. Leave existing
+security settings unchanged.
+
+LAN updates
+-----------
+The top right shows the DHCP address. F1 shows it again with the build ID.
+If the dashboard says "No UEFI Ethernet driver" on the GMKtec HX 370,
+open firmware setup and look under Boot > Network Stack Configuration.
+Enable Network Stack and IPv4 PXE Support if offered. Save and boot the
+same USB stick with Ethernet attached. Keep USB first. The firmware
+provides the Ethernet driver. No PXE server is needed. Wi-Fi is unsupported.
+If it keeps waiting for an address, check the cable, try the second LAN
+port and cold boot with the cable attached.
+
+Leave Pinstant on the dashboard for a deployment. The paired PC sends
+only the new dashboard application and its integrated runtime. The new
+build runs from RAM until the client checks it and confirms it. A power
+cycle before confirmation goes back to the last good build. Let the
+client finish writing before removing power. The two A/B files are on
+the USB drive. The original build stays available via F9 at startup.
+
+Store
+-----
+The default Store connects automatically over Ethernet. For another Store,
+choose Settings > Stores, press Enter to browse the list and choose Add a
+store. Press Enter in the address field to type and again to check the URL.
+Backspace edits text. Escape leaves the field. Keep the stick private.
+The STORES.A and STORES.B settings files can contain sign-in tokens.
+
+Controls
+--------
+Arrows or WASD      Move or steer
+Enter or Space      Play / A / boost
+Backspace           Back / B
+Q and E             Switch dashboard tabs
+Tab                 Focus the dashboard tabs
+I                   Details
+Esc                 Back on dashboard, Start on a cartridge, pause in Snake
+Tab                 Select on a cartridge
+X                   Pause a cartridge
+F5 and F8           NES snapshot and restore during this launch
+F1                  Return from a game or toggle System check
+F10                 Exit to firmware from the dashboard
+
+Extra games
+-----------
+Put trusted uncompressed games in roms/nes, roms/gb, roms/gbc or roms/a26.
+Use ASCII filenames. Reboot to rescan. Up to 99 extra games of at most
+8 MiB each are listed. The compact cartridge runtimes are silent and
+saves are in RAM. PC Store installations are not available yet.
+
+<forgejo>/madninjaskillz/pinstant/issues/23

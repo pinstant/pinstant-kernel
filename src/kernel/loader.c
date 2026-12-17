@@ -9,6 +9,8 @@
 #include "loader.h"
 #include "safestop.h"
 #include "loader_int.h"
+#include "spin.h"                   // spin_fg_core
+#include "smp.h"                    // smp_fg_hop (agent D)
 #include "loader_layout.h"
 #include "games.h"
 #include "storage_int.h"
@@ -26,8 +28,16 @@
 #include "toast.h"
 #include "vinput.h"
 #include "pointer.h"
+extern void osk_ov_owner_gone(const void *p) __attribute__((weak));   // osk_ov.c, the OS keyboard
 #include "appthreads.h"
 #include "launch_cover.h"
+#include "artcache.h"                // a screenshot as card art for games without any
+#include "liverun.h"
+#include "fg.h"                     // the foreground lock (duo.c)
+#include "duo.h"                    // Pinstant Duo: two copies of a game
+#include "appident.h"                // reserved org.pinstant.* ids
+#include "../lib/json.h"
+#include "../net/remote.h"           // remote_enabled(): developer mode
 
 // ------------------------------------------------------------- contexts ---
 // ctx_switch(save, load): save callee-saved state into *save, load *load.
@@ -80,14 +90,19 @@ struct prog *cur;                         // program whose ABI calls are running
 
 static const struct {
     uint64_t base, size;
-} slot_mem[SLOT_COUNT] = {
+} slot_mem[SLOT_BG0] = {
     { 0x80000000ULL, 0x40000000ULL },     // game
     { 0xC0000000ULL, 0x2C000000ULL },     // shell (704 MB)
     { 0xEC000000ULL, 0x0E000000ULL },     // screensaver / modal app over the frozen shell (224 MB)
     { 0xFA000000ULL, 0x02000000ULL },     // microapp over the mini-dash (32 MB, up to the peripherals)
-    { 0x14000000ULL, 0x02000000ULL },     // background microapp 0 (32 MB, bgsched.c)
-    { 0x16000000ULL, 0x02000000ULL },     // background microapp 1
+    { 0xA0000000ULL, 0x20000000ULL },     // Duo copy 2: the upper half of the game slot while a pair runs (duo.c)
 };
+// While a Duo pair is loaded the game slot is its lower half (duo.c).
+#define DUO_GAME_SIZE 0x20000000ULL
+static int duo_split_slot;
+// Background microapps (SLOT_BG0..): no fixed memory; bgsched.c places each
+// in its pool (bgsched.h BGPOOL_*) and passes base/size to loader_start_bg.
+static struct { uint64_t base, size; } bg_mem[SLOT_COUNT - SLOT_BG0];
 
 #define ENTRY_STACK  LOADER_ENTRY_STACK
 
@@ -338,6 +353,7 @@ void prog_main(struct prog *p)
 
 void prog_exit(struct prog *p, int code)
 {
+    (void)fg_wait_begin();                           // sys_exit does not return through its stub: the lock goes here (fg.h)
     appthreads_stop(p);
     p->exit_code = code;
     p->state = PROG_EXITED;
@@ -360,13 +376,16 @@ static int ev_pending(const struct prog *p, int i)
 void prog_pause_point(struct prog *p)
 {
     watch_pause_point(p);                            // heartbeat (watch.c)
-    safestop_pause_point(p);                         // a stop that was asked for starts here (safestop_sys.c)
+    if (!liverun_is(p)) safestop_pause_point(p);     // a stop that was asked for starts here (safestop_sys.c); never on a game under the dashboard
     if (p->kill_req) prog_exit(p, -9);
     if (p->quit_deadline && st_ms() > p->quit_deadline) {
         st_log("loader: %s did not quit in time: killed", p->id);
         prog_exit(p, -9);
     }
-    if (appthreads_owned(p)) { p->suspend_req = 0; p->susp_phase = 0; }
+    if (!appthreads_suspendable(p)) { p->suspend_req = 0; p->susp_phase = 0; }   // workers it will not stop for a suspend
+    // agent D (liverun.c): hold Home: it goes on running under the dashboard
+    // (returns here in its first slice there, or back in front)
+    if (liverun_wanted(p) && !p->suspend_req && !p->susp_phase) { liverun_enter(p); return; }
     if (p->suspend_req && !p->susp_phase) {
         // Phase 1: tell the program and let it run, so it flushes its saves
         // BEFORE the freeze (it may never be resumed).
@@ -375,16 +394,27 @@ void prog_pause_point(struct prog *p)
         abi_event_push(p, PIN_EV_SUSPENDING_DRAFT, 0, 0);
         p->susp_evidx = p->evt != before ? before : -1;
         p->susp_phase = 1;
-        p->susp_deadline = st_ms() + SUSPEND_GRACE_MS;
+        p->susp_start = st_ms();
+        p->susp_deadline = st_ms() + SUSPEND_GRACE_MS + (appthreads_quiesced(p) ? 0 : SUSPEND_GRACE_MS);   // workers to join: a second more
     }
     if (p->susp_phase == 1 && !ev_pending(p, p->susp_evidx)) {
         p->susp_phase = 2;                           // taken: freeze after its next frame
         p->susp_vbl = abi_vblanks();
     }
-    if (p->susp_phase && ((p->susp_phase == 2 && abi_vblanks() != p->susp_vbl) || st_ms() > p->susp_deadline)) {
+    // A program with workers (it asked for pin_threads_quiesce) joins them
+    // on SUSPENDING; it is frozen only once none are left (docs/app-threads.md).
+    int quiet = appthreads_quiesced(p);
+    if (p->susp_phase && ((p->susp_phase == 2 && abi_vblanks() != p->susp_vbl && quiet) || st_ms() > p->susp_deadline)) {
+        if (!quiet) {
+            st_log("loader: %s did not stop its workers for SUSPENDING in time: not suspended, it runs on", p->id);
+            p->susp_phase = 0;
+            abi_event_push(p, PIN_EV_RESUMED_DRAFT, 0, 0);   // restart them: the suspend is off
+            return;
+        }
+        appthreads_stop(p);                          // its worker set (idle now) goes: a new one after RESUMED
         if (p->susp_phase == 1) st_log("loader: %s did not take SUSPENDING in time: frozen anyway", p->id);
         else st_log("loader: %s frozen %llu ms after SUSPENDING", p->id,
-                    (unsigned long long)(st_ms() + SUSPEND_GRACE_MS - p->susp_deadline));
+                    (unsigned long long)(st_ms() - p->susp_start));
         p->susp_phase = 0;
         p->state = PROG_SUSPENDED;
         p->t_frozen_us = abi_prog_time_us(p);
@@ -394,6 +424,9 @@ void prog_pause_point(struct prog *p)
         ctx_switch(&p->ctx, p->ret);                 // returns on resume (from RAM, or restored from the card)
 #if USE_AUDIO
         ax_owner_hold(p, 0);
+#ifdef AX_HAS_OWNER_FILTER
+        ax_owner_filter(p, AX_FILTER_OPEN, 0);       // agent D: swept shut when it was frozen under the dashboard (liverun_settle)
+#endif
 #endif
         p->state = PROG_RUNNING;
         cur = p;
@@ -424,13 +457,18 @@ int loader_run_prog(struct prog *p)
     struct prog *prev = cur;
     struct ctx here;                                 // where exit/suspend come back to
     struct ctx *prev_ret = p->ret;
+    // agent D (docs/smp-foreground.md): a game runs on core 1, the system
+    // side on core 3; this thread goes where the program belongs and comes
+    // back when it is done with it. Nothing unless built with USE_FG_CORE3.
+    uint32_t fg_home = spin_fg_core;
+    smp_fg_hop(p->slot == SLOT_GAME ? 1 : 3);
     p->ret = &here;
     cur = p;
     p->state = PROG_RUNNING;
     p->persisted = 0;                                // it moves on from any snapshot
     if (!strcmp(p->id, "org.pinstant.ruffle")) st_log("ruffle loader: watch_enter");
     watch_enter(p);                                  // the app watcher (watch.c): a hang comes back as PROG_HUNG
-    const struct ctx *go = &p->ctx;
+    const struct ctx *go = liverun_to_front(p);      // agent D: &p->ctx, or where a game under the dashboard was stopped
     for (;;) {
         if (!strcmp(p->id, "org.pinstant.ruffle")) st_log("ruffle loader: ctx_switch");
         ctx_switch(&here, go);
@@ -445,30 +483,49 @@ int loader_run_prog(struct prog *p)
         p->state = PROG_EXITED;
         break;
     }
+    int duo = duo_is(p);
+    if (duo) fg_enter();                             // Duo: copy 2 runs on meanwhile (prog_exit gave the lock up)
     if (p->state != PROG_PARKED) appthreads_stop(p);
     watch_leave(p);
+    if (duo) {                                       // a Duo pair: copy 2 goes too, before core 3 is needed again
+        (void)fg_wait_begin();                       // all of it, however deep this came back
+        duo_primary_done(p);
+        duo_split_slot = 0;
+    }
     p->ret = prev_ret;
     cur = prev;
+    smp_fg_hop(fg_home);
     if (p->state == PROG_PARKED) return LOADER_PARKED;   // agent D: nothing of it goes; loader_guest_continue
     if (p->slot == SLOT_SHELL) scrsave_shell_gone();    // agent D: a screensaver parked under it goes too
     vinput_owner_gone(p);                            // agent F: its virtual devices let go (exit, crash, close, suspend)
     if (p->state != PROG_SUSPENDED) pointer_owner_gone(p);   // agent F: its OS pointer goes
+    if (p->state != PROG_SUSPENDED && osk_ov_owner_gone) osk_ov_owner_gone(p);   // its on-screen keyboard goes
     if (p->state == PROG_SUSPENDED) {
         // agent D: keep its last picture (the dashboard's morph, the still
         // beside the snapshot) while its planes are still the main planes
+        uint64_t ts0 = st_ms();
         if (p->slot == SLOT_GAME) liveview_capture(suspend_key(p), abi_display_owned(p));
+        uint64_t ts1 = st_ms();
         // to the card as well (docs/suspend-design.md), while its last frame
         // is still on screen under the progress panel
         int write_failed = 0;
         if (p->slot == SLOT_GAME && p->susp_mode != PIN_SUSPEND_NONE && !p->susp_ram && (write_failed = suspend_persist(p)) != 0)
             st_log("loader: %s stays suspended in RAM only", p->id);
         p->susp_ram = 0;
+        uint64_t ts2 = st_ms();
         abi_display_save_and_release(p);
+        if (p->slot == SLOT_GAME)                    // agent D: what the way back to the dashboard costs
+            st_log("loader: put away: still %llu card %llu copy %llu ms", (unsigned long long)(ts1 - ts0),
+                   (unsigned long long)(ts2 - ts1), (unsigned long long)(st_ms() - ts2));
         safestop_game_frozen(p, write_failed);       // a stop waiting for this game goes on (or asks, if the write failed)
         return LOADER_SUSPENDED;
     }
     int code = p->exit_code;
-    if (p->slot >= SLOT_SAVER) guest_hide(p);      // agent F: the window goes before the teardown
+    // a clean quit (it returned, or saved and went after Home > Quit): a
+    // picture of it for its card when it has no art (artcache.h), taken while
+    // its planes are still the main planes. Not after a crash, kill or Close.
+    if (p->slot == SLOT_GAME && code >= 0 && !p->kill_req) artcache_game_quit(suspend_key(p), abi_display_owned(p));
+    if (p->slot >= SLOT_SAVER && p->slot != SLOT_DUO) guest_hide(p);      // agent F: the window goes before the teardown
     if (p->slot == SLOT_GAME) suspend_delete(suspend_key(p));   // ended: its snapshot is stale
     abi_teardown(p);
     p->state = PROG_FREE;
@@ -476,9 +533,59 @@ int loader_run_prog(struct prog *p)
     return code;
 }
 
+// Duo copy 2 (duo.c): run p on the calling thread (core 3's Duo thread) until
+// it exits. No hop, no watcher, no suspend: copy 1's thread owns those.
+int loader_run_secondary(struct prog *p)
+{
+    struct ctx here;
+    p->ret = &here;
+    p->state = PROG_RUNNING;
+    ctx_switch(&here, &p->ctx);
+    if (p->state == PROG_SUSPENDED) p->state = PROG_EXITED;   // (never asked to)
+    return p->exit_code;
+}
+
 // Shell from an explicit folder (system drive, 3a; agent E): set by
 // loader_shell_session_dir, used instead of the card registry.
 static struct { const char *dir, *save, *entry; uint64_t perms; } sys_shell;
+
+// appident.h: is this org.pinstant.* program really ours? From the system
+// drive, installed from the default store (its origin record), or developer mode.
+static int first_party_of(const char *id, const char *game_dir)
+{
+    if (!appident_reserved(id)) return 0;
+    int on_sys = game_dir[0] == '1' && game_dir[1] == ':';
+    char url[160] = "";
+    if (!on_sys && strlen(id) < 100) {
+        char op[160];
+        size_t n = 0;
+        snprintf(op, sizeof op, PIN_GAMES "/%s.origin.json", id);
+        char *js = st_read_file(op, 4096, &n);
+        if (js) {
+            json_tok_t t[16];
+            int nt = json_parse(js, n, t, 16);
+            if (nt > 0 && t[0].type == JSON_OBJ) json_get_str(js, t, nt, 0, "url", url, sizeof url);
+            free(js);
+        }
+    }
+    return appident_first_party(id, on_sys, url, remote_enabled());
+}
+
+// The answer for a running program, cached per slot (not in struct prog: its
+// size is part of every suspend snapshot, and a new field would orphan the
+// games players have suspended).
+static struct { char id[72]; int v, known; } fp_cache[SLOT_COUNT];
+int loader_first_party(const struct prog *p)
+{
+    __typeof__(fp_cache[0]) *c = fp_cache;
+    if (!p || p->slot < 0 || p->slot >= SLOT_COUNT) return 0;
+    if (!c[p->slot].known || strcmp(c[p->slot].id, p->id)) {
+        snprintf(c[p->slot].id, sizeof c[p->slot].id, "%s", p->id);
+        c[p->slot].v = first_party_of(p->id, p->game_dir);
+        c[p->slot].known = 1;
+    }
+    return c[p->slot].v;
+}
 
 static int start(int slot, const char *id, const char *game_dir, const char *save_dir,
                  const char *entry, char *err, size_t es,
@@ -488,8 +595,9 @@ static int start(int slot, const char *id, const char *game_dir, const char *sav
     if (p->state != PROG_FREE) return fail(err, es, -6, "slot busy (a suspended game must be quit first)");
     memset(p, 0, sizeof *p);
     p->slot = slot;
-    p->base = slot_mem[slot].base;
-    p->size = slot_mem[slot].size;
+    p->base = slot >= SLOT_BG0 ? bg_mem[slot - SLOT_BG0].base : slot_mem[slot].base;
+    p->size = slot >= SLOT_BG0 ? bg_mem[slot - SLOT_BG0].size : slot_mem[slot].size;
+    if (slot == SLOT_GAME && duo_split_slot) p->size = DUO_GAME_SIZE;
     snprintf(p->id, sizeof p->id, "%s", id);
     snprintf(p->game_dir, sizeof p->game_dir, "%s", game_dir);
     snprintf(p->save_dir, sizeof p->save_dir, "%s", save_dir);
@@ -499,6 +607,12 @@ static int start(int slot, const char *id, const char *game_dir, const char *sav
         int m = manifest_suspend_mode(id);
         if (er && er->game_id) { int gm = manifest_suspend_mode(er->game_id); if (gm == PIN_SUSPEND_NONE) m = gm; }
         p->susp_mode = m;
+    }
+    fp_cache[slot].known = 0;                        // a new start: look again (installed anew, dev mode changed)
+    if (appident_refuse(id, slot == SLOT_SHELL, loader_first_party(p))) {   // (also warms the cache: no card reads in a background tick)
+        st_log("loader: %s refused: org.pinstant.* ids are for Pinstant's own packages (sideloaded or from another store)", id);
+        memset(p, 0, sizeof *p);
+        return fail(err, es, -7, "reserved app id: not a Pinstant package");
     }
     char path[200];
     snprintf(path, sizeof path, "%s/%s", er ? er->engine_dir : game_dir, entry);
@@ -579,8 +693,9 @@ static int start(int slot, const char *id, const char *game_dir, const char *sav
     }
     // privileged permissions: shells get what they ask for; apps (rc7) only
     // "net"; games and engines none.
-    p->perms = p->app_type == PIN_APP_SHELL ? perms : p->app_type == PIN_APP_APP ? (perms & PIN_PERM_NET) : 0;
-    if (slot >= SLOT_SAVER) p->perms = perms & PIN_PERM_NET;   // screensavers, modal apps, microapps: the network, nothing else
+    p->perms = p->app_type == PIN_APP_SHELL ? perms : p->app_type == PIN_APP_APP ? (perms & (PIN_PERM_NET | PIN_PERM_MULTIPLAYER)) :
+               p->app_type == PIN_APP_GAME ? (perms & PIN_PERM_MULTIPLAYER) : 0;   // games: "multiplayer" only (store-reviewed)
+    if (slot >= SLOT_SAVER && slot != SLOT_DUO) p->perms = perms & PIN_PERM_NET;   // screensavers, modal apps, microapps: the network, nothing else
     p->boot.app_type = (uint32_t)p->app_type;
     p->boot.permissions = p->perms;
     p->boot.launch_reason = launch_reason;
@@ -607,6 +722,7 @@ static int start(int slot, const char *id, const char *game_dir, const char *sav
 }
 
 const struct loader_engine_req *engine_req;
+static int launch_pair;
 
 int loader_run(const char *id, const char *game_dir, const char *save_dir,
                const char *entry, int abi_major, char *err, size_t errsz)
@@ -615,10 +731,16 @@ int loader_run(const char *id, const char *game_dir, const char *save_dir,
     struct prog *g = &progs[SLOT_GAME];
     const struct loader_engine_req *er = engine_req;
     const char *key = er ? er->game_id : id;
+    int duo = launch_pair;
+    launch_pair = 0;
+    if (duo && ((er && !er->duo) || g->state == PROG_SUSPENDED || suspend_exists(key))) {
+        engine_req = 0; launch_args = 0;
+        return fail(err, errsz, -6, "Duo needs a fresh game with two-player support");
+    }
     if (g->state == PROG_SUSPENDED) {
         if (!strcmp(suspend_key(g), key)) {          // the same game: it continues
             engine_req = 0; launch_args = 0;
-            launch_cover_resume(g,key);              // agent D: its last frame, not the artwork
+            if (!liverun_is(g)) launch_cover_resume(g,key);   // agent D: its last frame, not the artwork (a running one shows itself)
             return loader_run_prog(g);
         }
         if (!g->persisted) return fail(err, errsz, -6, "quit the suspended game first");
@@ -629,7 +751,14 @@ int loader_run(const char *id, const char *game_dir, const char *save_dir,
     if (suspend_exists(key)) {                       // suspended to the card: restore it
         char rerr[96];
         engine_req = 0;
-        if (suspend_restore(g, key, rerr, sizeof rerr) == 0) {
+        int rr = suspend_restore(g, key, rerr, sizeof rerr);
+        // agent D: a parked (resident) shell's GPU buffers may sit where the game's
+        // must go back. Unload it and try once more; it is started afresh after.
+        if (rr == SUSPEND_E_GPU_IN_USE && loader_shell_evict()) {
+            st_log("loader: resuming %s: the parked shell was unloaded for its GPU memory", key);
+            rr = suspend_restore(g, key, rerr, sizeof rerr);
+        }
+        if (rr == 0) {
             launch_args = 0;
             return loader_run_prog(g);
         }
@@ -637,10 +766,50 @@ int loader_run(const char *id, const char *game_dir, const char *save_dir,
         suspend_delete(key);
         engine_req = er;
     }
-    int r = start(SLOT_GAME, id, game_dir, save_dir, entry, err, errsz, launch_args, PIN_LAUNCH_NORMAL, 0, 0);
+    const char *args = launch_args;
+    if (duo) {
+        duo_split_slot = 1;
+        duo_prepare(duo - 1);
+    }
+    int r = start(SLOT_GAME, id, game_dir, save_dir, entry, err, errsz, args, PIN_LAUNCH_NORMAL, 0, 0);
+    if (r) { launch_args = 0; duo_split_slot = 0; if (duo) duo_abort(); launch_cover_abort(g); return r; }
+    if (duo) {
+        // Copy 2: its own save folder beside copy 1's ("<id>~p2"; '~' is never in an app id)
+        static char sdir2[192];
+        snprintf(sdir2, sizeof sdir2, "%s~p2", save_dir);
+        st_mkdir_p(sdir2);
+        // start consumes engine_req. Give copy 2 the same read-only game
+        // content and executable but separate game and engine saves.
+        struct loader_engine_req second;
+        char esdir2[192];
+        if (er) {
+            second = *er;
+            snprintf(esdir2, sizeof esdir2, "%s~p2", er->engine_save_dir);
+            second.engine_save_dir = esdir2;
+            engine_req = &second;
+        }
+        int r2 = start(SLOT_DUO, id, game_dir, sdir2, entry, err, errsz, args, PIN_LAUNCH_NORMAL, 0, 0);
+        engine_req = 0;
+        if (r2) {
+            duo_abort();
+            duo_split_slot = 0;
+            launch_args = 0;
+            abi_teardown(g);
+            g->state = PROG_FREE;
+            launch_cover_abort(g);
+            return r2;
+        }
+        duo_begin(g, &progs[SLOT_DUO], DUO_SPLIT_SIDE);
+    }
     launch_args = 0;
-    if (r) { launch_cover_abort(g); return r; }
     return loader_run_prog(&progs[SLOT_GAME]);
+}
+
+// The panic log (kernel.c exc_handler): whose ABI calls were running.
+const char *loader_cur_describe(int *slot)
+{
+    *slot = cur ? cur->slot : -1;
+    return cur ? cur->id : 0;
 }
 
 // The suspended game: the one frozen in RAM, else the newest on the card.
@@ -720,7 +889,10 @@ int loader_suspend_to_card(void)
 int loader_resume(void)
 {
     struct prog *p = &progs[SLOT_GAME];
-    if (p->state == PROG_SUSPENDED) { launch_cover_resume(p, suspend_key(p)); return loader_run_prog(p); }   // agent D
+    if (p->state == PROG_SUSPENDED) {                // agent D: its last frame until its first new one; a running one shows itself
+        if (!liverun_is(p)) launch_cover_resume(p, suspend_key(p));
+        return loader_run_prog(p);
+    }
     const char *key = suspend_latest();              // from the card (games_launch restores it)
     if (!key) return -1;
     char k[72];
@@ -733,6 +905,7 @@ void loader_kill_suspended(void)
     struct prog *p = &progs[SLOT_GAME];
     if (p->state != PROG_SUSPENDED) return;
     st_log("loader: killing suspended %s", p->id);
+    liverun_drop(p);                                 // agent D: it may have been running under the dashboard
     abi_teardown(p);                                 // never runs again
     p->state = PROG_FREE;
 }
@@ -742,7 +915,7 @@ void loader_kill_suspended(void)
 // records the request and ends the shell; the session loop runs the app in
 // the game slot and starts the shell again with the result. One program in
 // memory at a time, except a suspended game (game slot) under the shell.
-static struct { int pending; char id[72]; char args[128]; int resume; } req;
+static struct { int pending; char id[72]; char args[128]; int resume, pair; } req;
 const char *launch_args;
 
 int loader_request_pending(void) { return req.pending; }
@@ -751,8 +924,15 @@ int loader_request_launch(const char *id, const char *args)
     if (req.pending) return -1;
     snprintf(req.id, sizeof req.id, "%s", id);
     snprintf(req.args, sizeof req.args, "%s", args ? args : "");
+    req.pair = 0;
     req.resume = 0;
     req.pending = 1;
+    return 0;
+}
+int loader_request_pair(const char *id, int mode)
+{
+    if ((mode != 1 && mode != 2) || loader_request_launch(id, 0)) return -1;
+    req.pair = mode;
     return 0;
 }
 int loader_request_resume(void)
@@ -761,6 +941,48 @@ int loader_request_resume(void)
     req.resume = 1;
     req.pending = 1;
     return 0;
+}
+
+// ---- the resident shell (agent D, docs/live-run.md) ----------------------
+// A shell that asked to stay (app_launch(NULL, "", PIN_LAUNCH_F_STAY)) is not
+// unloaded when it launches or resumes a game. Its launch call parks it
+// (prog_park, as a screensaver steps aside); loader_shell_session runs the
+// game and then continues the shell, whose call returns 1 with the boot
+// block saying how the game ended. Parked it runs nothing: no timers, no
+// ticks, no interrupts are its own. It keeps its memory and GPU buffers, so
+// it can be evicted (loader_shell_evict) and is then loaded afresh as before.
+static struct prog *stay_shell;
+int loader_shell_stay(struct prog *p, int on)
+{
+    if (!p || p->slot != SLOT_SHELL) return PIN_E_ACCES;
+    stay_shell = on ? p : 0;
+    liverun_allow(on);                               // "Keep games running in the background": the same choice
+    st_log("loader: %s %s loaded behind what it launches", p->id, on ? "stays" : "no longer stays");
+    return 0;
+}
+int loader_shell_stays(const struct prog *p) { return p && stay_shell == p && p->state == PROG_RUNNING; }
+int loader_shell_parked(void) { return progs[SLOT_SHELL].state == PROG_PARKED && stay_shell == &progs[SLOT_SHELL]; }
+// From the shell's launch/resume call, once the request is accepted.
+int loader_shell_park(struct prog *p)
+{
+    pointer_owner_gone(p);                           // its OS pointer does not stay over the game
+    if (osk_ov_owner_gone) osk_ov_owner_gone(p);     // nor its on-screen keyboard
+    abi_display_park(p);                             // the picture stays until the game shows its own
+    prog_park(p);                                    // -> loader_shell_session; back here when the game is done
+    return 1;                                        // its next commit takes the display again
+}
+// Memory is needed, or the shell must be replaced: drop the parked shell.
+// The session then starts it afresh. 1 = there was one.
+int loader_shell_evict(void)
+{
+    struct prog *s = &progs[SLOT_SHELL];
+    if (s->state != PROG_PARKED) return 0;
+    st_log("loader: the parked %s is unloaded", s->id);
+    abi_display_unpark(s);                           // still on screen: copied first
+    abi_teardown(s);
+    s->state = PROG_FREE;
+    stay_shell = 0;
+    return 1;
 }
 
 int loader_shell_session(const char *shell_id, char *err, size_t es)
@@ -785,10 +1007,22 @@ int loader_shell_session(const char *shell_id, char *err, size_t es)
         if (gi < 0) return fail(err, es, -1, "shell not installed");
         games_internal(gi, 0, &entry, 0, 0);
         }
-        int r = start(SLOT_SHELL, shell_id, gdir, sdir, entry, err, es, 0, reason, last_exit, last_app);
-        if (r) return r;
+        struct prog *sh = &progs[SLOT_SHELL];
+        if (loader_shell_parked() && !strcmp(sh->id, shell_id)) {
+            // agent D: the resident shell goes on where its launch call left it
+            sh->boot.launch_reason = reason;
+            sh->boot.last_exit_code = last_exit;
+            snprintf(sh->last_app, sizeof sh->last_app, "%s", last_app);
+            sh->boot.last_app_id = last_app[0] ? sh->last_app : 0;
+        } else {
+            loader_shell_evict();                    // a parked one that is not wanted any more
+            int r = start(SLOT_SHELL, shell_id, gdir, sdir, entry, err, es, 0, reason, last_exit, last_app);
+            if (r) return r;
+            stay_shell = 0;                          // a new program: it asks again
+        }
         req.pending = 0;
-        int code = loader_run_prog(&progs[SLOT_SHELL]);
+        int code = loader_run_prog(sh);
+        if (code == LOADER_PARKED && !req.pending) { loader_shell_evict(); code = -9; }   // parked without a request: never leave it so
         if (!req.pending) {                          // the shell itself ended
             if (code >= 0) return code;
             if (code == LOADER_HUNG) {                   // closed by the app watcher: start it again quietly
@@ -820,7 +1054,10 @@ int loader_shell_session(const char *shell_id, char *err, size_t es)
         } else {
             snprintf(last_app, sizeof last_app, "%s", req.id);
             launch_args = req.args;
+            launch_pair = req.pair;
             rc = games_launch(req.id);
+            launch_pair = 0;
+            launch_args = 0;
         }
         last_exit = rc;
         reason = rc == LOADER_SUSPENDED ? PIN_LAUNCH_APP_SUSPENDED
@@ -838,7 +1075,7 @@ int loader_run_guest(int slot, const char *id, const char *dir, const char *save
                      const char *args, uint32_t reason, const unsigned char hid[8], struct prog **out,
                      char *err, size_t es)
 {
-    if (slot < SLOT_SAVER || slot >= SLOT_BG0) return fail(err, es, -6, "not a guest slot");
+    if (slot < SLOT_SAVER || slot >= SLOT_DUO) return fail(err, es, -6, "not a guest slot");
     struct prog *p = &progs[slot];
     *out = 0;
     int r = start(slot, id, dir, save_dir, entry, err, es, args, reason, 0, 0);
@@ -860,12 +1097,15 @@ int loader_guest_continue(struct prog *p)
     return code;
 }
 
-int loader_start_bg(int slot, const char *id, const char *dir, const char *save_dir, const char *entry,
+int loader_start_bg(int slot, uint64_t base, uint64_t size, const char *id, const char *dir, const char *save_dir, const char *entry,
                     uint32_t reason, const void *(*get_abi)(uint32_t, uint32_t), struct prog **out,
                     char *err, size_t es)
 {
     *out = 0;
     if (slot < SLOT_BG0 || slot >= SLOT_COUNT) return fail(err, es, -6, "not a background slot");
+    if (!base || !size) return fail(err, es, -3, "no memory");
+    bg_mem[slot - SLOT_BG0].base = base;
+    bg_mem[slot - SLOT_BG0].size = size;
     int r = start(slot, id, dir, save_dir, entry, err, es, 0, reason, 0, 0);
     if (r) return r;
     progs[slot].boot.get_abi = (const struct pin_abi *(*)(uint32_t, uint32_t))get_abi;
@@ -893,6 +1133,7 @@ int loader_quit_suspended(uint32_t grace_ms)
         suspend_delete(key);
         return 0;
     }
+    if (liverun_is(g)) return liverun_quit(g, grace_ms);   // agent D: under the dashboard: it quits where it is, never in front
     abi_event_push(g, PIN_EV_QUIT_REQUEST, 0, (int)grace_ms);
     g->quit_deadline = st_ms() + (grace_ms ? grace_ms : 5000);
     int code = loader_run_prog(g);
@@ -904,7 +1145,8 @@ int loader_quit_suspended(uint32_t grace_ms)
 // The system overlay is the mini-dash (sysui.c, own HVS plane). It decides
 // when it is open (Home, Resume, B, Quit all close it), so the pause points
 // follow sysui_active() and the program hears about it via sysui_on_change.
-int loader_overlay_active(void) { return sysui_active() && !guest_micro_running(); }   // a microapp gets the input
+// A microapp gets the input, unless it is parked in its mini-dash tab (docs/minidash-tabs.md)
+int loader_overlay_active(void) { return sysui_active() && (!guest_micro_running() || guest_tab_parked() || guest_panel_pending()); }
 void loader_overlay_toggle(void) { if (!scrsave_wake_home() && !guest_home() && !toast_home()) sysui_overlay_toggle(); }   // Home: wake a screensaver, close a modal/microapp, follow a toast's link, else the mini-dash
 
 // sysui.c's weak hooks: what is running, and open/close edges.
@@ -918,16 +1160,35 @@ const char *sysui_program_title(void)
 unsigned sysui_program_caps(void)
 {
     if (!cur || cur->slot != SLOT_GAME) return 0;                    // shells can't be quit from here
-    // CAN_ENGSET: its engine declares settings (engset.c loads them once per engine)
-    unsigned es = cur->app_type == PIN_APP_ENGINE && engset_load(cur->id, cur->engine_dir) > 0 ? SYSUI_CAN_ENGSET : 0;
-    if (appthreads_owned(cur)) return SYSUI_CAN_QUIT | es;
+    if (duo_active()) return SYSUI_CAN_QUIT | SYSUI_DUO | (duo_stacked() ? SYSUI_DUO_STACKED : 0);
+    // CAN_ENGSET: its engine declares settings, or the game's "dynamic_resolution"
+    // adds the standard ones (engset.c loads them once per engine / game)
+    unsigned es = (cur->app_type == PIN_APP_ENGINE ? engset_load(cur->id, cur->engine_dir)
+                                                   : engset_load_ex(cur->id, cur->game_dir, ENGSET_GAME)) > 0 ? SYSUI_CAN_ENGSET : 0;
+    if (!appthreads_suspendable(cur)) return SYSUI_CAN_QUIT | es | (liverun_can(cur) ? SYSUI_CAN_DASHBOARD : 0);   // it can run on under the dashboard, workers included
     // CAN_SUSPEND: a resume point can be written (the Quit and Shut down screens say what is kept)
     return SYSUI_CAN_QUIT | SYSUI_CAN_DASHBOARD | es | (cur->susp_mode != PIN_SUSPEND_NONE ? SYSUI_CAN_SUSPEND : 0);
+}
+// Focus and suspension are independent. The shell must keep presenting
+// too when its vblank waits are scheduling a minimized game.
+int loader_live_game(const struct prog *p)
+{
+    return duo_is(p) || (p && p->slot == SLOT_GAME && (p->app_type == PIN_APP_GAME || p->app_type == PIN_APP_ENGINE));
+}
+int loader_live_panel(const struct prog *p)
+{
+    return loader_live_game(p) || (p && p->slot == SLOT_SHELL && liverun_game());
 }
 void sysui_on_change(int open)
 {
     dbg_log(open ? "overlay: open" : "overlay: closed");
-    if (cur) abi_event_push(cur, open ? PIN_EV_PAUSED_DRAFT : PIN_EV_RESUMED_DRAFT, 0, 0);
+    if (!cur) return;
+    if (loader_live_panel(cur)) {
+        abi_event_push(cur, PIN_EV_INPUT_FOCUS, 0, !open);
+        if (duo_is(cur) && progs[SLOT_DUO].state == PROG_RUNNING)
+            abi_event_push(&progs[SLOT_DUO], PIN_EV_INPUT_FOCUS, 0, !open);
+    }
+    else abi_event_push(cur, open ? PIN_EV_PAUSED_DRAFT : PIN_EV_RESUMED_DRAFT, 0, 0);
 }
 void loader_request_quit(void)
 {
@@ -937,12 +1198,13 @@ void loader_request_quit(void)
 }
 void loader_request_suspend(void)
 {
-    if (appthreads_owned(cur)) return; // worker snapshots are not supported yet
+    if (duo_active()) return;                        // A pair is not suspended (Home: Resume / Quit)
+    if (!appthreads_suspendable(cur)) return; // workers it does not stop for a suspend (pin_threads_quiesce)
     if (!cur || cur->slot != SLOT_GAME || cur->susp_phase) return;
     // The panel closed just before this and queued RESUMED: take it back, so
     // the program stays paused while it flushes for the suspend.
     int last = (cur->evt - 1 + PROG_EVQ) % PROG_EVQ;
-    if (cur->evt != cur->evh && cur->evq[last].type == PIN_EV_RESUMED_DRAFT) cur->evt = last;
+    if (!loader_live_panel(cur) && cur->evt != cur->evh && cur->evq[last].type == PIN_EV_RESUMED_DRAFT) cur->evt = last;
     cur->suspend_req = 1;
     cur->susp_ram = 0;
 }
@@ -959,17 +1221,28 @@ void loader_request_suspend_ram(void)
 void loader_home_hold(void)
 {
     if (scrsave_wake_home()) return;                 // a hold wakes a screensaver, like a press
-    if (cur && cur->slot == SLOT_GAME && appthreads_owned(cur)) {
-        // agent D: a game with worker threads (every Vulkan game) cannot be
-        // frozen under the dashboard yet, and the suspend request below is
-        // dropped for it. Say so instead of doing nothing: the mini-dash
-        // opens (it offers Quit).
-        st_log("loader: Home held: %s uses worker threads and cannot go to the dashboard while it runs; the mini-dash opens", cur->id);
-        if (!sysui_active()) sysui_overlay_toggle();
+    if (duo_active()) { if (!loader_overlay_active()) loader_overlay_toggle(); return; }   // Duo: the mini-dash, as a press
+    if (cur && cur->slot == SLOT_GAME && !appthreads_suspendable(cur) && !liverun_can(cur)) {
+        // agent D: a game with worker threads that does not stop them for a
+        // suspend (pin_threads_quiesce) cannot be frozen, and the suspend
+        // request below is dropped for it; it keeps running under the
+        // dashboard where the console can (workers included, appthreads.c).
+        // Otherwise say so instead of doing nothing: the mini-dash opens
+        // on its Quit question.
+        st_log("loader: Home held: %s uses worker threads and cannot go to the dashboard while it runs; the mini-dash asks to quit it", cur->id);
+        if (sysui_program_caps() & SYSUI_CAN_QUIT) sysui_overlay_open_quit();   // straight to its Quit question, Cancel first
+        else if (!sysui_active()) sysui_overlay_toggle();
         return;
     }
     if (sysui_active()) sysui_overlay_close();
-    if (cur && cur->slot == SLOT_GAME) { st_log("loader: Home held: %s to the dashboard", cur->id); loader_request_suspend_ram(); return; }
+    if (cur && cur->slot == SLOT_GAME) {
+        st_log("loader: Home held: %s to the dashboard", cur->id);
+        // agent D: it keeps running there (liverun.c); on a console without
+        // the view planes it is frozen as before
+        if (liverun_can(cur)) liverun_request(cur);
+        else loader_request_suspend_ram();
+        return;
+    }
     guest_home();                                    // a modal app / microapp closes; the dashboard stays
 }
 void loader_request_kill(void) { if (cur) cur->kill_req = 1; }
@@ -1001,6 +1274,9 @@ static void applife_fill(const struct prog *p, struct applife_state *s)
 int loader_app_request_quit(struct prog *p, uint32_t flags)
 {
     if (!p || p != cur) return PIN_E_INVAL;
+    if (flags & GUEST_REQUEST_TAB_UNFOCUS) return guest_tab_unfocus(p);   // a tab app at its root: the strip gets the input
+    if (flags & GUEST_REQUEST_TAB_PLAYER) return guest_tab_player(p);
+    if (flags & GUEST_REQUEST_TAB_FULL) return guest_tab_full(p);         // a tab app opens again, full
     struct applife_state s;
     applife_fill(p, &s);
     int r = applife_quit_check(&s);
@@ -1015,7 +1291,7 @@ int loader_app_request_quit(struct prog *p, uint32_t flags)
 int loader_app_request_suspend(struct prog *p, uint32_t flags)
 {
     if (!p || p != cur) return PIN_E_INVAL;
-    if (appthreads_owned(p)) return PIN_E_NOSUSPEND_K;
+    if (!appthreads_suspendable(p)) return PIN_E_NOSUSPEND_K;
     struct applife_state s;
     applife_fill(p, &s);
     s.room = s.kind == APPLIFE_GAME && suspend_room(p) == 0;
@@ -1031,7 +1307,7 @@ static int front_slot(void)
 {
     static const int order[] = { SLOT_SAVER, SLOT_MICRO, SLOT_GAME, SLOT_SHELL };
     for (unsigned i = 0; i < sizeof order / sizeof order[0]; i++)
-        if (progs[order[i]].state == PROG_RUNNING) return order[i];
+        if (progs[order[i]].state == PROG_RUNNING && !liverun_is(&progs[order[i]])) return order[i];   // (a game in its slice under the dashboard is not in front)
     return -1;
 }
 

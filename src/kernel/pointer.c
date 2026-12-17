@@ -457,6 +457,14 @@ int pointer_abi_set_pos(int32_t x, int32_t y)
     return 0;
 }
 
+int pointer_visible_at(int *x, int *y)
+{
+    USB_GUARD;
+    if (!P.on || P.hidden || !P.drawn) return 0;
+    *x = (int)P.x; *y = (int)P.y;
+    return 1;
+}
+
 int pointer_abi_get(struct pin_pointer_state *o)
 {
     USB_GUARD;

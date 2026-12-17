@@ -62,7 +62,7 @@ int hidkeys_decode(const struct hidkeys *k, const uint8_t *rep, size_t len, uint
 
 // ---- the keys held, across every device ------------------------------------
 // The HID paths report each device's keys as they change; anything may read.
-// Safe from any core. Nothing is bound to these except Home (homekey.c).
+// Safe from any core. Bound: Home (homekey.c), volume up / down and mute (volkeys.c).
 void hidkeys_report(uint32_t *dev_down, uint32_t now_down);   // *dev_down: that device's last state (0 at first; pass 0 when it goes away)
 int  hidkeys_down(int key);                                   // held on any device
 uint32_t hidkeys_presses(int key);                            // presses since boot

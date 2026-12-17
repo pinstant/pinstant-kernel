@@ -24,18 +24,19 @@ claims = {
     'write queue': (num((src / 'sysdrive.c').read_text(), r'#define WQ_DATA_ADDR (0x[0-9A-Fa-f]+)'), 0x12800000),
     'sector cache': (num((src / 'sysdrive.c').read_text(), r'#define RC_DATA_ADDR (0x[0-9A-Fa-f]+)'), 0x12C00000),
     'live view (frame and still)': (lv_lo, lv_lo + num(lv, r'#define LIVEVIEW_MEM_BYTES (0x[0-9A-Fa-f]+)')),
-    'pak': (num((src / 'quake_glue.c').read_text(), r'#define QUAKE_PAK_ADDR (0x[0-9A-Fa-f]+)'),) * 2,
     'persistent log': (num((src / 'klog.c').read_text(), r'#define KLOG_PERSIST_ADDR (0x[0-9A-Fa-f]+)'),) * 2,
     'second GPU arena': (num(pool, r'#define V3D_POOL2_BASE\s+(0x[0-9A-Fa-f]+)'),) * 2,
     'firmware device tree': (0x2E000000, 0x30000000),
 }
-claims['pak'] = (claims['pak'][0], claims['pak'][0] + (64 << 20))
 claims['persistent log'] = (claims['persistent log'][0], claims['persistent log'][0] + (2 << 20))
 claims['second GPU arena'] = (claims['second GPU arena'][0], claims['second GPU arena'][0] + (num(pool, r'#define V3D_POOL2_MB\s+(\d+)') << 20))
 loader = (src / 'loader.c').read_text()
-slots = re.findall(r'\{ (0x[0-9A-F]+)ULL, (0x[0-9A-F]+)ULL \}', loader[loader.index('slot_mem[SLOT_COUNT]'):])
-assert len(slots) == 6
+slots = re.findall(r'\{ (0x[0-9A-F]+)ULL, (0x[0-9A-F]+)ULL \}', loader[loader.index('slot_mem[SLOT_BG0]'):loader.index('bg_mem[')])
+assert len(slots) == 4
 for n, (b, s) in enumerate(slots): claims['slot %d' % n] = (int(b, 0), int(b, 0) + int(s, 0))
+bgh = (src / 'bgsched.h').read_text()   # background programs: the pool, up to its cap
+claims['background pool (low)'] = (num(bgh, r'#define BGPOOL_LO_BASE\s+(0x[0-9A-Fa-f]+)'), num(bgh, r'#define BGPOOL_LO_END\s+(0x[0-9A-Fa-f]+)'))
+claims['background pool (high)'] = (num(bgh, r'#define BGPOOL_HI_BASE\s+(0x[0-9A-Fa-f]+)'), num(bgh, r'#define BGPOOL_HI_CAP\s+(0x[0-9A-Fa-f]+)'))
 for name, (a, b) in claims.items():
     assert b <= lo or a >= hi, 'the mini-dash panel range overlaps ' + name
 # both buffers fit (also a _Static_assert in sysui.c)
@@ -48,7 +49,7 @@ assert 'panel_mem' not in console and 'static uint32_t' not in console
 # memory that boot does not clear: cleared before the first use, and again at close
 assert 'static void panel_ready(void) { if (!panel_cleared) panel_clear(); }' in ui
 body = ui[ui.index('const uint32_t *sysui_panel('):ui.index('// ---- kernel glue')]
-assert body.index('panel_ready();') < body.index('panel_at(panel_front ^ 1)') < body.index('return panel;')
+assert body.index('panel_ready();') < body.index('panel_at(panel_front ^ 1)') < body.index('return panel_shown ? panel_shown : panel;')
 assert 'void sysui_close(void) { su_text_abort(); panel_clear();' in ui
 # the HVS reads DRAM, not the cache
 glue = ui[ui.index('// ---- kernel glue'):]

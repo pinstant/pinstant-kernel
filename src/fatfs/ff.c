@@ -1699,7 +1699,13 @@ static FRESULT dir_clear (	/* Returns FR_OK or FR_DISK_ERR */
 	} else
 #endif
 	{
-		ibuf = fs->win; szb = 1;	/* Use window buffer (many single-sector writes may take a time) */
+		/* Pinstant (sd-stall): a static zero block, so a new directory's
+		   cluster (64 sectors on the console's cards) is a few multi-sector
+		   writes, not 64 single-sector ones (~2 ms each on an SD card, all
+		   with the card lock held). Never written: stays zero. */
+		static BYTE dir_zero[32 * 512];
+		ibuf = dir_zero; szb = fs->csize < 32 ? fs->csize : 32;
+		if (SS(fs) != 512) { ibuf = fs->win; szb = 1; }
 		for (n = 0; n < fs->csize && disk_write(fs->pdrv, ibuf, sect + n, szb) == RES_OK; n += szb) ;	/* Fill the cluster with 0 */
 	}
 	return (n == fs->csize) ? FR_OK : FR_DISK_ERR;

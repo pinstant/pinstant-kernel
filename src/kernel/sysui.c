@@ -3,14 +3,19 @@
 // the kernel glue to the HVS plane and the loader. GPL-2.0-or-later. Agent G.
 #include <string.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include "sysui_int.h"
+#include "sysui_glass.h"
+#include "mdg.h"
 #include "kbd.h"
 #include "inputdev.h"
 #include "guest.h"
+#include "social.h"
 #include "context_tab.h"
 #include "engset.h"
 #ifndef HOST
 #include "dbg.h"
+#include "duo.h"
 #endif
 
 // ---- panel buffer ---------------------------------------------------------
@@ -45,6 +50,7 @@ static void panel_clear(void) { memset(panel_at(0), 0, PANEL_BYTES); memset(pane
 static void panel_ready(void) { if (!panel_cleared) panel_clear(); }
 #define panel (panel_at(panel_front))
 static int ph = 1080;                        // panel height = screen height
+static const uint32_t *panel_shown;          // what the plane shows: a CPU buffer or a GPU frame (mdg.h)
 
 // ---- state ----------------------------------------------------------------
 #define DEPTH 6
@@ -55,6 +61,48 @@ static unsigned last_sig;
 static int last_hint_style = -1;
 static long last_anim, now;
 static void sys_refresh(int force);           // Home page status (below)
+
+// ---- glass (Settings > Theme > Glass; sysui_glass.c) ------------------------
+// The panel owns a filtered backdrop. A live producer refreshes it at
+// commit time. Static panels reuse the previous pixels until they change.
+static int glass_strength;                   // the theme's Glass blur at open, 0..100 (0 = off / Simple)
+static uint32_t *glass_px;                   // SU_PW x glass_h, malloc'd
+static int glass_h;
+static uint32_t *glass_spare;
+static uint32_t *glass_lo;                   // the same, small (before the scale-up): the GPU scales it
+static int glass_gpu, glass_changed, panel_retained;
+#ifndef HOST
+static struct sg_pacer glass_pacer;
+static int surface_updated;
+static unsigned glass_keep;
+static unsigned glass_updates, glass_hits, glass_replays;
+#endif
+static int glass_lw, glass_lh, glass_cx, glass_cw;
+int sysui_glass_strength(void) { return open_ ? glass_strength : 0; }
+void sysui_glass_take_small(uint32_t *lo, int lw, int lh, int cx, int cw)
+{
+    free(glass_lo);
+    glass_lo = lo; glass_lw = lw; glass_lh = lh; glass_cx = cx; glass_cw = cw;
+    dirty = 1;
+}
+void sysui_glass_take(uint32_t *px, int h)
+{
+    free(glass_px);
+    glass_px = px; glass_h = px ? h : 0;
+    dirty = 1;
+}
+static void glass_drop(void)
+{
+    glass_gpu = glass_changed = panel_retained = 0;
+#ifndef HOST
+    glass_pacer = (struct sg_pacer){0};
+    surface_updated = 0;
+#endif
+    free(glass_spare); glass_spare = 0;
+    free(glass_px); glass_px = 0; glass_h = 0;
+    free(glass_lo); glass_lo = 0;
+}
+
 static unsigned held;                        // repeat state
 static long next_rep;
 static unsigned char prev_hid[8];
@@ -106,7 +154,13 @@ void su_pop(void)
 }
 
 static void home_tab_on_open(void);
+static void mtab_auto(void);
+static char mtab_attempt[65];    // one automatic launch per visible selection, even after a failed start
+static int tab_bar_focus;
+static int mtab_focus_down;
+static int mtab_focus;           // input belongs to the body, not the strip
 static void home_tab_direct(int page);
+static int open_root;                        // sysui_open_root: the page alone on the stack
 void sysui_open(int page, const char *title, unsigned caps)
 {
     su_text_abort();
@@ -120,17 +174,43 @@ void sysui_open(int page, const char *title, unsigned caps)
     title_[n] = 0;
     held = ~0u;                              // ignore keys still down from the opening press
     first_hid = 1;
+    int reopen = open_;                      // already open (a page jump: pinctl ui overlay.*, a toast's route)
     open_ = 1;
     {                                        // the dashboard's theme (Settings > Theme)
         struct guest_theme th;
-        su_pal_from_theme(sysui_theme_info(&th) == 0 ? &th : 0);
+#ifdef HOST
+        int ok = sysui_theme_info(&th) == 0;
+#else
+        th.size = sizeof th;
+        int ok = guest_abi_theme_get(&th) == 0;
+#endif
+        su_pal_from_theme(ok ? &th : 0);
+        // Glass: as the dashboard's default when there is no theme file (on, its most blur; dim 75%)
+        glass_strength = !ok ? GUEST_THEME_GLASS_BLUR_DEFAULT : th.flags & GUEST_THEME_GLASS ? (int)th.glass_blur : 0;
+#ifndef HOST
+        glass_strength = ok ? guest_blur_pct(&th) : 100;
+        glass_keep = sg_keep(su_pal.light, ok ? (int)th.glass_dim : GUEST_THEME_GLASS_DIM_DEFAULT);
+#endif
+        sg_set_dim(ok ? (int)th.glass_dim : GUEST_THEME_GLASS_DIM_DEFAULT);
+        // (the glue builds a new opening's glass; a page jump keeps this one: the glue's
+        // "was open" skips the capture, which left the panel plain, 2026-12-13 on the Pi)
+        if (!reopen) glass_drop();
     }
     sys_refresh(1);
     su_media_refresh(now, 1);
+    mtab_attempt[0] = 0; mtab_focus = 0; tab_bar_focus = 0;
     home_tab_on_open();
+    if (open_root && page == SYSUI_PAGE_WIFI) { su_push(&su_page_wifi); return; }   // Back closes: to the program
     su_push(&su_page_home);
     if (page == SYSUI_PAGE_WIFI) su_push(&su_page_wifi);
     else home_tab_direct(page);
+}
+
+void sysui_open_root(int page, const char *title, unsigned caps)
+{
+    open_root = 1;
+    sysui_open(page, title, caps);
+    open_root = 0;
 }
 
 static unsigned nav_from_keys(unsigned keys);
@@ -141,8 +221,18 @@ void sysui_open_unpressed(int page, const char *title, unsigned caps, unsigned k
     next_rep = (long)(~0UL >> 1);                     // a direction held since before does not repeat
 }
 
-void sysui_close(void) { su_text_abort(); panel_clear(); inputdev_clear_taps(); open_ = 0; depth = 0; }
+void sysui_close(void) { su_text_abort(); panel_clear(); panel_shown = 0; inputdev_clear_taps(); glass_drop(); open_ = 0; depth = 0; }
 int  sysui_active(void) { return open_; }
+
+void sysui_visualiser_return(long t)
+{
+    inputdev_clear_taps();
+    held = ~0u;                         // consume wake and repeats through release
+    first_hid = dirty = 1;
+    now = t;
+    su_media_refresh(t, 1);
+    open_ = 1;
+}
 int  sysui_engset_open(void) { return open_ && depth > 0 && stack[depth - 1] == &su_page_engset; }
 
 // ---- input ------------------------------------------------------------------
@@ -236,7 +326,7 @@ int sysui_frame(long t, unsigned keys, const unsigned char *hid)
         ch = typed_char(hid);
         keys &= ~typing_keys(hid);           // W/A/S/D/E/Space type, they don't navigate
     }
-    if (p == &su_page_home && hid) {         // keyboards: Q / E switch tabs here (E is Use elsewhere)
+    if (hid && (p == &su_page_home || p == &su_page_country)) {  // Q/E switch tabs or page the country list
         if (hid_has(hid, 0x14)) keys |= K_TAB_PREV;
         if (hid_has(hid, 0x0C)) keys |= K_NORTH;   // I, the dashboard's key for the north button
         if (hid_has(hid, 0x08) && !hid_has(hid, 0x28) && !hid_has(hid, 0x58)) { keys &= ~(unsigned)K_USE; keys |= K_TAB_NEXT; }
@@ -246,8 +336,16 @@ int sysui_frame(long t, unsigned keys, const unsigned char *hid)
     if (hid) memcpy(prev_hid, hid, 8);
     if (nav || ch) p->input(nav, ch);
 
+    if (!pending_act && depth == 1 && stack[0] == &su_page_home) mtab_auto();
     if (pending_act) {
         int a = pending_act;
+        if (a == SYSUI_ACT_VISUALISER) {
+            // Leave the page stack, tab and player focus intact. The nested
+            // saver owns input until it returns, including shader changes.
+            pending_act = 0;
+            open_ = 0;
+            return a;
+        }
         if (a == SYSUI_ACT_MICRO) {
             pending_act = 0;
             held = ~0u;                     // a nested guest restores the launch HID report
@@ -260,7 +358,7 @@ int sysui_frame(long t, unsigned keys, const unsigned char *hid)
     if (p == &su_page_home) { sys_refresh(0); if (su_media_refresh(t, 0)) dirty = 1; }
     unsigned sg = p->sig ? p->sig() : 0;
     if (sg != last_sig) { last_sig = sg; dirty = 1; }
-    int hs = sysui_input_pad() ? 1 + sysui_pad_style() : 0;   // the hints follow the input used last
+    int hs = sysui_input_pad() ? 1 + sysui_pad_style() + 8 * (sysui_pad_swapped && sysui_pad_swapped()) : 0;   // the hints follow the input used last
     if (hs != last_hint_style) { last_hint_style = hs; dirty = 1; }
     if (p->animating && p->animating() && t - last_anim >= 100) { last_anim = t; dirty = 1; }
     return SYSUI_ACT_NONE;
@@ -292,10 +390,55 @@ int su_row(struct surf *s, int y, const char *label, const char *value, int focu
     return y + SU_ROW_H + SU_ROW_GAP;
 }
 
-void su_hints(struct surf *s, const char *hints)
+static void footer(struct surf *s, const char *hints, int rule)
 {
-    su_fill(s, SU_MX, ph - 84, SU_PW - 2 * SU_MX, 1, SU_LINE);
+    if (rule) su_fill(s, SU_MX, ph - 84, SU_PW - 2 * SU_MX, 1, SU_LINE);
     su_hint_row(s, SU_MX, ph - 43, SU_PW - SU_MX, hints);
+}
+
+void su_hints(struct surf *s, const char *hints) { footer(s, hints, 1); }
+
+void su_list_outline(struct surf *s, int y, int rows)
+{
+    if (rows > 0) {
+        int h = rows * (SU_ROW_H + SU_ROW_GAP) - SU_ROW_GAP;
+        su_focus_ring(s, SU_MX, y, SU_PW - 2 * SU_MX, h, SU_ROW_R, SU_CARBON);
+    }
+}
+
+// Returns 1 when the list consumed the event. A second Confirm is the
+// caller's row action. Back leaves the row in view without leaving the page.
+int su_list_input(struct su_list *list, unsigned nav, int *focus, int first, int count, int total)
+{
+    int end = first + count;
+    if (*focus < first || *focus >= end) {
+        // Down into a bottom list enters the rows without stepping past row one.
+        list->active = count > 0 && end == total && *focus == first - 1 && (nav & SU_DOWN);
+        if (list->active) list->selected = 0;
+        return 0;
+    }
+    list->selected = *focus - first;
+    if (list->active && ((nav & (SU_LEFT | SU_RIGHT)) ||
+        ((nav & SU_UP) && *focus == first) || ((nav & SU_DOWN) && *focus == end - 1))) {
+        list->active = 0;
+        su_dirty();
+        if (nav & (SU_LEFT | SU_RIGHT)) return 1;
+        // Fall through so the same press moves to the adjacent control.
+    }
+    if (list->active) {
+        if (nav & SU_BACK) list->active = 0;
+        else if (nav & SU_OK) return 0;
+        else {
+            su_list_nav(nav, &list->selected, count);
+            *focus = first + list->selected;
+            return 1;
+        }
+    } else if (nav & SU_OK) list->active = 1;
+    else if (nav & SU_UP) { if (first > 0) *focus = first - 1; }
+    else if (nav & SU_DOWN) { if (end < total) *focus = end; }
+    else return !(nav & SU_BACK);
+    su_dirty();
+    return 1;
 }
 
 void su_list_nav(unsigned nav, int *focus, int n)
@@ -308,17 +451,188 @@ void su_list_nav(unsigned nav, int *focus, int n)
 
 // ---- Home page: three tabs (Game, Apps, Status), LB / RB or Q / E ---------------
 // No Resume / Close row: B, Home and Guide already close the panel (user feedback).
-enum { TAB_GAME, TAB_CONTEXT, TAB_APPS, TAB_STATUS, TAB_DEVICES, TAB_SETTINGS, TAB_N };
-static const char *const tab_name[TAB_N] = { "Game", "", "Apps", "Status", "Devices", "Settings" };
+// TAB_MICRO: the microapps' own tabs (docs/minidash-tabs.md), icons after Apps;
+// which one is mtab_cur.
+enum { TAB_GAME, TAB_CONTEXT, TAB_APPS, TAB_MICRO, TAB_STATUS, TAB_DEVICES, TAB_SETTINGS, TAB_N };
+static const char *const tab_name[TAB_N] = { "Game", "", "Apps", "", "Status", "Devices", "Settings" };
 static int tab;                                  // the open tab; kept while the same program runs
 static char tab_title[sizeof title_];
-enum { H_DASH, H_WIFI, H_SUSPEND, H_QUIT, H_POWER, H_ENGSET, H_MEDIA0, H_MEDIA1, H_APP0 = 100, H_CONTEXT0 = 200, H_SETTING0 = 300 };
+enum { H_DASH, H_WIFI, H_SUSPEND, H_DUO_LAYOUT, H_QUIT, H_POWER, H_ENGSET, H_MEDIA0, H_MEDIA1, H_TAB_CHIPS,
+       H_APP0 = 100, H_CONTEXT0 = 200, H_SETTING0 = 300 };
 #define HOME_APPS 32
-static struct guest_micro_info home_apps[HOME_APPS];
+static struct guest_micro_info micro_all[HOME_APPS];   // every installed microapp
+static int micro_all_n;
+static struct guest_micro_info home_apps[HOME_APPS];   // the Apps tab: those not hidden by their own tab
 static int home_app_n, home_app_top;
+
 static int h_ids[HOME_APPS + 5], h_n, h_focus;
 static struct pin_context_tab home_context;
 static int context_present,context_top,context_reveal,context_lost;
+
+// ---- app tabs: a microapp's "minidash_tab"; apps with the same id share one --------
+#define MTAB_MAX 4
+#define MTAB_APPS 4
+struct mtab {
+    char id[24], title[24], icon[16];
+    int n, app[MTAB_APPS];                       // indices into micro_all
+    int pick;                                    // the app the tab runs (0..n-1)
+};
+static struct mtab mtabs[MTAB_MAX];
+static int mtab_n, mtab_cur;
+static char mtab_open_id[24];                    // tab == TAB_MICRO: which one, by id (survives a rebuild)
+static struct { char tab[24], app[65]; } mtab_mem[MTAB_MAX];   // the last app chosen in a shared tab
+static char mtab_req_tab[24];                    // SYSUI_ACT_MICRO from a tab: its id ("" = from Apps)
+static int mtab_req_compact;
+
+static const char *mtab_mem_get(const char *id)
+{
+    for (int k = 0; k < MTAB_MAX; k++) if (mtab_mem[k].tab[0] && !strcmp(mtab_mem[k].tab, id)) return mtab_mem[k].app;
+    return 0;
+}
+static void mtab_mem_put(const char *id, const char *app)
+{
+    int slot = MTAB_MAX - 1;
+    for (int k = 0; k < MTAB_MAX; k++) if (!mtab_mem[k].tab[0] || !strcmp(mtab_mem[k].tab, id)) { slot = k; break; }
+    snprintf(mtab_mem[slot].tab, sizeof mtab_mem[slot].tab, "%s", id);
+    snprintf(mtab_mem[slot].app, sizeof mtab_mem[slot].app, "%s", app);
+}
+// Read the installed microapps; build the Apps list and the app tabs.
+// An open app tab that has gone (its app removed) falls back to Apps.
+const char *media_active_app(void) __attribute__((weak));
+static void micro_refresh(void)
+{
+    micro_all_n = guest_micro_list(micro_all, HOME_APPS);
+    if (micro_all_n < 0) micro_all_n = 0;
+    if (micro_all_n > HOME_APPS) micro_all_n = HOME_APPS;
+    home_app_n = mtab_n = 0;
+    for (int k = 0; k < micro_all_n; k++) {
+        const struct guest_micro_info *m = &micro_all[k];
+        if (!m->tab_id[0] || !m->hide_from_apps) home_apps[home_app_n++] = *m;
+        if (!m->tab_id[0]) continue;
+        int t = 0;
+        while (t < mtab_n && strcmp(mtabs[t].id, m->tab_id)) t++;
+        if (t == mtab_n) {
+            if (mtab_n == MTAB_MAX) continue;
+            struct mtab *n = &mtabs[mtab_n++];
+            memset(n, 0, sizeof *n);
+            snprintf(n->id, sizeof n->id, "%s", m->tab_id);
+        }
+        struct mtab *b = &mtabs[t];
+        if (b->n == MTAB_APPS) continue;
+        b->app[b->n++] = k;
+        if (!b->title[0] && m->tab_title[0]) snprintf(b->title, sizeof b->title, "%s", m->tab_title);
+        if (!b->icon[0] && m->tab_icon[0]) snprintf(b->icon, sizeof b->icon, "%s", m->tab_icon);
+    }
+    const char *playing = media_active_app ? media_active_app() : 0;
+    for (int t = 0; t < mtab_n; t++) {
+        struct mtab *b = &mtabs[t];
+        // built-in names win for the tabs the OS knows
+        if (!strcmp(b->id, "media")) snprintf(b->title, sizeof b->title, "Media");
+        else if (!strcmp(b->id, "social")) snprintf(b->title, sizeof b->title, "Social");
+        else if (!b->title[0]) snprintf(b->title, sizeof b->title, "%s", micro_all[b->app[0]].title);
+        // the app chosen last time, else the one that is playing, else the first
+        const char *want = mtab_mem_get(b->id);
+        b->pick = 0;
+        for (int k = 0; k < b->n; k++) if (playing && !strcmp(micro_all[b->app[k]].id, playing)) b->pick = k;
+        for (int k = 0; want && k < b->n; k++) if (!strcmp(micro_all[b->app[k]].id, want)) b->pick = k;
+    }
+    mtab_cur = -1;
+    for (int t = 0; t < mtab_n; t++) if (!strcmp(mtabs[t].id, mtab_open_id)) mtab_cur = t;
+    if (tab == TAB_MICRO && mtab_cur < 0) { tab = TAB_APPS; h_focus = 0; }
+}
+static void mtab_select(int t) { mtab_cur = t; snprintf(mtab_open_id, sizeof mtab_open_id, "%s", t >= 0 ? mtabs[t].id : ""); }
+static const struct guest_micro_info *mtab_app(void)
+{
+    return tab == TAB_MICRO && mtab_cur >= 0 ? &micro_all[mtabs[mtab_cur].app[mtabs[mtab_cur].pick]] : 0;
+}
+const char *sysui_micro_tab(int *compact) { if (compact) *compact = mtab_req_compact; return mtab_req_tab; }
+
+// The tab app the kernel is running (parked or not), "" = none; and the
+// cold start, until its first frame covers the body.
+static char mtab_hosted[65];
+static int mtab_loading;
+void sysui_tab_hosted(const char *app, int loading)
+{
+    if (strcmp(mtab_hosted, app ? app : "") || mtab_loading != loading) su_dirty();
+    if (app != mtab_hosted) snprintf(mtab_hosted, sizeof mtab_hosted, "%s", app ? app : "");
+    mtab_loading = loading;
+}
+static void mtab_request(const struct guest_micro_info *m, int focus)
+{
+    mtab_mem_put(mtabs[mtab_cur].id, m->id);
+    snprintf(mtab_attempt, sizeof mtab_attempt, "%s", m->id);
+    snprintf(micro_requested, sizeof micro_requested, "%s", m->id);
+    snprintf(mtab_req_tab, sizeof mtab_req_tab, "%s", mtabs[mtab_cur].id);
+    mtab_req_compact = m->tab_compact;
+    mtab_focus = focus;
+    mtab_focus_down = 0;
+    su_dirty();
+    su_action(SYSUI_ACT_MICRO);
+}
+
+static void mtab_auto(void)
+{
+    const struct guest_micro_info *m = mtab_app();
+    if (!m) { mtab_attempt[0] = 0; return; }
+    if (!strcmp(mtab_attempt, m->id)) return;
+    // Keep a shared selector active while its app paints the body. A
+    // single-app tab can give input straight to its content.
+    if (!strcmp(mtab_hosted, m->id) && (tab_bar_focus || h_focus || mtabs[mtab_cur].n > 1)) {
+        snprintf(mtab_attempt, sizeof mtab_attempt, "%s", m->id);
+        return;
+    }
+    mtab_request(m, !tab_bar_focus && !h_focus && mtabs[mtab_cur].n == 1);
+}
+// The open tab shows the hosted app (its window belongs on screen).
+int sysui_tab_shows(const char *app)
+{
+    const struct guest_micro_info *m = mtab_app();
+    return m && app && app[0] && !strcmp(m->id, app) && open_ && depth == 1 && stack[0] == &su_page_home;
+}
+// Keep the guest plane and the panel's hit targets on the same grid.
+enum { TAB_Y = 88, BODY_Y = TAB_Y + 68 + 24, CHIPS_H = 48, CHIP_GAP = 16 };
+static int media_tab(void) { return tab == TAB_MICRO && mtab_cur >= 0 && !strcmp(mtabs[mtab_cur].id, "media"); }
+static int mtab_body_top(void)
+{
+    return BODY_Y + (mtab_cur >= 0 && mtabs[mtab_cur].n > 1 ? CHIPS_H + CHIP_GAP : 0);
+}
+// The player replaces the footer rule. Give the saved height to both
+// the panel and the hosted browser's visible area.
+enum { HOME_FOOTER = 100, PLAYER_FOOTER = 76 };
+static int home_inset(int player_h)
+{
+    return player_h ? player_h + PLAYER_FOOTER : HOME_FOOTER;
+}
+// The body an app runs in, in panel pixels (sysui_panel's x, y add on).
+int sysui_tab_body(int *x, int *y, int *w, int *h)
+{
+    if (tab != TAB_MICRO || mtab_cur < 0) return -1;
+    *x = SU_MX / 2; *w = SU_PW - SU_MX;
+    *y = mtab_body_top(); *h = ph - HOME_FOOTER - 8 - *y;
+    return *h > 64 ? 0 : -1;
+}
+
+// The strip's order: Game, the app's own tab, Apps, the app tabs, Status, Devices, Settings.
+// A position is tab * 16 + the app tab.
+static int tab_positions(int *pos)
+{
+    int n = 0;
+    for (int i = 0; i < TAB_N; i++) {
+        if (i == TAB_CONTEXT && !context_present) continue;
+        if (i == TAB_MICRO) { for (int t = 0; t < mtab_n; t++) pos[n++] = TAB_MICRO * 16 + t; continue; }
+        pos[n++] = i * 16;
+    }
+    return n;
+}
+static void tab_step(int dt)
+{
+    int pos[TAB_N + MTAB_MAX], n = tab_positions(pos), at = 0;
+    int here = tab * 16 + (tab == TAB_MICRO ? mtab_cur : 0);
+    for (int k = 0; k < n; k++) if (pos[k] == here) at = k;
+    at = ((at + dt) % n + n) % n;
+    tab = pos[at] / 16;
+    mtab_select(tab == TAB_MICRO ? pos[at] % 16 : -1);
+}
 static uint32_t context_focus_id;
 static int choice_open,choice_focus;
 static int choice_setting=-1;                    // >= 0: the picker edits this OS setting (Settings tab), not an app row
@@ -363,10 +677,12 @@ static void home_items(void)
 {
     int previous=h_n&&h_focus<h_n?h_ids[h_focus]:-1;
     context_refresh();
+    micro_refresh();
     h_n = 0;
     if (tab == TAB_GAME) {
         if (caps_ & SYSUI_CAN_DASHBOARD) h_ids[h_n++] = H_DASH;
         if (caps_ & SYSUI_CAN_ENGSET) h_ids[h_n++] = H_ENGSET;   // the engine declares settings (sysui_engset.c)
+        if (caps_ & SYSUI_DUO) h_ids[h_n++] = H_DUO_LAYOUT;
         if (caps_ & SYSUI_CAN_QUIT) h_ids[h_n++] = H_QUIT;
         h_ids[h_n++] = H_POWER;                      // always, also with no game running
     } else if(tab==TAB_CONTEXT) {
@@ -376,12 +692,12 @@ static void home_items(void)
     else if (tab == TAB_SETTINGS) {
         for (int k = 0; k < su_settings_count(); k++) h_ids[h_n++] = H_SETTING0 + k;
     } else if (tab == TAB_APPS) {
-        home_app_n = guest_micro_list(home_apps, HOME_APPS);
-        if (home_app_n < 0) home_app_n = 0;
-        if (home_app_n > HOME_APPS) home_app_n = HOME_APPS;
         for (int k = 0; k < home_app_n; k++) h_ids[h_n++] = H_APP0 + k;
+    } else if (tab == TAB_MICRO) {
+        h_ids[h_n++] = H_TAB_CHIPS;   // shared selector, or the main strip for a single app
     }
-    for (int k = 0; tab!=TAB_DEVICES && tab!=TAB_CONTEXT && k < su_media_stops() && h_n < (int)(sizeof h_ids / sizeof *h_ids); k++) h_ids[h_n++] = H_MEDIA0 + k;   // Now Playing, on every tab
+    // The Media browser shares the system card with the standard tabs.
+    for (int k = 0; tab!=TAB_DEVICES && tab!=TAB_CONTEXT && (tab!=TAB_MICRO || media_tab()) && k < su_media_stops() && h_n < (int)(sizeof h_ids / sizeof *h_ids); k++) h_ids[h_n++] = H_MEDIA0 + k;   // Now Playing, on every tab
     if(tab==TAB_CONTEXT) {
         int found=-1;
         for(int n=0;n<h_n;n++) {
@@ -397,9 +713,43 @@ static void home_items(void)
     context_remember();
 }
 // The focused Now Playing stop, -1 = none.
-static int media_focus(void) { return h_n && h_ids[h_focus] >= H_MEDIA0 && h_ids[h_focus] <= H_MEDIA1 ? h_ids[h_focus] - H_MEDIA0 : -1; }
+static int media_focus(void) { return !tab_bar_focus && h_n && h_ids[h_focus] >= H_MEDIA0 && h_ids[h_focus] <= H_MEDIA1 ? h_ids[h_focus] - H_MEDIA0 : -1; }
 
-static void home_enter(void) { choice_open=0; h_focus = 0; context_focus_id=0; context_top=0; context_reveal=1; home_items(); context_lost=0; }
+static struct su_list app_list;
+static void home_enter(void) { app_list = (struct su_list){0}; choice_open=0; h_focus = 0; context_focus_id=0; context_top=0; context_reveal=1; home_items(); context_lost=0; }
+
+// A parked tab app gave the input back: LB / RB (dt) change tab, or it
+// unfocused itself at its root (dt 0): the strip has the input.
+void sysui_tab_from_app(int dt)
+{
+    if (!open_) return;
+    while (depth > 1) su_pop();
+    if (dt) {
+        app_list = (struct su_list){0};
+        tab_step(dt);
+        if (tab == TAB_DEVICES) su_devices_enter();
+        h_focus = 0; context_focus_id = 0; context_top = 0; context_reveal = 1;
+    }
+    home_items();
+    // A shared tab has an app selector above the body. A single app
+    // hands Up straight to the tab bar. Preserve focus on cold starts.
+    if (dt) tab_bar_focus = 0;
+    else if (tab == TAB_MICRO && mtab_cur >= 0 && mtabs[mtab_cur].n == 1) tab_bar_focus = 1;
+    mtab_focus = 0;
+    held = ~0u;     // don't repeat the key that returned focus or changed tabs
+    first_hid = 1;
+    h_focus = 0;
+    su_dirty();
+}
+
+// Down at the end of a Media browser goes to the first available
+// player control. Up returns to the same running browser and selection.
+void sysui_tab_player(void)
+{
+    if (!media_tab()) return;
+    home_items();
+    if (h_n > 1) { tab_bar_focus = mtab_focus = 0; h_focus = 1; su_dirty(); }
+}
 
 // Opening: Game, unless the same program had another tab open last time.
 static void home_tab_on_open(void)
@@ -445,23 +795,77 @@ static void home_input(unsigned nav, int ch)
     // Dashboard row and holding Home do (loader_home_hold: the game is frozen
     // in memory, not written to the card, and the dashboard starts).
     if ((nav & SU_NORTH) && (caps_ & SYSUI_CAN_DASHBOARD)) { su_action(SYSUI_ACT_DASHBOARD); return; }
+    if (media_tab() && media_focus() == 0 && (nav & SU_UP) && !su_media_editing()) {
+        h_focus = 0;
+        mtab_request(mtab_app(), 1);
+        return;
+    }
     if (media_focus() >= 0) nav = su_media_input(media_focus(), nav, now);   // Left / Right / A act on the card
-    // Left / Right change tabs on every tab, Devices too (its settings are on the device's own page)
-    unsigned prev=SU_TAB_PREV|SU_LEFT,next=SU_TAB_NEXT|SU_RIGHT;
-    int dt = (nav & prev ? -1 : 0) + (nav & next ? 1 : 0);
+    if (!tab_bar_focus && tab == TAB_MICRO && media_focus() < 0 && !(nav & (SU_TAB_PREV | SU_TAB_NEXT)) && (nav & (SU_LEFT | SU_RIGHT))) {
+        struct mtab *b = &mtabs[mtab_cur];
+        int to = b->pick + (nav & SU_LEFT ? -1 : 1);
+        if (to >= 0 && to < b->n) {                // a shared tab: which app runs in it
+            b->pick = to;
+            mtab_mem_put(b->id, micro_all[b->app[to]].id);
+            nav &= ~(unsigned)(SU_LEFT | SU_RIGHT);
+            su_dirty();
+        }
+    }
+    unsigned prev = SU_TAB_PREV, next = SU_TAB_NEXT;
+    if (tab_bar_focus) { prev |= SU_LEFT; next |= SU_RIGHT; }
+    int dt = !!(nav & next) - !!(nav & prev);
     if (dt) {                                    // a new tab: its first row, or the same Now Playing stop
         int mf = media_focus();
-        do {tab = (tab + dt + TAB_N) % TAB_N;} while(tab==TAB_CONTEXT&&!context_present);
+        app_list = (struct su_list){0};
+        tab_step(dt);
         if(tab==TAB_DEVICES)su_devices_enter();
         h_focus = 0;context_focus_id=0;context_top=0;context_reveal=1;
         home_items();
         if (mf >= 0) for (int i = 0; i < h_n; i++) if (h_ids[i] == H_MEDIA0 + mf) h_focus = i;
         su_dirty();
     }
-    home_items();
-    if(tab==TAB_DEVICES){if(!dt)su_devices_input(nav&~(SU_TAB_PREV|SU_TAB_NEXT|SU_LEFT|SU_RIGHT));return;}
+    if (dt) return;
+    if (tab_bar_focus) {
+        if (nav & SU_BACK) { su_pop(); return; }
+        if (nav & (SU_DOWN | SU_OK)) {
+            tab_bar_focus = 0;
+            if (tab == TAB_MICRO && mtabs[mtab_cur].n == 1) {
+                mtab_request(mtab_app(), 1);
+                mtab_focus_down = !!(nav & SU_DOWN);
+            }
+            if (tab == TAB_APPS && (nav & SU_DOWN) && home_app_n && home_app_n == h_n) {
+                h_focus = app_list.selected = 0;
+                app_list.active = 1;
+            }
+            su_dirty();
+        }
+        return;
+    }
+    if (tab == TAB_APPS && h_focus < home_app_n) {
+        if ((nav & SU_UP) && (!app_list.active || !h_focus)) {
+            app_list.active = 0; tab_bar_focus = 1; su_dirty(); return;
+        }
+        if (su_list_input(&app_list, nav, &h_focus, 0, home_app_n, h_n)) return;
+    }
+    if ((nav & SU_UP) && (tab == TAB_DEVICES ? su_devices_at_top() :
+        h_focus == 0 && (tab != TAB_CONTEXT || context_top == 0))) {
+        tab_bar_focus = 1;
+        su_dirty();
+        return;
+    }
+    if (tab == TAB_DEVICES) { su_devices_input(nav); return; }
     int before=h_focus;
+    if (tab == TAB_MICRO && media_focus() < 0 && !dt && !(nav & SU_BACK) && (nav & (SU_DOWN | SU_OK))) {
+        const struct guest_micro_info *m = mtab_app();
+        if (m) {
+            mtab_request(m, 1);
+            mtab_focus_down = !!(nav & SU_DOWN);
+        }
+        return;
+    }
     su_list_nav(nav, &h_focus, h_n);
+    if (tab == TAB_APPS && before >= home_app_n && h_focus < home_app_n && app_list.selected < home_app_n)
+        h_focus = app_list.selected;
     if(tab==TAB_CONTEXT) {
         if(h_focus!=before)context_reveal=1;
         else if(nav&SU_UP && context_top>0){context_top--;context_reveal=0;su_dirty();}
@@ -498,6 +902,7 @@ static void home_input(unsigned nav, int ch)
         int k = h_ids[h_focus] - H_APP0;
         if (k < home_app_n) {
             snprintf(micro_requested, sizeof micro_requested, "%s", home_apps[k].id);
+            mtab_req_tab[0] = 0; mtab_req_compact = 0;
             su_action(SYSUI_ACT_MICRO);
         }
         return;
@@ -506,6 +911,13 @@ static void home_input(unsigned nav, int ch)
     case H_DASH: su_action(SYSUI_ACT_DASHBOARD); break;
     case H_WIFI: su_push(&su_page_wifi); break;
     case H_SUSPEND: su_action(SYSUI_ACT_SUSPEND); break;
+    case H_DUO_LAYOUT:
+        caps_ ^= SYSUI_DUO_STACKED;
+#ifndef HOST
+        duo_set_stacked(!!(caps_ & SYSUI_DUO_STACKED));
+#endif
+        su_dirty();
+        break;
     case H_QUIT: su_push(&su_page_quit); break;
     case H_ENGSET: su_push(&su_page_engset); break;
     case H_POWER: su_push(&su_page_power); break;     // asks first: it deletes the resume point
@@ -526,10 +938,11 @@ static unsigned home_sig(void)
         for(size_t n=0;n<bytes;n++)sig=(sig*33)^p[n];
     }
     if (tab == TAB_APPS) {
-        int n = guest_micro_list(home_apps, HOME_APPS);
-        sig ^= (unsigned)n << 8;
-        for (int k = 0; k < n && k < HOME_APPS; k++) sig = sig * 33 + home_apps[k].badge;
+        sig ^= (unsigned)home_app_n << 8;
+        for (int k = 0; k < home_app_n; k++) sig = sig * 33 + home_apps[k].badge;
     }
+    sig ^= (unsigned)mtab_n << 20;                // app tabs come and go with installs
+    for (int t = 0; t < mtab_n; t++) sig = sig * 33 + (unsigned)mtabs[t].n * 7 + (unsigned)mtabs[t].pick;
     if(tab==TAB_DEVICES)sig^=su_devices_sig();
     if(tab==TAB_SETTINGS)sig^=su_settings_sig();
     return sig;
@@ -706,61 +1119,103 @@ static void status_block(struct surf *s, int y, int bottom)
     }
 }
 
-// Bumper hint at an end of the tab strip: the dashboard's pill for the pad
-// used last ("LB" / "RB", "L1" / "R1", "L" / "R"), the Q / E key caps for a keyboard.
-static int bumper(struct surf *s, int x, int y, int right)
+// An app tab's manifest "icon" -> the atlas; anything else is the sparkle.
+static int mtab_icon_id(const char *name)
 {
-    return su_hint_bumper(s, x, y + 15, right);
+    static const struct { const char *n; int i; } m[] = {
+        { "play", UI_ICON_PLAY }, { "media", UI_ICON_PLAY }, { "music", UI_ICON_VOLUME }, { "tv", UI_ICON_TV }, { "video", UI_ICON_TV },
+        { "users", UI_ICON_USERS }, { "social", UI_ICON_USERS }, { "people", UI_ICON_USERS }, { "user", UI_ICON_USER }, { "message", UI_ICON_MESSAGE },
+        { "chat", UI_ICON_MESSAGE }, { "globe", UI_ICON_GLOBE }, { "star", UI_ICON_STAR }, { "clock", UI_ICON_CLOCK },
+        { "camera", UI_ICON_CAMERA }, { "gamepad", UI_ICON_GAMEPAD }, { "home", UI_ICON_HOME }, { "code", UI_ICON_CODE },
+        { "history", UI_ICON_HISTORY }, { "sliders", UI_ICON_SLIDERS }, { "cloud", UI_ICON_CLOUD }, { "info", UI_ICON_INFO },
+    };
+    for (size_t k = 0; k < sizeof m / sizeof *m; k++) if (!strcmp(m[k].n, name)) return m[k].i;
+    return UI_ICON_SPARKLE;
 }
-
-// The dashboard's tab strip (ui.c): a pill, tabs 56 high with 28 px sides;
-// the open one tinted with the accent and underlined. Bumper hints either side.
-// With an app's contextual tab in the strip, Settings shrinks to the gear
-// icon so the app's title keeps most of its room (text if there is no atlas).
-static int settings_as_icon(void)
-{
-    static int ok=-1;
-    if(ok<0){uint32_t px[SU_ICON*SU_ICON];struct surf scratch={px,SU_ICON,SU_ICON,SU_ICON};ok=su_icon(&scratch,UI_ICON_GEAR,0,0,0)==0;}
-    return ok&&context_present;
-}
+// Every tab reserves room for its icon. Share remaining space evenly
+// after reserving the active label, clipping long app names first.
 static void tab_strip(struct surf *s, int y)
 {
-    int tw[TAB_N]={0},total=6,pad=16;
-    const struct sfont *font=&sysui_f_small;
-    int available=SU_PW-2*(SU_MX+48),gear=settings_as_icon();
-    const char *context_name=home_context.title[0]?home_context.title:"App";
-    // Contextual titles get the same text width and padding as built-in
-    // tabs. If the title would be cut, the built-in tabs close up first
-    // (6 px of padding instead of 16); only then is a long name clamped.
-    for(int pass=0;pass<2;pass++) {
-        total=6;
-        for(int i=0;i<TAB_N;i++) {
-            if(i==TAB_CONTEXT)continue;
-            tw[i]=pad+(i==TAB_SETTINGS&&gear?SU_ICON:su_text_w(font,tab_name[i]));total+=tw[i]+6;
+    static const int glyph[TAB_N] = {
+        UI_ICON_GAMEPAD, UI_ICON_SLIDERS, UI_ICON_FOLDER_PLUS, UI_ICON_SPARKLE,
+        UI_ICON_INFO, UI_ICON_KEYBOARD, UI_ICON_GEAR
+    };
+    int pos[TAB_N + MTAB_MAX], n = tab_positions(pos);
+    const struct sfont *font = &sysui_f_small;
+    int width = SU_PW - 2 * SU_MX, room = width - (n + 1) * 6;
+    const char *active = tab == TAB_MICRO ? mtabs[mtab_cur].title :
+        tab == TAB_CONTEXT ? (home_context.title[0] ? home_context.title : "App") : tab_name[tab];
+    int label = 8 + su_text_w(font, active), limit = room - n * (SU_ICON + 10);
+    if (label > limit) label = limit;
+    su_rrect(s, SU_MX, y, width, 68, 34, SU_VOID);
+    int tx = SU_MX + 6;
+    for (int k = 0; k < n; k++) {
+        int i = pos[k] / 16, m = pos[k] % 16, on = i == tab && (i != TAB_MICRO || m == mtab_cur);
+        int icon = i == TAB_MICRO ? mtab_icon_id(mtabs[m].icon) : glyph[i];
+        int content = on ? label : 0;
+        int w = content + (room - label) * (k + 1) / n - (room - label) * k / n;
+        int ix = tx + (w - SU_ICON - content) / 2, iy = y + (68 - SU_ICON) / 2;
+        uint32_t fg = on ? SU_WHITE : SU_MIST;
+        if (on && tab_bar_focus) su_focus_ring(s, tx, y + 6, w, 56, 28, SU_VOID);
+        if (on) su_rrect(s, tx, y + 6, w, 56, 28, su_mix(SU_VOID, SU_RASP_LIGHT, 46));
+        if (su_icon(s, icon, ix, iy, fg)) {
+            const char *name = i == TAB_MICRO ? mtabs[m].title : i == TAB_CONTEXT ? "App" : tab_name[i];
+            char letter[2] = {name[0], 0};
+            su_text(s, font, ix + (SU_ICON - su_text_w(font, letter)) / 2, y + (68 - font->line) / 2, letter, fg, ix + SU_ICON);
         }
-        if(!context_present||16+su_text_w(font,context_name)<=available-total-6)break;
-        pad=6;
+        if (on) su_text(s, font, ix + SU_ICON + 8, y + (68 - font->line) / 2, active, fg, tx + w - 5);
+        tx += w + 6;
     }
-    if(context_present){
-        int need=16+su_text_w(font,context_name),limit=available-total-6;
-        if(limit>0){tw[TAB_CONTEXT]=need<limit?need:limit;total+=tw[TAB_CONTEXT]+6;}
-    }
-    int px=(SU_PW-total)/2;
-    su_rrect(s,px,y,total,68,34,SU_VOID);
-    int tx=px+6;
-    for(int i=0;i<TAB_N;i++) {
-        if(!tw[i])continue;
-        int on=i==tab,inset=i==TAB_CONTEXT?8:pad/2;
-        if(on) {
-            su_rrect(s,tx,y+6,tw[i],56,28,su_mix(SU_VOID,SU_RASP_LIGHT,46));
+}
+
+// A shared app selector meets the content along its flat bottom edge.
+static void app_tab_shape(struct surf *s, int x, int y, int w, int pad, uint32_t colour)
+{
+    int r = 14 + pad;
+    su_rrect(s, x - pad, y - pad, w + 2*pad, 48 + 2*pad, r, colour);
+    su_fill(s, x - pad, y + 48 + pad - r, w + 2*pad, r, colour);
+}
+
+// The selected app renders into the body below the selector.
+static void mtab_draw(struct surf *s, int y, int bottom)
+{
+    const struct mtab *b = &mtabs[mtab_cur];
+    const struct guest_micro_info *m = mtab_app();
+    if (b->n > 1) {
+        int focused = !tab_bar_focus && !mtab_focus && media_focus() < 0, x = SU_MX;
+        for (int k = 0; k < b->n; k++) {
+            char name[sizeof micro_all[0].title];
+            snprintf(name, sizeof name, "%s", micro_all[b->app[k]].title);
+            size_t len = strlen(name);
+            if (media_tab() && len > 6 && !strcmp(name + len - 6, " Music")) name[len - 6] = 0;
+            int w = (SU_PW - SU_MX - x - (b->n - k - 1) * 10) / (b->n - k);
+            int inset = (w - su_text_w(&sysui_f_small, name)) / 2;
+            if (inset < 10) inset = 10;
+            int on = k == b->pick;
+            if (on && focused) {
+                app_tab_shape(s, x, y, w, 5, SU_WHITE);
+                app_tab_shape(s, x, y, w, 3, SU_CARBON);
+            }
+            app_tab_shape(s, x, y, w, 0, on ? SU_RASP_CORE : SU_GRAPHITE);
+            su_text(s, &sysui_f_small, x + inset, y + (48 - sysui_f_small.line) / 2, name, on ? SU_ON_ACCENT : SU_MIST, x + w - 10);
+            x += w + 10;
         }
-        const char *name=i==TAB_CONTEXT?context_name:tab_name[i];
-        if(i==TAB_SETTINGS&&gear)su_icon(s,UI_ICON_GEAR,tx+inset,y+6+(56-SU_ICON)/2,on?SU_WHITE:SU_MIST);
-        else su_text(s,font,tx+inset,y+6+(56-font->line)/2,name,on?SU_WHITE:SU_MIST,tx+tw[i]-inset);
-        tx+=tw[i]+6;
+        y += CHIPS_H + CHIP_GAP;
     }
-    bumper(s, SU_MX, y + 19, 0);
-    bumper(s, SU_PW - SU_MX, y + 19, 1);
+    if (!m) return;
+    if (mtab_loading || strcmp(mtab_attempt, m->id)) {   // cold start: until its first frame covers this
+        int cx = SU_PW / 2;
+        su_rrect(s, cx - 48, y + 60, 96, 96, 28, SU_GRAPHITE);
+        su_icon(s, mtab_icon_id(b->icon), cx - SU_ICON / 2, y + 60 + (96 - SU_ICON) / 2, SU_MIST);
+        y += 60 + 96 + 24;
+        su_text(s, &sysui_f_body, cx - su_text_w(&sysui_f_body, m->title) / 2, y, m->title, SU_WHITE, SU_PW - SU_MX);
+        y += sysui_f_body.line + 8;
+        su_text(s, &sysui_f_small, cx - su_text_w(&sysui_f_small, "Starting...") / 2, y, "Starting...", SU_MIST, SU_PW - SU_MX);
+        return;
+    }
+    // its window covers the body (docs/modal-apps.md "Window glass": clear where the panel's glass shows through): nothing under it
+    if (!strcmp(mtab_hosted, m->id)) return;
+    if (y + SU_ROW_H <= bottom) su_row(s, y, m->title, "Retry", 0, 1);
 }
 
 // Empty state (ui.c empty_state, at the panel's scale): icon box, title, a line.
@@ -780,7 +1235,7 @@ static void profile_header(struct surf *s)
 {
     int signed_in = sys_.n_acct > 0 && sys_.acct[0].user[0];
     const char *name = signed_in ? sys_.acct[0].user : "Not signed in";
-    const int x = SU_MX, y = 44, size = 48, text_x = x + size + 16;
+    const int x = SU_MX, y = 22, size = 48, text_x = x + size + 16;
     char initials[3] = { 0 };
     int n = 0, word = 1;
     for (const unsigned char *p = (const unsigned char *)name; *p && n < 2; p++) {
@@ -798,35 +1253,57 @@ static void profile_header(struct surf *s)
         su_rrect(s, x, y, size, size, size / 2, SU_GRAPHITE);
         su_icon(s, UI_ICON_USER, x + 10, y + 10, SU_MIST);
     }
-    su_text(s, &sysui_f_title, text_x, 42, name, signed_in ? SU_WHITE : SU_MIST, SU_PW - SU_MX);
     int right = SU_PW - SU_MX;
     if (sys_.utc_min >= 0) {
         char tm[16];
         long m = (long)(sys_.utc_min % 1440);
         snprintf(tm, sizeof tm, "%02ld:%02ld UTC", m / 60, m % 60);
         int w = su_text_w(&sysui_f_small, tm);
-        su_text(s, &sysui_f_small, right - w, 86, tm, SU_MIST, right);
+        su_text(s, &sysui_f_small, right - w, y + (size - sysui_f_small.line) / 2, tm, SU_MIST, right);
         right -= w + 24;
     }
-    su_text(s, &sysui_f_small, text_x, 86, title_[0] ? title_ : "System", SU_MIST, right);
+    su_text(s, &sysui_f_title, text_x, y + (size - sysui_f_title.line) / 2, name, signed_in ? SU_WHITE : SU_MIST, right);
+}
+
+static const char *home_hints(void)
+{
+    if (tab_bar_focus) return "[<>|<>] Tabs [A|Down] Open [B|Esc] Close";
+    if (tab == TAB_DEVICES) return su_devices_hints();
+    if (tab == TAB_APPS && h_focus < home_app_n) return app_list.active ?
+        "[A|Enter] Open [B|Esc] Leave list [LR|Q E] Tabs" : "[A|Enter] Browse list [B|Esc] Close [LR|Q E] Tabs";
+    if (media_focus() >= 0) return su_media_hints(media_focus());
+    if (tab == TAB_CONTEXT) return "[A|Enter] Select [B|Esc] Close [LR|Q E] Tabs";
+    if (tab == TAB_MICRO && mtab_loading) return "[B|Esc] Close [LR|Q E] Tabs";
+    if (tab == TAB_MICRO) return mtab_focus ? "[A|Enter] Select [B|Esc] Back [LR|Q E] Tabs" :
+        sysui_tab_shows(mtab_hosted) ? "[A|Down] Focus app [B|Esc] Close [LR|Q E] Tabs" :
+        "[A|Enter] Retry [B|Esc] Close [LR|Q E] Tabs";
+    if (tab == TAB_SETTINGS) return "[A|Enter] Change [B|Esc] Close [LR|Q E] Tabs";
+    if (tab == TAB_GAME && h_n && h_ids[h_focus] == H_DUO_LAYOUT)
+        return "[A|Enter] Switch layout [B|Esc] Resume [LR|Q E] Tabs";
+    if (tab == TAB_GAME && (caps_ & SYSUI_CAN_DASHBOARD)) return "[A|Enter] Select [Y|I] Dashboard [B|Esc] Resume [LR|Q E] Tabs";
+    return title_[0] ? "[A|Enter] Select [B|Esc] Resume [LR|Q E] Tabs" : "[A|Enter] Select [B|Esc] Close [LR|Q E] Tabs";
 }
 
 static void home_draw(struct surf *s, long t)
 {
     home_items();
     profile_header(s);
-    tab_strip(s, 136);
-    int y = 136 + 68 + 32;
-    int mh = tab==TAB_CONTEXT?0:su_media_height(), my = s->h - 100 - mh;     // Now Playing, docked above the hints
+    tab_strip(s, TAB_Y);
+    int y = BODY_Y;
+    int mh = tab == TAB_CONTEXT || (tab == TAB_MICRO && !media_tab()) ? 0 : su_media_height();
+    int my = s->h - home_inset(mh);
     if (mh) su_media_draw(s, my, media_focus(), t);
-    int bottom = mh ? my - SU_ROW_GAP : s->h - 100;
+    int bottom = mh ? my - SU_ROW_GAP : my;
     if (tab == TAB_GAME) {
         for (int i = 0; i < h_n; i++) {
-            int f = i == h_focus;
+            int f = !tab_bar_focus && i == h_focus;
             switch (h_ids[i]) {
             case H_DASH: y = su_row(s, y, "Dashboard", "Hold Home", f, 0); break;
             case H_ENGSET: y = su_row(s, y, "Engine settings", 0, f, 1); break;
-            case H_QUIT: y = su_row(s, y, "Quit game", 0, f, 0); break;
+            case H_DUO_LAYOUT:
+                y = su_row(s, y, "Duo layout", (caps_ & SYSUI_DUO_STACKED) ? "Over and under" : "Side by side", f, 0);
+                break;
+            case H_QUIT: y = su_row(s, y, (caps_ & SYSUI_DUO) ? "Quit Duo" : "Quit game", 0, f, 0); break;
             case H_POWER: y = su_row(s, y, "Shut down", 0, f, 1); break;
             }
         }
@@ -845,7 +1322,7 @@ static void home_draw(struct surf *s, long t)
         struct surf list=*s;list.h=bottom;
         for(int n=context_top;n<(int)home_context.count && n<context_top+visible;n++) {
             const struct pin_context_row *r=&home_context.rows[n];
-            int focused=h_n&&h_ids[h_focus]==H_CONTEXT0+n;
+            int focused=!tab_bar_focus&&h_n&&h_ids[h_focus]==H_CONTEXT0+n;
             uint32_t text=su_pal.text;
             if(!context_selectable(r))su_pal.text=SU_MIST;
             else if(r->flags&PIN_CONTEXT_ROW_F_DANGER)su_pal.text=SU_ERROR;
@@ -874,23 +1351,36 @@ static void home_draw(struct surf *s, long t)
                 if (h_focus >= home_app_top + visible) home_app_top = h_focus - visible + 1;
             }
             if (home_app_top >= home_app_n) home_app_top = home_app_n - 1;
+            if (!tab_bar_focus && !app_list.active && h_focus < home_app_n)
+                su_list_outline(s, y, home_app_n - home_app_top < visible ? home_app_n - home_app_top : visible);
             for (int k = home_app_top; k < home_app_n && k < home_app_top + visible; k++) {
                 char badge[24];
                 snprintf(badge, sizeof badge, "%u", home_apps[k].badge);
                 const char *value = home_apps[k].badge_text[0] ? home_apps[k].badge_text : home_apps[k].badge ? badge : 0;
-                y = su_row(s, y, home_apps[k].title, value, h_focus == k, 1);
+                y = su_row(s, y, home_apps[k].title, value, !tab_bar_focus && app_list.active && h_focus == k, 1);
             }
         }
+    } else if (tab == TAB_MICRO) {
+        mtab_draw(s, y, bottom);
     } else if(tab==TAB_DEVICES) {
-        su_devices_draw(s,y,bottom,t);
+        su_devices_draw(s,y,bottom,t,!tab_bar_focus);
     } else if(tab==TAB_SETTINGS) {
-        for (int k = 0; k < su_settings_count(); k++) {
+        int count = su_settings_count(), visible = (bottom - y + SU_ROW_GAP) / (SU_ROW_H + SU_ROW_GAP);
+        int focus = h_focus < count ? h_focus : count - 1;
+        int top = focus >= visible ? focus - visible + 1 : 0;
+        if (visible > 0 && visible < count) {
+            int track = visible * (SU_ROW_H + SU_ROW_GAP) - SU_ROW_GAP;
+            su_rrect(s, SU_PW - 20, y, 4, track, 2, SU_SLATE);
+            su_rrect(s, SU_PW - 20, y + track * top / count, 4, track * visible / count, 2, SU_MIST);
+        }
+        for (int k = top; k < count && k < top + visible; k++) {
             const struct su_setting *st = su_settings_at(k);
             char value[64];
             pin_context_choice_label(st->choices, (unsigned)st->get(), value);
-            y = su_row(s, y, st->label, value, h_n && h_ids[h_focus] == H_SETTING0 + k, 1);
+            y = su_row(s, y, st->label, value, !tab_bar_focus && h_n && h_ids[h_focus] == H_SETTING0 + k, 1);
         }
-        su_para(s, &sysui_f_small, SU_MX, y + 8, SU_PW - 2 * SU_MX, sysui_f_small.line + 4,
+        if (y + 8 + 2 * (sysui_f_small.line + 4) <= bottom)
+            su_para(s, &sysui_f_small, SU_MX, y + 8, SU_PW - 2 * SU_MX, sysui_f_small.line + 4,
                 "These settings apply to every game and app, and take effect straight away.", SU_MIST);
     } else {
         struct wifi_status st;
@@ -899,21 +1389,14 @@ static void home_draw(struct surf *s, long t)
                                              "Not connected", "Not connected", "Connecting", "", "Stopped" };
         const char *wv = st.state == WIFI_CONNECTED ? wifi_joined_ssid()
                        : st.state >= 0 && st.state <= WIFI_ERROR ? wname[st.state] : "";
-        y = su_row(s, y, "Wi-Fi", wv, h_focus == 0, 1);
+        y = su_row(s, y, "Wi-Fi", wv, !tab_bar_focus && h_focus == 0, 1);
         status_block(s, y + 8, bottom);
     }
-    if(tab==TAB_DEVICES)su_hints(s,"[A|Enter] Settings [LR|Q E] Tabs");
-    else if (media_focus() >= 0) su_hints(s, su_media_hints(media_focus()));
-    else if(tab==TAB_CONTEXT)su_hints(s,"[A|Enter] Select [B|Esc] Close [LR|Q E] Tabs");
-    else if(tab==TAB_SETTINGS)su_hints(s,"[A|Enter] Change [B|Esc] Close [LR|Q E] Tabs");
-    else if (tab == TAB_GAME && (caps_ & SYSUI_CAN_DASHBOARD)) su_hints(s, "[A|Enter] Select [Y|I] Dashboard [B|Esc] Resume [LR|Q E] Tabs");
-    else su_hints(s, title_[0] ? "[A|Enter] Select [B|Esc] Resume [LR|Q E] Tabs" : "[A|Enter] Select [B|Esc] Close [LR|Q E] Tabs");
+    footer(s, home_hints(), !mh);
     if(choice_open){
         unsigned n=pin_context_choice_count(choice_row.value);
         if(n){
-            for(int yy=0;yy<s->h;yy++)for(int xx=0;xx<s->w;xx++){
-                uint32_t *p=&s->px[yy*s->stride+xx];*p=su_mix(*p,SU_VOID,170);
-            }
+            su_dim(s,SU_VOID,170);
             int gap=8,rh=(s->h-148)/(int)n-gap;if(rh>54)rh=54;if(rh<32)rh=32;
             int boxh=132+(int)n*(rh+gap),boxy=(s->h-boxh)/2;
             if(boxy<16)boxy=16;
@@ -939,25 +1422,83 @@ static int home_anim(void) { return tab==TAB_DEVICES ? su_devices_animating() : 
 const struct su_page su_page_home = { "Home", home_enter, home_input, home_draw, home_sig, home_anim, 0 };
 
 // ---- the panel's pixels --------------------------------------------------------------
+static int panel_last_status = MDG_OFF;
+static uint32_t panel_last_us;
+static unsigned panel_frames;
+uint64_t (*sysui_panel_clock)(void);                 // timing for the log (the glue sets it)
+
+static void panel_draw(struct surf *s)
+{
+    if (glass_gpu && su_gpu_rec) mdg_glass_quad(su_gpu_rec);
+#ifndef HOST
+    else if (glass_gpu) {
+        static uint32_t fallback[MDG_GLASS_W * MDG_GLASS_H];
+        mdgb_glass_read(fallback);
+        sg_upscale(fallback, MDG_GLASS_W, MDG_GLASS_H, SG_MARGIN, SU_PW/SG_SCALE,
+                   s->px, s->w, s->h, s->stride);
+    }
+#endif
+    else if (glass_lo && !su_gpu_rec)
+        sg_upscale(glass_lo, glass_lw, glass_lh, glass_cx, glass_cw, s->px, s->w, s->h, s->stride);
+    else if (glass_lo || (glass_px && glass_h == ph))
+        su_backdrop(s, glass_px, glass_lo, glass_lw, glass_lh, glass_cx, glass_cw);
+    else su_fill(s, 0, 0, SU_PW, ph, SU_CARBON);
+    su_fill(s, 0, 0, 2, ph, SU_LINE);            // left edge
+    stack[depth - 1]->draw(s, now);
+}
 const uint32_t *sysui_panel(int scr_w, int scr_h, int *x, int *y, int *w, int *h, int *pitch, int *dirty_out)
 {
     int hh = scr_h > SU_HMAX ? SU_HMAX : scr_h;
     panel_ready();
     if (hh != ph) { ph = hh; dirty = 1; }
-    if (dirty && open_ && depth) {
-        uint32_t *back = panel_at(panel_front ^ 1);          // off screen until the caller shows it
-        struct surf s = { back, SU_PW, ph, SU_PW };
-        su_fill(&s, 0, 0, SU_PW, ph, SU_CARBON);
-        su_fill(&s, 0, 0, 2, ph, SU_LINE);            // left edge
-        stack[depth - 1]->draw(&s, now);
-        panel_front ^= 1;
+    if ((dirty || glass_changed) && open_ && depth) {
+        // pgl mini (mdg.h): the GPU draws the frame when it can give it in
+        // time; otherwise (busy behind the game, hung, off) the CPU does.
+        const uint32_t *gpu_px = 0;
+        static struct mdg_rec rec;
+        uint64_t t0 = sysui_panel_clock ? sysui_panel_clock() : 0;
+        panel_last_status = MDG_OFF;
+        // The glass passes have separate targets, shader state and vertices.
+        // Reuse the panel's atlas references and batches until the UI changes.
+        if (!dirty && glass_gpu && panel_retained && mdg_available && mdg_available()) {
+            rec.status = MDG_OK;
+            gpu_px = mdg_end(&rec, &panel_last_status);
+#ifndef HOST
+            glass_replays++;
+#endif
+        } else if (mdg_begin && (panel_last_status = mdg_begin(&rec, SU_PW, ph)) == MDG_OK) {
+            struct surf s = { su_gpu_px, SU_PW, ph, SU_PW };
+            su_gpu_rec = &rec;
+            panel_draw(&s);
+            su_gpu_rec = 0;
+            gpu_px = mdg_end(&rec, &panel_last_status);
+        }
+        panel_retained = glass_gpu && gpu_px;
+        glass_changed = 0;
+        if (gpu_px) panel_shown = gpu_px;
+        else {
+            uint32_t *back = panel_at(panel_front ^ 1);          // off screen until the caller shows it
+            struct surf s = { back, SU_PW, ph, SU_PW };
+            panel_draw(&s);
+            panel_front ^= 1;
+            panel_shown = panel;
+        }
+        panel_last_us = sysui_panel_clock ? (uint32_t)(sysui_panel_clock() - t0) : 0;
+        panel_frames++;
         changed = 1;
     }
     dirty = 0;
     *x = scr_w - SU_PW; *y = 0; *w = SU_PW; *h = ph; *pitch = SU_PW * 4;
     *dirty_out = changed;
     changed = 0;
-    return panel;
+    return panel_shown ? panel_shown : panel;
+}
+
+int sysui_panel_mode(uint32_t *us, unsigned *frames)
+{
+    if (us) *us = panel_last_us;
+    if (frames) *frames = panel_frames;
+    return panel_last_status;
 }
 
 // ---- kernel glue -----------------------------------------------------------------------
@@ -965,9 +1506,16 @@ const uint32_t *sysui_panel(int scr_w, int scr_h, int *x, int *y, int *w, int *h
 #include "kernel.h"
 #include "fb.h"
 #include "loader.h"
+#include "loader_int.h"
+#include "scrsave.h"
+#include "toast.h"
+#include "os_settings.h"
+#include "scene.h"
 #include "hvs.h"
 #include "homekey.h"
+#include "volkeys.h"
 #include "safestop.h"
+#include "storage_int.h"             // st_log
 
 #ifndef SYSUI_SLOT
 #define SYSUI_SLOT 3             // hvs.c overlay slot (PLATFORM_PLAN.md: NOV 4)
@@ -980,7 +1528,7 @@ __attribute__((weak)) void sysui_on_change(int open) { (void)open; }
 
 static long ms_now(void) { return (long)(read_cntpct() * 1000ULL / read_cntfrq()); }
 
-static void plane_off(void) { hvs_set_overlay(SYSUI_SLOT, 0, 0, 0, 0, 0, 0); }
+static void plane_off(void) { hvs_game_inset(0); hvs_set_overlay(SYSUI_SLOT, 0, 0, 0, 0, 0, 0); }
 // sysdrive calls only on removal / wrong-card / restored state changes.
 // This plane stays above guest windows and does not take input or pause apps.
 void sysdrive_card_notice(int state)
@@ -993,11 +1541,82 @@ void sysdrive_card_notice(int state)
     hvs_refresh();
 }
 
+static uint64_t us_clock(void) { return read_cntpct() * 1000000ULL / read_cntfrq(); }
+static int beside;
+static void glass_capture(void)
+{
+    beside = loader_live_game(cur) && os_settings_game_beside();
+    hvs_game_inset(beside ? SU_PW : 0);
+    if (beside || glass_strength <= 0) {
+        glass_drop();
+        dirty = 1;
+        return;
+    }
+    struct sg_plane sp[SCENE_MAX];
+    int n = scene_below(SCENE_PANEL, sp);
+    if (!n) { glass_drop(); dirty = 1; return; }
+    int hh = (int)height > SU_HMAX ? SU_HMAX : (int)height;
+    if (hh == MDG_GLASS_H*SG_SCALE && mdgb_glass && mdg_available && mdg_available()) {
+        int rc = mdgb_glass(sp,n,(int)width-MDG_GLASS_W*SG_SCALE,glass_strength,SU_CARBON,glass_keep,su_pal.light,glass_gpu);
+        if (rc >= 0) {
+            if (!glass_gpu) {
+                glass_drop();
+                glass_gpu = dirty = 1;
+                dbg_log("sysui: V3D dual-filter glass");
+            }
+            if (rc) { glass_changed = 1; glass_updates++; }
+            else glass_hits++;
+            return;
+        }
+    }
+    if (glass_gpu) { glass_drop(); dirty = 1; }
+    int lw, lh, cx;
+    int recycle = glass_spare && glass_lh == (hh+SG_SCALE-1)/SG_SCALE && glass_lw == SU_PW/SG_SCALE+SG_MARGIN;
+    uint32_t *lo = sg_build_small_into(sp, n, (int)width - SU_PW, SU_PW, hh, glass_strength,
+                         SU_CARBON, su_pal.light, &lw, &lh, &cx, 0, 0, recycle ? glass_spare : 0);
+    if (!lo) return;
+    if (glass_lo && glass_lw == lw && glass_lh == lh && !memcmp(lo, glass_lo, (size_t)lw * lh * 4)) {
+        if (!recycle) free(lo);
+        return;
+    }
+    if (!recycle) free(glass_spare);
+    glass_spare = glass_lo && glass_lh == lh && glass_lw == lw ? glass_lo : 0;
+    if (glass_spare) glass_lo = 0;
+    sysui_glass_take_small(lo, lw, lh, cx, SU_PW / SG_SCALE);
+}
+
+// The log says how the panel is drawn: the first frame of each opening, then
+// whenever the GPU / CPU choice or its reason changes (not every frame).
+static int log_mode = -99;
+static void panel_log(void)
+{
+    uint32_t us;
+    unsigned frames;
+    int mode = sysui_panel_mode(&us, &frames);
+    (void)frames;
+    if (mode == log_mode) return;
+    struct mdg_stats ms;
+    mdg_get_stats(&ms);
+    st_log("sysui: panel %s %s %uus (gpu %u cpu %u busy %u timeout %u fail %u full %u max %uus)",
+           mode == MDG_OK ? "GPU" : "CPU", mode == MDG_OK ? "" : mdg_status_name(mode), (unsigned)us,
+           ms.frames, ms.cpu_frames, ms.busy, ms.timeouts, ms.failures, ms.full, ms.max_us);
+    log_mode = mode;
+}
+
 void sysui_overlay_open(int page)
 {
     int was = open_;
     sysui_open(page, sysui_program_title(), sysui_program_caps());
-    if (!was) sysui_on_change(1);
+    if (!was) { log_mode = -99; glass_capture(); sysui_on_change(1); }
+}
+
+// sys_open_page: a program asked for this page (the dashboard's Settings >
+// Network). Back on it closes the panel, back to that program.
+void sysui_overlay_open_page(int page)
+{
+    int was = open_;
+    sysui_open_root(page, sysui_program_title(), sysui_program_caps());
+    if (!was) { log_mode = -99; glass_capture(); sysui_on_change(1); }
 }
 
 // A text field of the panel has the keyboard: the editing Home key is a
@@ -1008,12 +1627,28 @@ void sysui_overlay_open_remote(int page)
 {
     int was = open_;
     sysui_open_unpressed(page, sysui_program_title(), sysui_program_caps(), kbd_held());
-    if (!was) sysui_on_change(1);
+    if (!was) { glass_capture(); sysui_on_change(1); }
 }
 
 void sysui_overlay_close(void)
 {
-    if (open_) { sysui_close(); plane_off(); hvs_refresh(); sysui_on_change(0); }
+    guest_panel_close();
+    guest_tab_quit();                        // a tab app goes with the panel (docs/minidash-tabs.md)
+    if (open_) {
+        if (glass_updates) st_log("sysui: glass GPU updates %u unchanged %u retained %u",
+                                  glass_updates,glass_hits,glass_replays);
+        glass_updates = glass_hits = glass_replays = 0;
+        sysui_close(); plane_off(); hvs_refresh(); sysui_on_change(0);
+    }
+}
+
+// Home held on a game that can't go to the dashboard (worker threads): the
+// mini-dash opens straight on its Quit question, Cancel first.
+void sysui_overlay_open_quit(void)
+{
+    if (!open_) sysui_overlay_open(SYSUI_PAGE_HOME);
+    su_quit_hold_note = 1;
+    su_push(&su_page_quit);
 }
 
 void sysui_overlay_toggle(void)
@@ -1024,26 +1659,170 @@ void sysui_overlay_toggle(void)
 
 // While open, the overlay owns the keyboard: the paused loop calls this
 // instead of the program's input polling (both would drain usbhid_poll).
+void abi_kbd_report_seen(const unsigned char *r);
+// docs/minidash-tabs.md: tab apps. micro_after: open micro_requested once
+// the parked app has quit; act_after: a panel action waiting for that too.
+static int micro_after, act_after, show_parked = -1;
+static int pan_x, pan_y;                     // where the panel is on screen
+static void panel_stage(int refresh)
+{
+    int x, y, w, h, p, d;
+    if (loader_live_game(cur) && beside != os_settings_game_beside()) glass_capture();
+    if (!sysui_panel_clock) sysui_panel_clock = us_clock;
+    const uint32_t *px = sysui_panel((int)width, (int)height, &x, &y, &w, &h, &p, &d);
+    pan_x = x; pan_y = y;
+    if (d) panel_log();
+    if (d) {
+        // V3D writes its output in the non-cacheable GPU pool.
+        if (panel_last_status != MDG_OK) dcache_clean_range(px, (unsigned long)p * (unsigned long)h);
+        hvs_set_overlay(SYSUI_SLOT, px, (unsigned)w, (unsigned)h, (unsigned)p, x, y);
+        if (refresh) hvs_refresh();
+    }
+}
+static void panel_present(void) { panel_stage(1); }
+
+void sysui_surface_updated(void) { surface_updated = 1; }
+
+void sysui_prepare_frame(void)
+{
+    int uploaded = surface_updated;
+    surface_updated = 0;
+    if (!open_ || !loader_live_panel(cur) || !glass_strength || beside) return;
+    // Only the backdrop is paced. Control changes are staged on every commit.
+    if (sg_due(&glass_pacer, us_clock(), uploaded)) glass_capture();
+    panel_stage(0);
+}
+// While the browser has input there is no sysui_frame poll. Keep the
+// shared session and progress in sync without rebuilding a static panel.
+int sysui_tab_dock(void)
+{
+    if (!open_ || !media_tab()) return 0;
+    long t = ms_now();
+    if (su_media_refresh(t, 0) || (su_media_animating() && t - last_anim >= 100)) {
+        now = t; last_anim = t;
+        su_dirty();
+        panel_present();
+    }
+    return home_inset(su_media_height()) - HOME_FOOTER;
+}
+// guest.c: a tab app's first frame is up; the panel round it drops the loading card.
+void sysui_tab_first_frame(void)
+{
+    if (!open_ || !mtab_loading) return;
+    sysui_tab_hosted(mtab_hosted, 0);
+    if (!mtab_focus && sysui_tab_shows(mtab_hosted)) guest_tab_unfocus(cur);
+    panel_present();
+}
+// An embedded program can return at each cooperative checkpoint. Preserve
+// the tab, focus and deferred action until it actually exits.
+static int after_micro(int result, int *act)
+{
+    if (guest_panel_pending()) return 0;
+    sysui_tab_hosted("", 0);
+    if (!micro_after) mtab_focus = 0;
+    if (result < 0) dbg_logdec("sysui: mini app failed ", result);
+    first_hid = 1; dirty = 1; last_sig = 0;
+    abi_social_after_micro();
+    if (guest_tab_close_after()) { sysui_overlay_close(); return 0; }
+    if (guest_tab_full_after()) { mtab_attempt[0] = 0; mtab_req_tab[0] = 0; mtab_req_compact = 0; micro_after = 1; }
+    if (act_after) { *act = act_after; act_after = 0; micro_after = 0; }
+    return 1;
+}
 void sysui_overlay_frame(void)
 {
     if (!open_) return;
+    int act = SYSUI_ACT_NONE;
+    if (guest_panel_pending()) {
+        if (!after_micro(guest_panel_resume(), &act)) return;
+        if (micro_after) act = SYSUI_ACT_MICRO;
+        goto dispatch;
+    }
     unsigned keys = 0;
     kbd_poll(&keys);
     const unsigned char *hid = kbd_report();
+    abi_kbd_report_seen(hid);                // abi.c: the program underneath is brought up to date when it has the keyboard again
     // Home (HID 0x4A) / pad Guide: homekey.c decides (release = close,
     // hold = dashboard); either closes the panel.
     homekey_key(HOMEKEY_KBD, hid_has(hid, 0x4A));
     homekey_frame();
+    if (hid) volkeys_kbd_report(hid);        // volume keys work with the panel open too (volkeys.c)
+    volkeys_frame();
     if (!open_) return;
-    int act = sysui_frame(ms_now(), keys, hid);
-    if (act == SYSUI_ACT_MICRO) {
-        dbg_log("sysui: opening mini app");
-        int r = guest_micro_open(micro_requested, hid);
-        if (r < 0) dbg_logdec("sysui: mini app failed ", r);
-        first_hid = 1; dirty = 1; last_sig = 0;
+    act = sysui_frame(ms_now(), keys, hid);
+    if (act == SYSUI_ACT_VISUALISER) {
+        // SLOT_SAVER and SLOT_MICRO are independent. Leave the browser
+        // parked on this call stack, with its list, scroll and selection.
+        int parked = guest_tab_parked();
+        struct prog *owner = parked ? guest_tab_owner() : cur;
+        plane_off();
+        if (parked) guest_tab_show(0);
+        else hvs_refresh();
+        int result = scrsave_visualiser(owner);
+        if (open_) return;              // an explicit remote page jump won
+        if (owner) kbd_rebase_report(owner->hid_prev);
+        sysui_visualiser_return(ms_now());
+        glass_capture();
+        panel_present();
+        if (parked) guest_tab_show(show_parked = sysui_tab_shows(guest_tab_app()));
+        if (result < 0)
+            toast_post(0, "Visualiser unavailable", "Add a shader to the audio rotation in Settings.", 0, TT_NONE, 0);
         return;
     }
+    if (guest_tab_parked()) {                // in a parked tab app's pump (docs/minidash-tabs.md)
+        if (act == SYSUI_ACT_MICRO) {
+            int compact;
+            if (sysui_micro_tab(&compact)[0] && !strcmp(guest_tab_app(), micro_requested)) {
+                inputdev_clear_taps();
+                guest_tab_focus(mtab_focus_down);           // its tab again: back into the warm app
+                show_parked = -1;
+                panel_present();
+                return;
+            }
+            micro_after = 1;                 // one micro slot: the outer frame opens it once this one quit
+            guest_tab_quit();
+            return;
+        }
+        if (act != SYSUI_ACT_NONE) {         // the rest are for the paused program: after the app has quit
+            act_after = act;
+            guest_tab_quit();
+            return;
+        }
+        sysui_tab_hosted(guest_tab_app(), 0);
+        int show = sysui_tab_shows(guest_tab_app());
+        if (show != show_parked) { show_parked = show; guest_tab_show(show); }
+    }
+dispatch:
+    if (act == SYSUI_ACT_MICRO) {
+        do {
+            micro_after = 0;
+            int compact = 0, x, y, w, h, r;
+            const char *tid = sysui_micro_tab(&compact);
+            if (tid[0]) {
+                // A remembered tab can open before the first panel draw.
+                // Establish actual screen geometry before positioning it.
+                sysui_tab_hosted(micro_requested, 1);
+                panel_present();
+                if (sysui_tab_body(&x, &y, &w, &h)) {
+                    sysui_tab_hosted("", 0);
+                    mtab_focus = 0;
+                    return;
+                }
+                struct guest_tab gt;
+                memset(&gt, 0, sizeof gt);
+                snprintf(gt.id, sizeof gt.id, "%s", tid);
+                gt.x = pan_x + x; gt.y = pan_y + y; gt.w = (unsigned)w; gt.h = (unsigned)h; gt.compact = compact;
+                show_parked = -1;
+                r = guest_micro_open_tab(micro_requested, kbd_report(), &gt);
+            } else {
+                dbg_log("sysui: opening mini app");
+                r = guest_micro_open(micro_requested, kbd_report());
+            }
+            if (!after_micro(r, &act)) return;
+        } while (micro_after && open_);
+        if (act == SYSUI_ACT_MICRO) return;
+    }
     if (act != SYSUI_ACT_NONE) {
+        guest_tab_quit();
         plane_off();
         hvs_refresh();                       // take the panel off now
         sysui_on_change(0);
@@ -1054,12 +1833,6 @@ void sysui_overlay_frame(void)
             safestop_request_stop(act == SYSUI_ACT_SHUTDOWN ? SAFESTOP_POWEROFF : SAFESTOP_RESTART, SAFESTOP_F_TOLD);
         return;
     }
-    int x, y, w, h, p, d;
-    const uint32_t *px = sysui_panel((int)width, (int)height, &x, &y, &w, &h, &p, &d);
-    if (d) {
-        dcache_clean_range(px, (unsigned long)p * (unsigned long)h);
-        hvs_set_overlay(SYSUI_SLOT, px, (unsigned)w, (unsigned)h, (unsigned)p, x, y);
-        hvs_refresh();                       // the paused program presents nothing
-    }
+    panel_present();
 }
 #endif

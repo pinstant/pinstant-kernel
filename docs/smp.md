@@ -429,3 +429,14 @@ the foreground touchpad ownership policy must first be published as a snapshot
 that companion change and Bluetooth performance/touchpad hardware validation.
 This candidate did not change defaults; masks7/3 retain their existing meaning.
 The current default and physical evidence are recorded at the top of this page.
+
+## A quit game's snapshot removal (core 0)
+
+`snapdel_chore` (`snapdel.c`) is one more step in core 0's loop, whatever
+`SMP_CHORES` says. Quitting a game renames its suspend folder to a tombstone
+and returns; the chore removes the tombstone's files one small step every
+40 ms, each step under `L_FS` (a small file, an empty folder, or a chunk cut
+off the end of the snapshot). `sd_owner` keeps the chore and the frame path
+from stepping at once; the frame path (`snapdel_frame`, abi pump) steps only
+until the chore loop has run (`sd_bg`). Idle, the chore looks at the card's
+generation twice a second, so tombstones left by a power cut go after boot.

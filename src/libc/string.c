@@ -147,6 +147,20 @@ char *strchr(const char *s, int c)
     }
 }
 
+size_t strspn(const char *s, const char *a)
+{
+    size_t n = 0;
+    while (s[n] && strchr(a, s[n])) n++;
+    return n;
+}
+
+size_t strcspn(const char *s, const char *r)
+{
+    size_t n = 0;
+    while (s[n] && !strchr(r, s[n])) n++;
+    return n;
+}
+
 char *strrchr(const char *s, int c)
 {
     const char *r = 0;

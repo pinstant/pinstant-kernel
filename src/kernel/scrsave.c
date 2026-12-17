@@ -39,19 +39,50 @@ int scrsave_category_is_saver(const char *c)
     return c && (ieq(c, "screen savers") || ieq(c, "screensaver"));
 }
 
+static void read_rotation(struct scrsave_rotation *r, const char *js, const json_tok_t *t, int n,
+                          const char *key, const char *legacy)
+{
+    int a = json_obj_get(js, t, n, 0, key);
+    if (a < 0 || t[a].type != JSON_ARR) {
+        if (*legacy && strlen(legacy) <= 64) {
+            strcpy(r->id[0], legacy);
+            r->configured = r->count = 1;
+        }
+        return;
+    }
+    r->configured = 1;
+    for (int i = 0; i < t[a].size && r->count < SCRSAVE_MAX; ++i) {
+        int v = json_arr_get(t, n, a, i);
+        char id[66];
+        if (v < 0 || t[v].type != JSON_STR || json_str(js, &t[v], id, sizeof id) <= 0 || strlen(id) > 64) continue;
+        int k = 0;
+        while (k < r->count && strcmp(id, r->id[k])) ++k;
+        if (k == r->count) strcpy(r->id[r->count++], id);
+    }
+}
+
 int scrsave_cfg_parse(const char *js, size_t n, struct scrsave_cfg *c)
 {
+    memset(c, 0, sizeof *c);
     c->timeout_min = SCRSAVE_DEFAULT_MIN;
     c->choice[0] = 0;
+    c->music_on = 0;
+    c->music_choice[0] = 0;
     if (!js || !n) return 0;
-    json_tok_t t[64];
-    int nt = json_parse(js, n, t, 64);
+    json_tok_t t[2 * SCRSAVE_MAX + 32];
+    int nt = json_parse(js, n, t, sizeof t / sizeof t[0]);
     if (nt <= 0 || t[0].type != JSON_OBJ) return 0;
     int64_t v;
     if (json_get_int(js, t, nt, 0, "timeout_min", &v) == 0 && v >= 0 && v <= 24 * 60) c->timeout_min = (int)v;
     char ch[72];
     if (json_get_str(js, t, nt, 0, "choice", ch, sizeof ch) >= 0 && strcmp(ch, "random"))
         snprintf(c->choice, sizeof c->choice, "%s", ch);
+    if (json_get_str(js, t, nt, 0, "music_choice", ch, sizeof ch) >= 0 && ch[0] && strcmp(ch, "off")) {
+        c->music_on = 1;
+        if (strcmp(ch, "random")) snprintf(c->music_choice, sizeof c->music_choice, "%s", ch);
+    }
+    read_rotation(&c->rotation[0], js, t, nt, "rotation", c->choice);
+    read_rotation(&c->rotation[1], js, t, nt, "audio_rotation", c->music_choice);
     return 0;
 }
 
@@ -101,6 +132,7 @@ int scrsave_pick(int n, int prev, uint64_t seed)
 #include <stdlib.h>
 #include "loader.h"
 #include "loader_int.h"
+#include "inputdev.h"
 #include "kernel.h"
 #include "storage.h"
 #include "storage_int.h"
@@ -118,6 +150,8 @@ int scrsave_pick(int n, int prev, uint64_t seed)
 // without the network or the system drive simply leave them out)
 const char *nettime_timezone(void) __attribute__((weak));
 int sysupdate_store_url(char *out, size_t n) __attribute__((weak));
+// the media session (media.c; weak: builds and host tests without it play nothing)
+int media_get(const char *app, struct pin_media_status *out, uint64_t now_us) __attribute__((weak));
 
 #define IDLE_CFG_READ_S   50        // re-read the config once per idle stretch, at this idle time
 #define NET_BUSY_FRAMES   400       // > this many ethernet frames in NET_WINDOW_MS = a transfer: wait
@@ -131,8 +165,10 @@ static struct {
     struct scrsave_cfg cfg;
     int running;
     struct prog *saver, *shell;
-    int prev_pick;
-    char prev_id[72];
+    char last[2][65];                 // resume each rotation independently
+    char ids[SCRSAVE_MAX][65];        // snapshot IDs, never registry indices across a slice
+    int count, at, audio, step, preview, visualiser;
+    int held;
     // wake timing
     uint64_t t_wake_us, t_shown_us;
     int woke;
@@ -152,14 +188,15 @@ static struct {
     int slice_done;                  // the shell committed a frame in its slice
     uint64_t tick_at_us, slice_t0_us, slice_max_us;
     uint32_t slices;
-} S = { .prev_pick = -1 };
+} S;
 
 int scrsave_running(void) { return S.running; }
+const char *scrsave_running_id(void) { return S.running ? S.run_id : ""; }
 
 static void cfg_load(void)
 {
     size_t n = 0;
-    char *js = st_read_file(SCRSAVE_CFG, 4096, &n);
+    char *js = st_read_file(SCRSAVE_CFG, 9216, &n);
     scrsave_cfg_parse(js, js ? n : 0, &S.cfg);
     free(js);
     S.cfg_read = 1;
@@ -180,19 +217,49 @@ static void wake(const char *why)
     S.why = why;
     S.t_wake_us = us_now();
     S.saver->kill_req = 1;
-    abi_display_restore(S.shell);               // the dashboard is back at the next vblank
+    if (S.visualiser) abi_display_reveal(S.shell);
+    else abi_display_restore(S.shell);
     S.t_shown_us = us_now();
 }
 
-void scrsave_event(struct prog *p, int type, int value, int value2)
+// The OS already handles consumer media and volume keys before dispatch.
+int media_send(const char *, int, uint32_t, uint32_t, int64_t, const void *, uint32_t) __attribute__((weak));
+void su_saver_media(int active) __attribute__((weak));
+
+int scrsave_event(struct prog *p, int type, int code, int value, int value2)
 {
+    if (S.running && p == S.saver && !S.woke) {
+        int pad = type == PIN_EV_PAD_BUTTON;
+        if (pad || type == PIN_EV_KEY_DOWN || type == PIN_EV_KEY_UP) {
+            int down = pad ? value != 0 : type == PIN_EV_KEY_DOWN;
+            int action = code == (pad ? PIN_PAD_LB : 0x50) ? 1 :
+                         code == (pad ? PIN_PAD_RB : 0x4f) ? 2 :
+                         code == (pad ? PIN_PAD_UP : 0x52) ? 3 :
+                         code == (pad ? PIN_PAD_DOWN : 0x51) ? 4 : 0;
+            if (action) {
+                int mask = 1 << (action + pad * 4);
+                if (!down) { S.held &= ~mask; return 1; }
+                if (S.held & mask) return 1;
+                S.held |= mask;
+                touch();
+                if (action <= 2) {
+                    if (media_send) media_send(0, 1, PIN_MEDIA_SRC_OS,
+                        action == 1 ? PIN_MEDIA_CMD_PREV : PIN_MEDIA_CMD_NEXT, 0, 0, 0);
+                } else if (S.count > 0 && !S.step && (S.count > 1 || S.at < 0)) {
+                    S.step = action == 3 ? 1 : -1;
+                    p->kill_req = 1; // tear down only the saver, keep the owner parked
+                }
+                return 1;
+            }
+        }
+    }
     static uint32_t m_acc;
     static uint64_t m_last;
     int act;
     if (type == PIN_EV_MOUSE_MOVE) act = scrsave_mouse_travel(&m_acc, &m_last, us_now() / 1000, value, value2);
     else if (type == PIN_EV_MOUSE_WHEEL) act = value != 0 || value2 != 0;
     else act = scrsave_is_activity(type, value);
-    if (!act) return;
+    if (!act) return 0;
     touch();
     if (S.running && p == S.saver && (type != PIN_EV_KEY_UP)) {   // a release of a key held at start doesn't wake
         static const char *names[] = { [PIN_EV_KEY_DOWN] = "input: key", [PIN_EV_MOUSE_MOVE] = "input: mouse move",
@@ -200,6 +267,7 @@ void scrsave_event(struct prog *p, int type, int value, int value2)
                                        [PIN_EV_PAD_BUTTON] = "input: pad button", [PIN_EV_PAD_AXIS] = "input: pad stick" };
         wake(type >= 0 && type < (int)(sizeof names / sizeof names[0]) && names[type] ? names[type] : "input");
     }
+    return 0;
 }
 
 int scrsave_wake_home(void)
@@ -221,18 +289,40 @@ void scrsave_inhibit(struct prog *p, int on)
     else if (S.inhibit_by == p) S.inhibit_by = 0;
 }
 
-// Installed screensavers: indices into the games registry.
-static int list_savers(int *out, int max)
+// Is anything playing (a media session in PLAYING)? Music visualisers are
+// for then, and the network that streams it is not a transfer to protect.
+static int media_playing(void)
 {
-    int n = 0;
-    for (int i = 0; i < games_all_count() && n < max; i++) {
-        game_info_t gi;
-        int type = 0;
-        if (games_internal(i, &gi, 0, &type, 0)) continue;
-        if (type != 3 /* GT_APP */ || !gi.playable || !scrsave_category_is_saver(gi.category)) continue;
-        out[n++] = i;
+    if (!media_get) return 0;
+    struct pin_media_status st;
+    memset(&st, 0, sizeof st);
+    st.size = sizeof st;
+    return media_get(0, &st, us_now()) == 0 && st.state == PIN_MEDIA_PLAYING;
+}
+
+static int saver_info(int i, game_info_t *info)
+{
+    int type = 0;
+    return i >= 0 && !games_internal(i, info, 0, &type, 0) && type == 3 &&
+           info->playable && scrsave_category_is_saver(info->category);
+}
+
+// Resolve installed, runnable members in the order the user added them.
+// New installations inherit the original catalogue until a list is edited.
+static void rotation(int audio)
+{
+    const struct scrsave_rotation *r = &S.cfg.rotation[audio];
+    int n = r->configured ? r->count : games_all_count();
+    S.count = 0;
+    S.at = -1;
+    S.audio = audio;
+    for (int k = 0; k < n && S.count < SCRSAVE_MAX; k++) {
+        game_info_t g;
+        int i = r->configured ? games_find(r->id[k]) : k;
+        if (!saver_info(i, &g) || (audio && !g.music_viz) || (!r->configured && !audio && g.music_viz)) continue;
+        if (!strcmp(S.last[audio], g.id)) S.at = S.count;
+        snprintf(S.ids[S.count++], sizeof S.ids[0], "%s", g.id);
     }
-    return n;
 }
 
 static void build_args(char *a, size_t n, int preview)
@@ -254,26 +344,13 @@ static void build_args(char *a, size_t n, int preview)
     if (preview && k < n) snprintf(a + k, n - k, "%spreview=1", k ? " " : "");
 }
 
-int scrsave_run(struct prog *shell, const char *id, int preview)
+static int launch_member(const char *id)
 {
-    if (S.running) return PIN_E_BUSY;
-    if (!storage_mounted()) return PIN_E_NOENT;
-    if (!S.cfg_read) cfg_load();
-    int idx[64], n = list_savers(idx, 64), gi = -1;
-    if (!n) return PIN_E_NOENT;
-    if (!id || !id[0]) id = S.cfg.choice;
-    if (id[0]) {
-        int f = games_find(id);
-        for (int k = 0; k < n; k++) if (idx[k] == f) gi = f;
-    }
-    if (gi < 0) {                                // random, or the chosen one is gone
-        int pk = scrsave_pick(n, S.prev_pick, read_cntpct());
-        S.prev_pick = pk;
-        gi = idx[pk];
-    }
+    int gi = games_find(id);
     game_info_t info;
     const char *entry = "game.elf";
-    games_internal(gi, &info, &entry, 0, 0);
+    if (!saver_info(gi, &info) || (S.audio && !info.music_viz) ||
+        games_internal(gi, &info, &entry, 0, 0)) return PIN_E_NOENT;
     // a data-only screensaver (a shader package) is run by its engine, in the package's own folders
     const char *run_id = info.id;
     if (games_saver_engine(gi, &run_id, &entry) < 0) return PIN_E_NOENT;
@@ -281,7 +358,40 @@ int scrsave_run(struct prog *shell, const char *id, int preview)
     snprintf(gdir, sizeof gdir, PIN_GAMES "/%s", info.id);
     snprintf(sdir, sizeof sdir, PIN_SAVES "/%s", info.id);
     st_mkdir_p(sdir);
-    build_args(args, sizeof args, preview);
+    build_args(args, sizeof args, S.preview);
+    S.err[0] = 0;
+    snprintf(S.run_id, sizeof S.run_id, "%s", info.id);
+    if (S.at >= 0 && (S.audio || !S.preview))
+        snprintf(S.last[S.audio], sizeof S.last[0], "%s", info.id);
+    S.tick_at_us = us_now() + SCRSAVE_TICK_MS * 1000ULL;
+    st_log("scrsave: %s %s%s", S.preview ? "previewing" : "starting", info.id, S.audio ? " (audio rotation)" : "");
+    return loader_run_saver(run_id, gdir, sdir, entry, args, &S.saver, S.err, sizeof S.err);
+}
+
+static int run_saver(struct prog *shell, const char *id, int preview, int visualiser)
+{
+    if (S.running) return PIN_E_BUSY;
+    if (!storage_mounted()) return PIN_E_NOENT;
+    if (preview || !S.cfg_read) cfg_load();
+    int explicit_id = id && *id;
+    rotation(visualiser || (!explicit_id && media_playing()));
+    if (explicit_id) {
+        game_info_t g;
+        if (!saver_info(games_find(id), &g)) return PIN_E_NOENT;
+        S.at = -1; // previews outside the list can still jump to its first/last member
+        for (int i = 0; i < S.count; ++i) if (!strcmp(id, S.ids[i])) S.at = i;
+    } else {
+        if (!S.count) {
+            if (!preview) S.next_try_us = us_now() + 5000000ULL;
+            return PIN_E_NOENT;
+        }
+        S.at = (S.at + 1) % S.count;
+        id = S.ids[S.at];
+    }
+    S.preview = preview;
+    S.visualiser = visualiser;
+    S.held = S.step = 0;
+    S.saver = 0;
 
     S.shell = shell;
     S.woke = 0;
@@ -291,16 +401,27 @@ int scrsave_run(struct prog *shell, const char *id, int preview)
     S.tick = !preview;                           // a Preview is the shell's own call: it waits for the end
     S.slices = 0;
     S.slice_max_us = 0;
-    S.err[0] = 0;
-    snprintf(S.run_id, sizeof S.run_id, "%s", info.id);
 #if USE_AUDIO
-    audio_mute(1);                               // screensavers are silent; the shell's queue is kept
+    audio_mute(1); // mute the foreground queue, leave the background player running
 #endif
     S.t0 = us_now();
-    S.tick_at_us = S.t0 + SCRSAVE_TICK_MS * 1000ULL;
-    st_log("scrsave: %s %s after %llu s idle", preview ? "previewing" : "starting", info.id,
-           (unsigned long long)((S.t0 - S.last_input_us) / 1000000));
-    return after_run(loader_run_saver(run_id, gdir, sdir, entry, args, &S.saver, S.err, sizeof S.err));
+    return after_run(launch_member(id));
+}
+
+int scrsave_run(struct prog *shell, const char *id, int preview)
+{
+    return run_saver(shell, id, preview, 0);
+}
+
+// A manual start uses the preview lifecycle (no dashboard background
+// slices). Control returns to the mini-dash, possibly inside a parked tab.
+int scrsave_visualiser(struct prog *owner)
+{
+    if (!owner || (owner->slot != SLOT_SHELL && owner->slot != SLOT_GAME)) return PIN_E_BUSY;
+    struct prog *caller = cur;
+    int result = run_saver(owner, 0, 1, 1);
+    cur = caller;                       // finish and rotation restore the display owner
+    return result == -9 && S.woke ? 0 : result;
 }
 
 // The screensaver's run is over (its exit code): the shell carries on.
@@ -309,6 +430,7 @@ static int finish(int code, int shell_alive)
 {
     uint64_t t_back = us_now();
     struct prog *shell = S.shell;
+    if (su_saver_media) su_saver_media(0);
     S.running = 0;
     S.parked = 0;
     if (shell_alive) {
@@ -316,7 +438,10 @@ static int finish(int code, int shell_alive)
         // delivered as a KEY_DOWN (its later release arrives as KEY_UP)
         if (S.saver) memcpy(shell->hid_prev, S.saver->hid_prev, sizeof shell->hid_prev);
         cur = shell;
-        abi_display_restore(shell);
+        // Event consumption alone leaves per-player snapshot taps pending.
+        inputdev_clear_taps();
+        if (S.visualiser) abi_display_reveal(shell);
+        else abi_display_restore(shell);
     }
 #if USE_AUDIO
     audio_mute(0);
@@ -331,7 +456,7 @@ static int finish(int code, int shell_alive)
     if (S.slices)
         st_log("scrsave: %u background slices for the dashboard, longest %llu us", (unsigned)S.slices,
                (unsigned long long)S.slice_max_us);
-    if (shell_alive)
+    if (shell_alive && !S.visualiser)
         abi_event_push(shell, PIN_EV_RESUMED_DRAFT, 0, (int)((t_back - S.t0) > 0x7fffffffULL ? 0x7fffffff : (t_back - S.t0)));
     touch();
     if (code < 0 && !S.woke) S.next_try_us = us_now() + 60ULL * 1000000;   // broken: not every frame
@@ -342,6 +467,14 @@ static int finish(int code, int shell_alive)
 // shell's background slice begins, it returns from its pause point now.
 static int after_run(int code)
 {
+    // Loop on the owner's stack. No recursive launches or intervening
+    // display restore, RESUMED event or audio toggle when changing shader.
+    while (code != LOADER_PARKED && S.step && !S.woke) {
+        S.at = S.at < 0 ? (S.step > 0 ? 0 : S.count - 1) : (S.at + S.step + S.count) % S.count;
+        S.step = S.held = 0;            // the new guest blocks held inputs on entry
+        cur = S.shell;
+        code = launch_member(S.ids[S.at]);
+    }
     if (code == LOADER_PARKED) {
         S.parked = 1;
         S.slice_done = 0;
@@ -400,7 +533,8 @@ void scrsave_shell_gone(void)
 }
 
 // Ethernet transfers (downloads, remote installs) keep the dashboard busy:
-// the screensaver would freeze them. Counted per NET_WINDOW_MS.
+// the screensaver would freeze them. Counted per NET_WINDOW_MS. Not asked
+// while media plays (scrsave_frame).
 static int net_busy(void)
 {
     uint64_t now = st_ms();
@@ -424,6 +558,11 @@ void scrsave_frame(struct prog *p)
     if (S.running) {
         if (p == S.saver) {
             wifi_kernel_frame();                 // screensavers may use the network (Wi-Fi too)
+            // Input reports already generate edges. Only bridge held controls
+            // across the first poll of a replacement, whose HID history is
+            // empty. The release may have happened while the app loaded.
+            if (!S.step) S.held = 0;
+            if (su_saver_media && !S.woke && !S.step) su_saver_media(1);
             if (S.tick && !S.woke && !p->kill_req && us_now() >= S.tick_at_us)
                 prog_park(p);                    // agent D: the shell's slice; returns when it is over
         }
@@ -436,7 +575,9 @@ void scrsave_frame(struct prog *p)
     if (!S.cfg_read && idle >= IDLE_CFG_READ_S * 1000000ULL) cfg_load();
     if (!S.cfg_read || !S.cfg.timeout_min) return;
     if (idle < (uint64_t)S.cfg.timeout_min * 60000000ULL || now < S.next_try_us) return;
-    if (net_busy()) return;
+    // a stream that is playing (DLNA, internet radio) is not a transfer the saver would freeze:
+    // the player keeps running in the background under it
+    if (!media_playing() && net_busy()) return;
     if (p->kill_req || p->quit_deadline) return;
     scrsave_run(p, 0, 0);
 }

@@ -55,6 +55,52 @@ int bg_account(const struct bg_cfg *c, struct bg_acct *a, int kind, uint32_t use
 // Index of the next app to consider after `last` among n (round robin over
 // the usable ones; -1 = none). usable[i] = loaded, ready, not parked.
 int bg_next(const int *usable, int n, int last);
+// Eviction when every background slot is full: the least recently used slot
+// among the evictable ones (-1 = none), and whether `want` may evict at all.
+int bg_victim(const int *evictable, const uint64_t *used_us, int n);
+int bg_may_evict_for(int was_evicted, int asked);
+
+// ---- the background program pool (pure) ----------------------------------
+// Background instances get their memory from a pool of 4 MB granules over
+// two free RAM regions (PLATFORM_PLAN.md 1a): the 64 MB at 0x1400_0000 and
+// the RAM from 0x3000_0000 (above the firmware DTB) to the ARM RAM end the
+// firmware reports (gpu_mem decides it; measured on the 4 GB Pi 400 with
+// gpu_mem=64: 0x3BF0_0000, so whole granules to 0x3BBF_FFFF, 188 MB). 63 granules, 252 MB there (the old
+// estimate 0x3B40_0000 is mmu.c's fallback: 61, 244 MB). An instance gets
+// the size its manifest declares ("background_memory_mb", default 32, at
+// most 64), contiguous, in one region.
+#define BGPOOL_GRANULE   0x400000ULL
+#define BGPOOL_LO_BASE   0x14000000ULL
+#define BGPOOL_LO_END    0x1C000000ULL     // the GPU pool above (v3d_pool.h)
+// 0x1800_0000..0x1BFF_FFFF was the built-in Quake's pak0.pak (config.txt
+// initramfs). OS 7.2 retired that Quake and sysboot's config repair drops the
+// line (bootcfg_drop_pak); a console not yet repaired still has the firmware
+// copy the pak there before the kernel starts, which nothing reads, so the
+// pool may overwrite it.
+#define BGPOOL_HI_BASE   0x30000000ULL     // the firmware DTB area below
+#define BGPOOL_HI_CAP    0x3C000000ULL     // never past this (1 GB minus the smallest gpu_mem split)
+#define BGPOOL_MAX       96                // granules
+#define BGPOOL_DEFAULT_MB 32
+#define BGPOOL_MAX_MB    64
+struct bgpool {
+    unsigned n;                            // granules
+    uint64_t addr[BGPOOL_MAX];
+    int8_t owner[BGPOOL_MAX];              // record using it, -1 = free
+};
+// The pool over the two regions; arm_ram_end cuts the upper one.
+void bgpool_init(struct bgpool *p, uint64_t arm_ram_end);
+// Granules for a manifest size (0 = default; rounded up; capped).
+unsigned bgpool_granules(int mb);
+// Where `need` granules go: the first granule, or -1 (no room even by
+// eviction). *victims: records (bit i = record i) to evict first, 0 when
+// free granules fit. Free space first; otherwise the window whose most
+// recently used victim is the oldest (least recently used first), then the
+// one with the fewest victims. evictable[r]: record r may go (not playing,
+// buffering, in a session or holding commands); used_us[r]: its last use.
+int bgpool_place(const struct bgpool *p, unsigned need, const int *evictable, const uint64_t *used_us, int nrec, uint32_t *victims);
+void bgpool_claim(struct bgpool *p, int first, unsigned need, int rec);
+void bgpool_release(struct bgpool *p, int rec);
+unsigned bgpool_free(const struct bgpool *p);     // granules
 
 // ---- kernel part ---------------------------------------------------------
 #ifndef BGSCHED_HOST
@@ -67,7 +113,7 @@ int bg_next(const int *usable, int n, int last);
 #include "pin_abi.h"
 #define ABI_RC7_N      ((PIN_ABI_SIZE_1_0 - 16) / 8)
 #define ABI_EXT_SKIP   (98 - ABI_RC7_N)
-#define ABI_EXT_N      (ABI_EXT_SKIP + 53)                                // 98..150
+#define ABI_EXT_N      (ABI_EXT_SKIP + 54)                                // 98..151
 enum { EXT_THEME = ABI_EXT_SKIP, EXT_BADGE, EXT_NOTIFY_AT, EXT_BACKGROUND, EXT_TOAST, EXT_ROUTE_TAKE,
        EXT_VIN_CREATE, EXT_VIN_PUSH, EXT_VIN_RELEASE, EXT_VIN_DESTROY,     // 104..107: virtual input (docs/virtual-input.md)
        EXT_REQ_QUIT, EXT_REQ_SUSPEND, EXT_LOADING, EXT_SUSPEND_CARD,       // 108..111: app lifecycle (E's merge)
@@ -76,8 +122,9 @@ enum { EXT_THEME = ABI_EXT_SKIP, EXT_BADGE, EXT_NOTIFY_AT, EXT_BACKGROUND, EXT_T
        EXT_AAC0 = EXT_UDP_QUEUE0 + 3, EXT_AUDIO0 = EXT_AAC0 + 4,           // 123..126 aac, 127..140 audio (rc11)
        EXT_MEDIA0 = EXT_AUDIO0 + 14,                                    // 141..145 media session
        EXT_MIGRATE0 = EXT_MEDIA0 + 5, EXT_GROUP = EXT_MIGRATE0 + 3,
-       EXT_PLAYER = EXT_GROUP + 1, EXT_END = EXT_PLAYER + 1 };           // 150 player input (denied in background)
-_Static_assert(EXT_END == ABI_EXT_N, "ext[] covers entries 98..150");
+       EXT_PLAYER = EXT_GROUP + 1,                                       // 150 player input (denied in background)
+       EXT_AUDIO_VIZ = EXT_PLAYER + 1, EXT_END = EXT_AUDIO_VIZ + 1 };   // 151 music visualiser read (rc18)
+_Static_assert(EXT_END == ABI_EXT_N, "ext[] covers entries 98..151");
 // Entry ix (98..) of the kernel's full table (abi.c's abi_v1x.ext).
 #define ABI_FULL_EXT(full, ix) (((void *const *)(const void *)((const char *)(full) + 16))[(ix)])
 // The background instance at a present: does it have music playing (it keeps
@@ -100,6 +147,9 @@ int bgsched_migration_quiesce(int enable); /* explicit stop; suppress autoload *
 const void *bgsched_get_abi(uint32_t major, uint32_t min_size);
 // A background instance's id, if p is one (for toasts / badges).
 int  bgsched_is_bg(const struct prog *p);
+// agent D (liverun.c): the slice timer (CNTHP) for a game running under the dashboard; us = 0 stops it.
+int  bgsched_slice_timer_ok(void);
+void bgsched_slice_timer(uint32_t us);
 // Separate tick-stack memory, valid only for the exact currently running owner.
 int bgsched_stack_range_ok(const struct prog *p, const void *m, uint64_t n);
 // pinctl perf: {"<id>":{"cpu_ms":..,"ticks":..,...},...} into out. Length.

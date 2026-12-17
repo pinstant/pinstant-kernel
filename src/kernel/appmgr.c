@@ -5,6 +5,7 @@
 #include "storage_int.h"
 #include "games.h"
 #include "suspend.h"
+#include "artcache.h"
 #include "../fatfs/ff.h"
 
 #include <stdio.h>
@@ -360,6 +361,7 @@ int appmgr_uninstall(const char *id, uint32_t flags)
     if (to_trash(src, CARD_TRASH, id, "app") < 0) return refuse(PIN_E_IO, "%sCouldn't remove the app folder", "");
     snprintf(src, sizeof src, "%s/%s", SUSPEND_DIR, id);       // a snapshot this kernel can't restore
     to_trash(src, CARD_TRASH, id, "suspend");
+    artcache_remove(id);                       // the screenshot kept as its card art
     if (!(flags & PIN_UNINSTALL_KEEP_SAVES)) {
         snprintf(src, sizeof src, "%s/%s", PIN_SAVES, id);
         to_trash(src, CARD_TRASH, id, "saves");
@@ -368,6 +370,7 @@ int appmgr_uninstall(const char *id, uint32_t flags)
             to_trash(src, KEY_TRASH, id, "local");
         }
     }
+    games_path_changed(PIN_GAMES);
     games_rescan();                            // gone from app_scan now
     appmgr_forget(id);
 

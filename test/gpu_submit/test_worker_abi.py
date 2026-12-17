@@ -9,6 +9,26 @@ prefix=r'''
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+// (agent D) a game running on under the dashboard (liverun.c) is not part of this test: never one
+#define liverun_is(p) 0
+#define liverun_can(p) 0
+#define liverun_wanted(p) 0
+#define liverun_game() 0
+#define liverun_poll(p) 0
+#define liverun_present(p, pl, n, nowait) 0
+#define liverun_quit(g, ms) 0
+#define liverun_to_front(p) (&(p)->ctx)
+#define liverun_request(p) ((void)(p))
+#define liverun_enter(p) ((void)(p))
+#define liverun_drop(p) ((void)(p))
+#define liverun_pump(p) ((void)(p))
+#define liverun_yield(p) ((void)(p))
+#define liverun_gpu_gate(p) ((void)(p))
+#define liverun_gpu_done(p) ((void)(p))
+#define liverun_wait_flip(p) ((void)(p))
+#define liverun_sleep_until(p, t) ((void)(p))
+#define liverun_front_built() ((void)0)
+#define liverun_front_wait() ((void)0)
 #include "pin_abi.h"
 #include "gpu_submit_check.h"
 #include "v3d.h"

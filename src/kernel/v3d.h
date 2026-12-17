@@ -54,6 +54,8 @@ struct v3d_submit_csd { uint32_t cfg[7]; };
 
 int  v3d_init(void);                         // power, clocks, ident, MMU; 1 = up
 int  v3d_up(void);
+// Scanout may also be a CPU buffer outside the identity-mapped arenas.
+int v3d_pool_contains(const void *buf, uint32_t size);
 uint32_t v3d_pool_used(void);
 void v3d_pool_stats(uint32_t bytes[2], uint32_t used[2], uint32_t arena_peak[2], uint32_t *peak);   /* per arena, and the total peak since boot */
 uint32_t v3d_pool_size(void);

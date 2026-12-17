@@ -137,32 +137,166 @@ static inline size_t bootcfg_add_ramdisk(const char *in, size_t n, char *out, si
     return l + n;
 }
 
-// Quake's pak moved from 256 MB to 384 MB (agent F, 2026-12-06,
-// PLATFORM_PLAN 1a: the kernel image may now grow to 0x1200_0000). Rewrites
-// only an exact "initramfs pak0.pak 0x10000000" line (leading blanks and a
-// \r are kept) to 0x18000000; every other byte stays. The same length, so
-// out may be in (in place). 0 = no such line (or out too small): left alone.
-// Idempotent: the new line doesn't match. At most 8 such lines are rewritten
-// (a real config.txt has one per [section]); any past the 8th are left alone.
-static inline size_t bootcfg_move_pak(const char *in, size_t n, char *out, size_t cap)
+// OS 7.2: the built-in Quake is retired, so the firmware no longer needs to
+// load its pak. Removes every line that is exactly "initramfs pak0.pak <addr>"
+// (leading blanks allowed, LF or CRLF, any address), and a "# Quake ..."
+// comment line right above one. Every other byte stays, in order. out may be
+// in (it only shrinks). Returns the new length, or 0 = no such line (or out
+// too small): left alone. Idempotent: the result has no such line.
+static inline int bootcfg_is_pak_line(const char *s, size_t n)
 {
-    static const char old_line[] = "initramfs pak0.pak 0x10000000";
-    const size_t ol = sizeof old_line - 1, at = ol - 8;      // offset of "10000000"
-    size_t hit[8], nh = 0;
+    static const char pre[] = "initramfs pak0.pak ";
+    const size_t pl = sizeof pre - 1;
+    while (n && (*s == ' ' || *s == '\t')) s++, n--;
+    if (n <= pl || memcmp(s, pre, pl)) return 0;
+    for (size_t i = pl; i < n; i++) if (s[i] == ' ' || s[i] == '\t') return 0;   // one word: the address
+    return 1;
+}
+static inline size_t bootcfg_drop_pak(const char *in, size_t n, char *out, size_t cap)
+{
+    size_t o = 0, prev_s = 0, prev_o = 0;
+    int found = 0, prev_quake = 0;
+    if (n > cap) return 0;
     for (size_t i = 0; i < n; ) {
         size_t e = i;
         while (e < n && in[e] != '\n') e++;
         size_t le = e;
         if (le > i && in[le - 1] == '\r') le--;
+        size_t next = e < n ? e + 1 : n;
+        if (bootcfg_is_pak_line(in + i, le - i)) {
+            found = 1;
+            if (prev_quake) o = prev_o;                   // its "# Quake ..." comment goes with it
+            prev_quake = 0;
+            i = next;
+            continue;
+        }
         size_t s = i;
         while (s < le && (in[s] == ' ' || in[s] == '\t')) s++;
-        if (le - s == ol && !memcmp(in + s, old_line, ol) && nh < 8) hit[nh++] = s + at;
-        i = e < n ? e + 1 : n;
+        prev_quake = le - s >= 7 && !memcmp(in + s, "# Quake", 7);
+        prev_s = i; prev_o = o;
+        if (out != in || o != i) memmove(out + o, in + i, next - i);
+        o += next - i;
+        i = next;
     }
-    if (!nh || n > cap) return 0;
-    if (out != in) memcpy(out, in, n);
-    for (size_t k = 0; k < nh; k++) out[hit[k]] = '1', out[hit[k] + 1] = '8';
-    return n;
+    (void)prev_s;
+    return found ? o : 0;
+}
+
+// ---- overclock ceilings (docs/performance.md) ---------------------------------
+// One managed block, the only lines of config.txt / tryboot.txt the OS
+// writes for performance. It holds arm_freq, v3d_freq and over_voltage, inside
+// its own [all] (so an earlier [pi4] or other filter can't swallow it, nor it
+// anything below). force_turbo is never written. Stock = no block at all.
+#include "perfgov.h"
+#define BOOTCFG_PERF_BEGIN "# >>> pinstant perf (managed by the OS: Settings > Performance) >>>"
+#define BOOTCFG_PERF_END   "# <<< pinstant perf <<<"
+
+// Line i..: its end (index of '\n' or n) and its text without a \r.
+static inline size_t bootcfg_line(const char *in, size_t n, size_t i, size_t *le)
+{
+    size_t e = i;
+    while (e < n && in[e] != '\n') e++;
+    *le = e > i && in[e - 1] == '\r' ? e - 1 : e;
+    return e;
+}
+
+// The block's bytes [*b, *e) (from the start of the begin line to past the end
+// line's newline). 0 = none (or a begin without an end: treated as none and left alone).
+static inline int bootcfg_perf_find(const char *in, size_t n, size_t *b, size_t *e)
+{
+    static const char bl[] = BOOTCFG_PERF_BEGIN, el[] = BOOTCFG_PERF_END;
+    int in_block = 0;
+    for (size_t i = 0; i < n; ) {
+        size_t le, end = bootcfg_line(in, n, i, &le);
+        size_t next = end < n ? end + 1 : n;
+        if (!in_block && le - i == sizeof bl - 1 && !memcmp(in + i, bl, sizeof bl - 1)) { *b = i; in_block = 1; }
+        else if (in_block && le - i == sizeof el - 1 && !memcmp(in + i, el, sizeof el - 1)) { *e = next; return 1; }
+        i = next;
+    }
+    return 0;
+}
+
+static inline int bootcfg_atoi(const char *s, size_t n, int *v)
+{
+    int x = 0;
+    if (!n) return -1;
+    for (size_t i = 0; i < n; i++) { if (s[i] < '0' || s[i] > '9' || x > 100000) return -1; x = x * 10 + (s[i] - '0'); }
+    *v = x;
+    return 0;
+}
+
+// The ceilings the block sets (stock for anything it doesn't). 1 = a block.
+static inline int bootcfg_get_perf(const char *in, size_t n, struct perf_ceil *c)
+{
+    size_t b, e;
+    c->arm = PERF_ARM_STOCK; c->v3d = PERF_V3D_STOCK; c->ov = 0;
+    if (!in || !bootcfg_perf_find(in, n, &b, &e)) return 0;
+    for (size_t i = b; i < e; ) {
+        size_t le, end = bootcfg_line(in, e, i, &le);
+        const char *eq = memchr(in + i, '=', le - i);
+        if (eq) {
+            size_t kl = (size_t)(eq - (in + i));
+            const char *v = eq + 1;
+            size_t vl = (size_t)(in + le - v);
+            int x;
+            if (!bootcfg_atoi(v, vl, &x)) {
+                if (kl == 8 && !memcmp(in + i, "arm_freq", 8)) c->arm = x;
+                else if (kl == 8 && !memcmp(in + i, "v3d_freq", 8)) c->v3d = x;
+                else if (kl == 12 && !memcmp(in + i, "over_voltage", 12)) c->ov = x;
+            }
+        }
+        i = end < e ? end + 1 : e;
+    }
+    return 1;
+}
+
+static inline size_t bootcfg_put(char *o, size_t k, size_t cap, const char *s, size_t n)
+{
+    if (k + n <= cap) memcpy(o + k, s, n);
+    return k + n;
+}
+static inline size_t bootcfg_put_kv(char *o, size_t k, size_t cap, const char *key, int v, const char *nl)
+{
+    char d[12]; int m = 0;
+    do { d[m++] = (char)('0' + v % 10); v /= 10; } while (v && m < 11);
+    k = bootcfg_put(o, k, cap, key, strlen(key));
+    while (m) { char ch = d[--m]; k = bootcfg_put(o, k, cap, &ch, 1); }
+    return bootcfg_put(o, k, cap, nl, strlen(nl));
+}
+
+// Sets the ceilings c (clamped to the hard limits first; stock removes the
+// block): the block is replaced where it is, or appended at the end, in the
+// file's line endings. Nothing outside the block changes. 0 = nothing to
+// change (already so; idempotent) or out too small: leave the file alone.
+static inline size_t bootcfg_set_perf(const char *in, size_t n, const struct perf_ceil *want, char *out, size_t cap)
+{
+    struct perf_ceil c = *want;
+    int stock = perf_ceil_clamp(&c);
+    size_t b = n, e = n;
+    int has = in && bootcfg_perf_find(in, n, &b, &e);
+    if (!has && stock) return 0;
+    const char *nl = "\n";
+    for (size_t i = 0; in && i < n; i++) if (in[i] == '\n') { if (i && in[i - 1] == '\r') nl = "\r\n"; break; }
+    size_t k = 0;
+    k = bootcfg_put(out, k, cap, in, b);                       // everything before
+    if (!stock) {
+        if (b && in[b - 1] != '\n') k = bootcfg_put(out, k, cap, nl, strlen(nl));   // the last line had no newline
+        k = bootcfg_put(out, k, cap, BOOTCFG_PERF_BEGIN, sizeof BOOTCFG_PERF_BEGIN - 1);
+        k = bootcfg_put(out, k, cap, nl, strlen(nl));
+        k = bootcfg_put(out, k, cap, "[all]", 5);
+        k = bootcfg_put(out, k, cap, nl, strlen(nl));
+        k = bootcfg_put_kv(out, k, cap, "arm_freq=", c.arm, nl);
+        k = bootcfg_put_kv(out, k, cap, "v3d_freq=", c.v3d, nl);
+        k = bootcfg_put_kv(out, k, cap, "over_voltage=", c.ov, nl);
+        k = bootcfg_put(out, k, cap, "[all]", 5);
+        k = bootcfg_put(out, k, cap, nl, strlen(nl));
+        k = bootcfg_put(out, k, cap, BOOTCFG_PERF_END, sizeof BOOTCFG_PERF_END - 1);
+        k = bootcfg_put(out, k, cap, nl, strlen(nl));
+    }
+    if (has) k = bootcfg_put(out, k, cap, in + e, n - e);      // everything after
+    if (k > cap) return 0;
+    if (has && k == n && !memcmp(out, in, n)) return 0;       // the same block already
+    return k;                                                  // (a file that was only the block: 0, left alone)
 }
 
 #endif

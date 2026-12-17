@@ -1,6 +1,6 @@
 // pgl_soft.c - reference software rasteriser back-end for pgl.
 // Same interface as pgl_v3d.c; renders into an RGBA buffer that the host
-// test harness dumps as PPM, or (on the Pi, PGL_SOFT=1) shows via
+// test harness dumps as PPM (host only since the built-in Quake was retired), via
 // pgl_soft_present(). Slow and simple on purpose: it is the reference the
 // GPU back-end is compared with. GPL-2.0-or-later.
 

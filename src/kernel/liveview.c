@@ -2,6 +2,7 @@
 #include "liveview.h"
 #include "still.h"
 #include "suspend.h"
+#include "artcache.h"                    // the screenshot kept as card art (its path)
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -10,6 +11,7 @@
 // ---- what the rest of the kernel gives us (faked in test/liveview_host) ----
 // The app's RGB planes as shown now, composited into dst (hvs.c); -> planes used.
 unsigned hvs_hold_compose(void *dst, unsigned w, unsigned h, unsigned stride);
+unsigned hvs_compose_planes(void *dst, unsigned w, unsigned h, unsigned stride, const struct app_plane_hw *p, int n);
 void     dcache_clean_range(const void *p, unsigned long n);
 int64_t  st_wall_time(void);
 void     st_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -60,12 +62,24 @@ static struct {
 static void forget(void) { memset(&lv, 0, sizeof lv); }
 static int  is(const char *key) { return key && key[0] && !strcmp(lv.key, key); }
 static void still_path(char *o, size_t n, const char *key) { snprintf(o, n, SUSPEND_DIR "/%s/" STILL_FILE, key); }
+static void art_path(char *o, size_t n, const char *key) { snprintf(o, n, ARTCACHE_DIR "/%s/" ARTCACHE_FILE, key); }
 const char *liveview_key(void) { return lv.have_frame ? lv.key : ""; }
 
+static void capture(const char *key, int owns_display, unsigned n);
 void liveview_capture(const char *key, int owns_display)
 {
     if (!key || !key[0]) return;
-    unsigned n = owns_display ? hvs_hold_compose(frame, LIVEVIEW_FRAME_W, LIVEVIEW_FRAME_H, LIVEVIEW_FRAME_W * 4) : 0;
+    capture(key, owns_display, owns_display ? hvs_hold_compose(frame, LIVEVIEW_FRAME_W, LIVEVIEW_FRAME_H, LIVEVIEW_FRAME_W * 4) : 0);
+}
+
+void liveview_capture_planes(const char *key, const struct app_plane_hw *planes, int count)
+{
+    if (!key || !key[0]) return;
+    capture(key, 1, count > 0 ? hvs_compose_planes(frame, LIVEVIEW_FRAME_W, LIVEVIEW_FRAME_H, LIVEVIEW_FRAME_W * 4, planes, count) : 0);
+}
+
+static void capture(const char *key, int owns_display, unsigned n)
+{
     if (!n) {
         // Nothing of its own to copy. A frame composed above was only the
         // neutral background, so whatever was held of another game is gone;
@@ -79,6 +93,17 @@ void liveview_capture(const char *key, int owns_display)
     still_downscale(frame, LIVEVIEW_FRAME_W, LIVEVIEW_FRAME_H, LIVEVIEW_FRAME_W * 4, still, STILL_W, STILL_H_PX);
     lv.have_frame = lv.have_still = 1;
     lv.created = st_wall_time();
+}
+
+// artcache.c: a clean quit. frame[] is the composition buffer here too; a
+// frame held from before is nobody's after this (only one game runs).
+int liveview_grab_small(uint32_t *dst)
+{
+    unsigned n = hvs_hold_compose(frame, LIVEVIEW_FRAME_W, LIVEVIEW_FRAME_H, LIVEVIEW_FRAME_W * 4);
+    lv.have_frame = 0;
+    if (!n || !dst) return 0;
+    still_downscale(frame, LIVEVIEW_FRAME_W, LIVEVIEW_FRAME_H, LIVEVIEW_FRAME_W * 4, dst, STILL_W, STILL_H_PX);
+    return 1;
 }
 
 int liveview_still_write(const char *key)
@@ -124,10 +149,15 @@ void liveview_still_delete(const char *key)
 
 // The card's still of `key` into dst (STILL_W x STILL_H_PX only: the one
 // size this kernel writes). 0, PIN_E_NOENT, PIN_E_IO (removed).
+static int load_path(const char *key, const char *path, uint32_t *dst, struct still_hdr *h);
 static int load_card(const char *key, uint32_t *dst, struct still_hdr *h)
 {
     char path[200];
     still_path(path, sizeof path, key);
+    return load_path(key, path, dst, h);
+}
+static int load_path(const char *key, const char *path, uint32_t *dst, struct still_hdr *h)
+{
     if (!lvio_ready() || !lvio_exists(path)) return PIN_E_NOENT;
     uint8_t *b = 0;
     size_t n = 0;
@@ -151,7 +181,7 @@ static int load_card(const char *key, uint32_t *dst, struct still_hdr *h)
     }
     free(b);
     if (!ok) {
-        st_log("liveview: the still of %s is damaged: removed", key);
+        st_log("liveview: %s (%s) is damaged: removed", path, key);
         lvio_unlink(path);
         return PIN_E_IO;
     }
@@ -196,6 +226,21 @@ int liveview_still_read(const char *key, void *xrgb, uint32_t cap_bytes, struct 
     if (cap_bytes < STILL_BYTES) { fill_out(out, 0, 0); return PIN_E_NOSPC; }
     struct still_hdr h;
     int r = load_card(key, xrgb, &h);
+    if (r) return r;
+    fill_out(out, 0, h.created_unix);
+    return 0;
+}
+
+int liveview_art_read(const char *key, void *xrgb, uint32_t cap_bytes, struct pin_live_still *out)
+{
+    if (!key || !key[0] || !lvio_ready()) return PIN_E_NOENT;
+    char path[200];
+    art_path(path, sizeof path, key);
+    if (!lvio_exists(path)) return PIN_E_NOENT;
+    if (!xrgb && !cap_bytes) { fill_out(out, 0, 0); return 0; }
+    if (cap_bytes < STILL_BYTES) { fill_out(out, 0, 0); return PIN_E_NOSPC; }
+    struct still_hdr h;
+    int r = load_path(key, path, xrgb, &h);
     if (r) return r;
     fill_out(out, 0, h.created_unix);
     return 0;

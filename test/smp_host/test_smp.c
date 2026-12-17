@@ -258,7 +258,7 @@ int main(void)
     CHECK(ran_a == 10 && ran_b == 10, "steps ran %d %d", ran_a, ran_b);
     char js[1024];
     chore_json(js, sizeof js);
-    CHECK(strstr(js, "\"name\":\"a\"") && strstr(js, "\"locks\":{\"net\"") && strstr(js, "\"mbox\"") && strstr(js, "\"violations\":"), "json: %s", js);
+    CHECK(strstr(js, "\"name\":\"a\"") && strstr(js, "\"locks\":{\"fg\"") && strstr(js, "\"net\"") && strstr(js, "\"mbox\"") && strstr(js, "\"violations\":"), "json: %s", js);
     printf("smp: %s\n", js);
     CHECK(!chore_fg_alive(100000, 0), "no beat yet: not alive");
     CHECK(chore_fg_alive(100000, 100000 - 29999), "beat 29.999 s ago: alive");

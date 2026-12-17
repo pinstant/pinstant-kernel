@@ -107,7 +107,7 @@ struct prog {
     int susp_phase;                      // 0 none, 1 event queued, 2 event taken
     int susp_ram;                        // this suspend stays in RAM (hold Home -> dashboard): no card write
     int susp_evidx;                      // evq index of SUSPENDING, -1 = not queued
-    uint64_t susp_deadline, susp_vbl;
+    uint64_t susp_deadline, susp_vbl, susp_start;
     // suspend to disk (suspend.c): program time = counter time + t_off_us
     int64_t t_off_us;
     uint64_t t_frozen_us;                // program time at the freeze
@@ -132,12 +132,18 @@ struct prog {
     int card_gone;
     uint32_t card_gen;
     int job_running;
+    uint32_t input_flags;                // INP1 PIN_INPUT_F_* (pin_input_abi.h); 0 at start
+    uint16_t dz_stick, dz_trig;          // INP1 pad deadzone
+    int16_t dz_last[4][6];               // the last processed axis value sent (deadzone on)
 };
 
 extern struct prog *cur;
+int loader_live_game(const struct prog *p);
+int loader_live_panel(const struct prog *p);
 
 // loader.c
 int  loader_run_prog(struct prog *p);
+int  loader_request_pair(const char *id, int mode);
 int  loader_request_launch(const char *id, const char *args);   // shell app_launch
 int  loader_request_resume(void);
 int  loader_quit_suspended(uint32_t grace_ms);
@@ -156,11 +162,22 @@ void cache_sync_code(const void *p, size_t n);
 const struct pin_abi *abi_get_table(uint32_t major, uint32_t min_size);
 const struct pin_abi *abi_get_abi(uint32_t major, uint32_t min_size);   // pin_boot.get_abi
 void abi_prog_init(struct prog *p);
+int  loader_first_party(const struct prog *p);   // appident.h: a real org.pinstant.* package (loader.c)
 void abi_teardown(struct prog *p);           // free BOs, close files, display back to the kernel
+// agent D: the resident shell (loader.c)
+int  loader_shell_stay(struct prog *p, int on);
+int  loader_shell_stays(const struct prog *p);
+int  loader_shell_parked(void);
+int  loader_shell_park(struct prog *p);
+int  loader_shell_evict(void);
 void abi_display_save_and_release(struct prog *p);
+void abi_display_park(struct prog *p);           // agent D: a resident shell parked for a live game: no copy
+void abi_display_unpark(struct prog *p);         // ... the copy after all, before its memory goes
 void abi_display_restore(struct prog *p);
+void abi_display_reveal(struct prog *p);    // planes only, no game lifecycle transition
 int  abi_display_owned(const struct prog *p);       // agent D: p's planes are what the main plane shows
 void abi_event_push(struct prog *p, int type, int code, int value);
+void abi_event_push_ex(struct prog *p, int type, int code, int value, int value2, int device);
 uint64_t abi_vblanks(void);                  // frames presented so far (display_commit / wait_vsync)
 uint64_t abi_prog_time_us(struct prog *p);   // time_us() as program p sees it
 // suspend to disk: kernel-side resources of p into / out of the open

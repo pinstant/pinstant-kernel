@@ -80,6 +80,7 @@ void sysboot_img_plain_deploy(void);   // boot.img A/B: a plain kernel deploy dr
 // else it reboots into os/current after 5 minutes.
 void sysboot_mark_remote_tryboot(void);
 int  sysboot_confirm(void);    // 1 = confirmed now, 2 = already / promoting, 0 = nothing to confirm
+uint32_t sysboot_set_tryboot_flag(void);   // perfboot.c: the next boot reads tryboot.txt (an overclock trial)
 void sysboot_before_reboot(void);   // pi_reboot: finish (or run) a confirmed promotion first
 // Recovery: is there an os/previous (its version in v)? Start it with
 // tryboot (copied to os/next; no return on success, < 0 failed).

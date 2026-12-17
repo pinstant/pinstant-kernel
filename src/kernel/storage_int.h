@@ -60,6 +60,11 @@ void games_on_unmount(void);
 // inside storage's job runner, once a frame: work until st_us() >= deadline_us
 // (at least one unit). 1 = more to do, else FR_OK / an error (last_err).
 int  games_install_step(uint64_t deadline_us);
+// The finished install's games into the registry, read by its last step: no
+// card I/O. 0 = done; -1 = nothing prepared (rescan with games_on_mount).
+int  games_install_publish(void);
+// storage.c: 1 = end the running install slice now (the foreground waits for the card)
+int  st_install_yield(void);
 int  games_inbox_scan(void);             // count /pinstant/inbox/*.tar.zst
 int  games_internal(int i, game_info_t *info, const char **entry, int *type, uint64_t *perms);  // all apps (internal index)
 int  games_all_count(void);              // games + shells + engines

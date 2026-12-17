@@ -55,6 +55,28 @@ static void t_theme(void)
     CHECK(t.mode == GUEST_THEME_DARK && t.color[GTC_ACCENT] == 0xFFA32258u && t.text_scale == 100);
     guest_theme_from_json("not json", 8, &t);
     CHECK(t.mode == GUEST_THEME_DARK);
+
+    // Glass (7.2): the dashboard's default is on, its most blur (30 on its blur scale); "off" or 0 = no blur
+    guest_theme_from_json(0, 0, &t);
+    CHECK((t.flags & GUEST_THEME_GLASS) && t.glass_blur == 30 && t.glass_dim == 75);
+    js = "{\"glass\": \"off\", \"glass_blur\": 60}";
+    guest_theme_from_json(js, strlen(js), &t);
+    CHECK(!(t.flags & GUEST_THEME_GLASS) && t.glass_blur == 0);
+    js = "{\"glass\": \"blur\", \"glass_blur\": 27, \"glass_dim\": 90}";    // the blur scale: kept
+    guest_theme_from_json(js, strlen(js), &t);
+    CHECK((t.flags & GUEST_THEME_GLASS) && t.glass_blur == 27 && t.glass_dim == 90);
+    js = "{\"glass_blur\": 20, \"glass_dim\": 12}";                             // old scale: 20 % -> 70 % -> 21; dim clamped
+    guest_theme_from_json(js, strlen(js), &t);
+    CHECK(t.glass_blur == 21 && t.glass_dim == 50);
+    js = "{\"glass\": \"simple\"}";
+    guest_theme_from_json(js, strlen(js), &t);
+    CHECK((t.flags & GUEST_THEME_GLASS) && t.glass_blur == 0);
+    js = "{\"glass\": \"blur\"}";
+    guest_theme_from_json(js, strlen(js), &t);
+    CHECK((t.flags & GUEST_THEME_GLASS) && t.glass_blur == 30);
+    js = "{\"glass_blur\": 500}";
+    guest_theme_from_json(js, strlen(js), &t);
+    CHECK(t.glass_blur == 30);
 }
 
 static void t_place(void)

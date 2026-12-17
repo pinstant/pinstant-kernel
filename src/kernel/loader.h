@@ -22,7 +22,7 @@
 
 struct prog;
 
-enum { SLOT_GAME = 0, SLOT_SHELL = 1, SLOT_SAVER = 2, SLOT_MICRO = 3, SLOT_BG0 = 4, SLOT_BG1 = 5, SLOT_COUNT };   // BG: resident background microapps (bgsched.c)   // SAVER: screensavers and modal apps (guest.c)
+enum { SLOT_GAME = 0, SLOT_SHELL = 1, SLOT_SAVER = 2, SLOT_MICRO = 3, SLOT_DUO = 4, SLOT_BG0 = 5, SLOT_BG_LAST = 12, SLOT_COUNT };   // DUO: copy 2 of a Duo pair (duo.c)   // BG: resident background microapps (bgsched.c: 8 records, memory from its pool)   // SAVER: screensavers and modal apps (guest.c)
 
 #define LOADER_SUSPENDED 0x10000   // loader_run/resume result: program frozen, not exited
 #define LOADER_HUNG      (-10)     // exit code of a program the watcher closed (watch.c)
@@ -43,6 +43,7 @@ int loader_run(const char *id, const char *game_dir, const char *save_dir,
 // card (suspend.c); its game id or NULL. Resume it (same results as
 // loader_run); or tear the RAM copy down without running it again.
 const char *loader_suspended_id(void);
+const char *loader_cur_describe(int *slot);   // the panic log: the running program's id (0 = none) and slot
 int  loader_resume(void);
 // 1 if launching `id` must wait: another game is suspended in RAM only (a
 // game also on the card is simply freed; the same game just continues).
@@ -67,6 +68,7 @@ int loader_behind(const char **ids, int *slots, int *states, int max);
 // game_dir, game_save_dir, engine_entry, ...) to start the engine ELF from
 // engine_dir with this launch info. Consumed (cleared) by the next start.
 struct loader_engine_req {
+    int duo;  // the selected engine opted in
     const char *engine_dir, *engine_save_dir;
     const char *format;
     uint32_t format_api;
@@ -108,8 +110,9 @@ int loader_run_guest(int slot, const char *id, const char *dir, const char *save
 int loader_guest_continue(struct prog *p);
 
 // Background microapp (bgsched.c): load <dir>/<entry> into slot (SLOT_BG0..)
-// and set up its context WITHOUT running it; it gets get_abi as its table.
-int loader_start_bg(int slot, const char *id, const char *dir, const char *save_dir, const char *entry,
+// at [base, base+size) (its granules of the background pool) and set up its
+// context WITHOUT running it; it gets get_abi as its table.
+int loader_start_bg(int slot, uint64_t base, uint64_t size, const char *id, const char *dir, const char *save_dir, const char *entry,
                     uint32_t reason, const void *(*get_abi)(uint32_t, uint32_t), struct prog **out,
                     char *err, size_t es);
 

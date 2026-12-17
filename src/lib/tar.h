@@ -56,6 +56,10 @@ struct tar_reader {
 
 void tar_init(tar_reader *t);
 int  tar_feed(tar_reader *t, const void *data, size_t n);   // TAR_OK, TAR_END, or < 0
-int  tar_finish(tar_reader *t);     // after the last byte: TAR_OK if the archive ended cleanly
+int  tar_finish(tar_reader *t);
+// Bytes tar_feed can take before the next entry boundary (the rest of a
+// header, or of an entry's data and padding): feeding at most this much
+// runs at most one on_entry or one on_end. 0 = no boundary ahead.
+size_t tar_span(const tar_reader *t);     // after the last byte: TAR_OK if the archive ended cleanly
 
 #endif

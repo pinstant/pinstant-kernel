@@ -92,6 +92,11 @@ enum {
     UI_ICON_SLIDERS,
     UI_ICON_VOLUME,
     UI_ICON_READY,
+    UI_ICON_CARTRIDGE,
+    UI_ICON_APPS,
+    UI_ICON_STORE,
+    UI_ICON_MORE,
+    UI_ICON_SETTINGS,
     UI_ICON_COUNT
 };
 extern const unsigned short ui_icon_xy[UI_ICON_COUNT][UI_ICON_NSIZES][2];
@@ -102,8 +107,8 @@ extern const unsigned short ui_icon_xy[UI_ICON_COUNT][UI_ICON_NSIZES][2];
 #define UI_SHAPE_SOFT_X 134
 #define UI_SHAPE_SOFT_Y 3
 #define UI_SHAPE_SOFT_N 128
-#define UI_SHAPE_SOLID_X 957
-#define UI_SHAPE_SOLID_Y 1463
+#define UI_SHAPE_SOLID_X 83
+#define UI_SHAPE_SOLID_Y 1503
 #define UI_SHAPE_SOLID_N 16
 
 extern const unsigned char ui_atlas_rle[];

@@ -40,6 +40,10 @@ int  sysupdate_apply_pending(char *id_out, size_t idn, long *v_out);
 // OS) and the dashboard downloaded with it is dropped. Returns 1 when a
 // staged update's trial never ran: tryboot into os/next now.
 int  sysupdate_os_boot(int trial_failed);
+// Every boot, after the update steps: which of the running OS and dashboard
+// are developer builds -> system/config/dev_builds_state.json and the
+// bottom-right version tag (dev_overlay.c). tryboot: the OS runs from os/next.
+void sysupdate_dev_state(int tryboot);
 // 1 + the version when an OS update is parked here (the Status tab's row).
 int  sysupdate_os_parked(char *ver, size_t n);
 // A PC deploys its own kernel: the staged store update's trial is off.

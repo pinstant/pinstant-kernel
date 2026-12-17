@@ -1,5 +1,23 @@
 #include "gamepad.h"
 #include "inputdev.h"
+#include "inputhint.h"
+#include <stdio.h>
+#include <string.h>
+// The hint glyph a confirm press shows (pin_hints.c), through a backend that
+// only records the letter: hints and behaviour must name the same button.
+static char hint_txt[16];
+static void h_rr(void *u, float x, float y, float w, float h, float r, uint32_t c) { (void)u; (void)x; (void)y; (void)w; (void)h; (void)r; (void)c; }
+static void h_ring(void *u, float x, float y, float w, float h, float r, float t, uint32_t c) { (void)u; (void)x; (void)y; (void)w; (void)h; (void)r; (void)t; (void)c; }
+static float h_text(void *u, int f, float x, float y, uint32_t c, const char *s) { (void)u; (void)f; (void)x; (void)y; (void)c; snprintf(hint_txt, sizeof hint_txt, "%s", s); return 10; }
+static float h_tw(void *u, int f, const char *s) { (void)u; (void)f; (void)s; return 10; }
+static float h_line(void *u, int f) { (void)u; (void)f; return 20; }
+static const char *confirm_glyph(void) {
+  struct pin_input_hint h; struct pin_hints_ctx cx;
+  struct pin_hints_draw d = {0, h_rr, h_ring, h_text, h_tw, h_line};
+  inputhint_get(&h); pin_hints_ctx_init(&cx, &h, 0); hint_txt[0] = 0;
+  pin_hints_glyph(&d, &cx, 0, 0, PIN_HINT_CONFIRM, 0, 1);
+  return hint_txt;
+}
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
@@ -31,6 +49,20 @@ int main(void) {
   uint32_t m =
       inputdev_connect("usb:mouse", IDEV_MOUSE, IDEV_USB, 0, 1, 3, "Mouse", 1);
   assert(!inputdev_assign(k, 8) && !inputdev_assign(m, 8));
+  // The two interfaces of one receiver share a label but retain independent
+  // player assignments and settings even if the label changes.
+  assert(!inputdev_set_kbd_layout(k, INPUT_KBD_FR));
+  uint32_t saved = inputdev_settings_generation();
+  inputdev_set_name(k, "Logitech USB Receiver");
+  inputdev_set_name(m, "Logitech USB Receiver");
+  assert(!inputdev_get(m, &d) && d.kind == IDEV_MOUSE && !strcmp(d.name, "Logitech USB Receiver"));
+  inputdev_disconnect(k);
+  assert(inputdev_connect("usb:keyboard", IDEV_KEYBOARD, IDEV_USB, 0, 1, 2, "Keyboard", 1) == k);
+  inputdev_set_name(k, "Receiver 2");
+  inputdev_set_name(k, "");
+  assert(!inputdev_get(k, &d) && d.kind == IDEV_KEYBOARD && !strcmp(d.name, "Receiver 2"));
+  assert(d.player == 8 && !d.player_auto && d.kbd_layout == INPUT_KBD_FR);
+  assert(inputdev_settings_generation() == saved);
   uint8_t report[8] = {0, 0, 4};
   inputdev_keyboard(k, report);
   inputdev_mouse(m, 20, -30, 2, 1);
@@ -105,12 +137,22 @@ int main(void) {
   assert(sw >= 0);
   gamepad_report(sw, rep, sizeof rep);
   assert(!gamepad_state(sw, &ps) && (ps.buttons & (1u << PAD_A)) && !(ps.buttons & (1u << PAD_B)) && gamepad_swapped(sw));
+  // HNT1 says so too, and the confirm hint is the A on the right (the project owner, 12-12)
+  {
+    struct pin_input_hint h;
+    inputhint_get(&h);
+    assert(h.device == PIN_HINT_DEV_PAD && h.family == PIN_HINT_FAMILY_NINTENDO && (h.flags & PIN_HINT_F_SWAPPED));
+    assert(!strcmp(confirm_glyph(), "A"));
+  }
   rep[3] = 0;
   gamepad_report(sw, rep, sizeof rep);
   assert(!inputdev_set_button_layout(inputdev_pad_id(sw), INPUT_LAYOUT_XBOX));
   rep[3] = 0x08;
   gamepad_report(sw, rep, sizeof rep);
   assert(!gamepad_state(sw, &ps) && (ps.buttons & (1u << PAD_B)) && !(ps.buttons & (1u << PAD_A)) && !gamepad_swapped(sw));
+  rep[3] = 0x04; // on the Xbox layout confirm is the bottom button, labelled B: the hint says B
+  gamepad_report(sw, rep, sizeof rep);
+  assert(!gamepad_state(sw, &ps) && (ps.buttons & (1u << PAD_A)) && !strcmp(confirm_glyph(), "B"));
   puts("input registry: 8 real pad slots, per-player isolation, shared "
        "keyboard/mouse, reassignment, stable IDs, hotplug and tap/release "
        "passed");

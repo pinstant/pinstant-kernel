@@ -707,6 +707,70 @@ static void previews(const char *dir)
     }
 }
 
+// ---- the OS volume of one program (ax_owner_volume; volume keys, volkeys.c) ----
+static void test_os_volume(void)
+{
+    audio_init();
+    loop_sound(&game, sine(0, 1000, 16000), SINE_FRAMES, 48000, 1, 65536);
+    loop_sound(&other, sine(1, 500, 8000), SINE_FRAMES, 48000, 1, 65536);
+    audio_mix(out, 4800);
+    CHECK(fabs(amp_of(out, 4800, 1000) - 16000) < 20 && ax_owner_volume_get(&game) == 65536, "unity until set (%.0f)", amp_of(out, 4800, 1000));
+    // Changing Media does not scale the simultaneous 1 kHz game.
+    ax_media_owner(&other, 1);
+    ax_media_volume(32768);
+    audio_mix(out, 4800);
+    CHECK(fabs(amp_of(out + 2 * 2400, 2400, 500) - 4000) < 20 &&
+          fabs(amp_of(out + 2 * 2400, 2400, 1000) - 16000) < 20, "only Media at half volume");
+    ax_media_owner(&game, 1);
+    CHECK(ax_owner_volume_get(&game) == 32768, "new player inherits the Media level");
+    ax_media_volume(0);
+    CHECK(!ax_owner_volume_get(&game) && !ax_owner_volume_get(&other), "Media mute is shared");
+    ax_media_owner(&game, 0);
+    ax_media_owner(&other, 0);
+    audio_mix(out, 4800);
+    CHECK(ax_owner_volume_get(&game) == 65536, "unregistering a session restores ordinary gain");
+    ax_media_volume(65536);
+    CHECK(ax_owner_volume(&game, 16384, 20) == 0 && ax_owner_volume_get(&game) == 16384, "set a quarter");
+    audio_mix(out, 9600);
+    int step = max_step(out, 4800, 0);
+    CHECK(step <= 2700, "the change ramps: no step (largest %d; the tones alone move up to 2618)", step);
+    CHECK(fabs(amp_of(out + 2 * 4800, 4800, 1000) - 4000) < 20, "the program at a quarter (%.0f)", amp_of(out + 2 * 4800, 4800, 1000));
+    CHECK(fabs(amp_of(out + 2 * 4800, 4800, 500) - 8000) < 20, "another program untouched (%.0f)", amp_of(out + 2 * 4800, 4800, 500));
+    ax_owner_volume(&game, 0, 20); audio_mix(out, 4800);
+    CHECK(amp_of(out + 2 * 2400, 2400, 1000) < 2 && fabs(amp_of(out + 2 * 2400, 2400, 500) - 8000) < 20, "muted: silent, the other still plays");
+    CHECK(ax_owner_streaming(&game) == 1, "a muted looping sound still counts as playing");
+    // a voice it starts later and a kernel stream it feeds (audio_open) follow its volume
+    ax_owner_volume(&game, 32768, 5);
+    loop_sound(&game, sine(2, 2000, 10000), SINE_FRAMES, 48000, 1, 65536);
+    int id = audio_stream_open(48000, 2);
+    audio_stream_set_filter_owner(id, &game);
+    int16_t chunk[4800 * 2];
+    for (int k = 0; k < 4800; k++) chunk[2 * k] = chunk[2 * k + 1] = (int16_t)lrint(12000 * sin(2 * M_PI * 3000 * k / 48000.0));
+    audio_stream_write(id, chunk, 4800);
+    audio_mix(out, 4800);
+    CHECK(fabs(amp_of(out + 2 * 960, 2400, 2000) - 5000) < 30, "a new voice starts at the program's volume (%.0f)", amp_of(out + 2 * 960, 2400, 2000));
+    CHECK(fabs(amp_of(out + 2 * 960, 2400, 3000) - 6000) < 60, "its kernel stream too (%.0f)", amp_of(out + 2 * 960, 2400, 3000));
+    // what counts as playing: streams and loops, not one-shots
+    audio_init();
+    CHECK(ax_owner_streaming(&game) == 0, "nothing: not playing");
+    struct pin_audio_fmt f = fmt(48000, 1, AX_S16);
+    int snd = ax_sound_load(&game, sine(3, 1000, 1000), SINE_FRAMES * 2, &f);
+    struct pin_voice_cfg c = { 0 }; c.size = sizeof c; c.volume = 65536;
+    CHECK(snd >= 0 && ax_play(&game, snd, &c) >= 0 && ax_owner_streaming(&game) == 0, "a one-shot sound (a click) does not count");
+    id = audio_stream_open(48000, 2);
+    audio_stream_set_filter_owner(id, &game);
+    audio_stream_write(id, chunk, 4800);
+    audio_mix(out, 480);
+    CHECK(ax_owner_streaming(&game) == 1, "a kernel stream it feeds does");
+    // gone: the next program in its slot starts at unity; unity frees the entry
+    ax_owner_volume(&game, 100, 5);
+    ax_owner_gone(&game);
+    CHECK(ax_owner_volume_get(&game) == 65536, "unity again after the program is gone");
+    for (int i = 0; i < 40; i++) CHECK(ax_owner_volume(&sine_pcm[0][i], 30000, 5) == 0 && ax_owner_volume(&sine_pcm[0][i], 65536, 5) == 0, "unity frees its entry (%d)", i);
+    CHECK(ax_owner_volume(0, 1, 5) == PIN_E_INVAL, "no owner: refused");
+    printf("  os volume: ramped, per program, new voices and kernel streams follow, mute silent, one-shots not playing\n");
+}
+
 int main(int argc, char **argv)
 {
     test_bypass();
@@ -717,6 +781,7 @@ int main(int argc, char **argv)
     test_policy();
     test_minidash();
     test_cost();
+    test_os_volume();
     if (argc > 1) previews(argv[1]);
     printf(fails ? "filter_test: %d FAILED\n" : "filter_test: all passed\n", fails);
     return fails != 0;

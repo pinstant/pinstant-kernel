@@ -96,9 +96,6 @@ int vinput_device_disconnect(uint32_t id);
 // Real mice (usbhid.c, later Bluetooth HID): VEV_MOUSE_MOVE / _BUTTON /
 // _WHEEL into the same queue as virtual mice. Agent G hook.
 void vinput_hw_mouse(int type, int code, int value, int value2);
-// The built-in Quake (quake_glue.c, no program to deliver to): take the
-// queued mouse events instead. Returns how many.
-int  vinput_mouse_drain(struct vin_ev *out, int max);
 // ABI (proposal, docs/virtual-input-abi.patch): caller = cur; needs PIN_PERM_INPUT_INJECT.
 int  vinput_abi_create(const void *desc);
 int  vinput_abi_push(int h, const void *ev, uint32_t n);

@@ -40,6 +40,8 @@ void pointer_mouse(int type, int code, int value, int value2);   // every mouse 
 void pointer_present(struct prog *p);    // show_planes (bgsched_present): render for this frame
 void pointer_tick(struct prog *front);   // pause points (vinput_frame): input-driven hiding; redraw if nobody presents
 void pointer_owner_gone(struct prog *p); // its program ended
+// The OS keyboard (osk_ov.c): 1 = the pointer is on screen now, at (*x, *y).
+int  pointer_visible_at(int *x, int *y);
 // stats for /v1/perf (render cost)
 int  pointer_perf_json(char *b, int n);
 // Remote tools (pinctl pointer): turn it on for whoever presents next (a

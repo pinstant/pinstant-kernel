@@ -1,3 +1,8 @@
+> **Retired (OS 7.2, 2026-12-13).** The built-in port described here
+> (`src/quake`, `src/kernel/quake_glue.c`, Q on the dashboard) was removed
+> from the kernel. Quake is the packaged `com.idsoftware.quake`. This file is
+> history; the sources are in git before the retirement commit.
+
 # Quake on the Pi 400 (bare metal, V3D-accelerated GLQuake)
 
 Goal: id Software's Quake 1 (GLQuake renderer, GPL-2.0) running on our own

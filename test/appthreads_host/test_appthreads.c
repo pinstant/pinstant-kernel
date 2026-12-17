@@ -73,8 +73,13 @@ static int gpu_sleep_worker(void *arg) {
     assert(!api->gpu_wait(101,UINT64_MAX));return 42;
 }
 int appthreads_available(void) { return available; }
+static uint32_t default_cores = 1;
+uint32_t appthreads_default_cores(const struct prog *p) { (void)p; return default_cores; }
 unsigned appthreads_context(void) { return context; }
-struct prog *appthreads_foreground(void) { return context ? NULL : (struct prog *)&dummy_owner; }
+static struct prog *front = (struct prog *)&dummy_owner;   // the program in front (its main is "context 0")
+struct prog *appthreads_foreground(void) { return context ? NULL : front; }
+static struct prog *main_prog;   // a live-run game's main, running behind the front program
+struct prog *appthreads_caller(void) { return context ? NULL : main_prog ? main_prog : front; }
 int appthreads_range(const void *p, uint64_t n, int executable) {
     (void)executable;
     return p && n && n <= UINTPTR_MAX-(uintptr_t)p;
@@ -85,7 +90,9 @@ static void *run(void *arg) {
     appthreads_retired(context);
     return NULL;
 }
-int appthreads_launch(unsigned index, void *stack, uint64_t size) {
+static struct prog *launched_owner[PIN_THREAD_MAX_WORKERS];
+int appthreads_launch(unsigned index, struct prog *owner, void *stack, uint64_t size) {
+    launched_owner[index-1] = owner;
     assert(irq_mask);
     (void)stack; (void)size; // host uses pthread's stack; ARM platform owns stack switch
     if (launched[index-1]) pthread_join(threads[index-1], NULL);
@@ -196,18 +203,204 @@ static int pending_call_worker(void *arg) {
     api->main_call(main_callback,&input,&result);
     return 43;
 }
+static int worker_entry_for_core_test(void *arg) { (void)arg; return 0; }
+
+// ---- several programs with workers at once (docs/app-threads.md) ----
+static int dash_obj, other_objs[APPTHREADS_OWNERS];
+#define GAMEP ((struct prog *)&dummy_owner)
+#define DASHP ((struct prog *)&dash_obj)
+static volatile uint32_t spin_count[2], spin_stop[2], cross_word;
+static int spinner(void *arg) {
+    unsigned k = (unsigned)(uintptr_t)arg;
+    while (!__atomic_load_n(&spin_stop[k], __ATOMIC_ACQUIRE)) {
+        __atomic_add_fetch(&spin_count[k], 1, __ATOMIC_RELAXED);
+        if (api->yield()) return -1;
+    }
+    return 7 + (int)k;
+}
+static int cross_waiter(void *arg) {
+    (void)arg;
+    __atomic_store_n(&ready, 1, __ATOMIC_RELEASE);
+    while (!__atomic_load_n(&cross_word, __ATOMIC_ACQUIRE)) api->wait_word(&cross_word, 0, 5000);
+    return 5;
+}
+static uint32_t moving(unsigned k) {
+    uint32_t a = __atomic_load_n(&spin_count[k], __ATOMIC_RELAXED);
+    for (int i = 0; i < 2000 && __atomic_load_n(&spin_count[k], __ATOMIC_RELAXED) == a; i++) sched_yield();
+    return __atomic_load_n(&spin_count[k], __ATOMIC_RELAXED) != a;
+}
+static void multi_owner_tests(void) {
+    void *st[PIN_THREAD_MAX_WORKERS];
+    for (unsigned i=0;i<PIN_THREAD_MAX_WORKERS;i++) { st[i]=aligned_alloc(16,65536); assert(st[i]); }
+    uint64_t g[3], dsh[3], h; int result;
+    // the game in front starts three workers; then the dashboard comes in
+    // front (the game runs on under it) and starts three of its own
+    front = GAMEP;
+    for (unsigned i=0;i<3;i++) {
+        struct pin_thread_desc d = {sizeof(d), 0, spinner, (void *)0, st[i], 65536, 0};
+        assert(api->create(&d, &g[i]) == 0);
+    }
+    front = DASHP;
+    for (unsigned i=0;i<3;i++) {
+        struct pin_thread_desc d = {sizeof(d), 0, spinner, (void *)1, st[3+i], 65536, 0};
+        assert(api->create(&d, &dsh[i]) == 0);
+    }
+    assert(launched_owner[0] == GAMEP && launched_owner[5] == DASHP);   // each worker launched for its own program
+    assert(appthreads_owned(GAMEP) && appthreads_owned(DASHP));
+    assert(appthreads_live_workers(GAMEP) == 3 && appthreads_live_workers(DASHP) == 3);
+    assert(moving(0) && moving(1));
+    // the dashboard can't join or see the game's workers
+    assert(api->join(g[0], &result, 0) == PIN_E_NOENT);
+    // pausing one program parks only its workers
+    appthreads_pause(GAMEP);
+    assert(appthreads_paused(GAMEP) && !appthreads_paused(DASHP));
+    uint32_t frozen = spin_count[0];
+    assert(moving(1));
+    assert(spin_count[0] == frozen);
+    appthreads_resume(GAMEP);
+    assert(moving(0));
+    appthreads_pause(DASHP);
+    frozen = spin_count[1];
+    assert(moving(0) && spin_count[1] == frozen);
+    appthreads_resume(DASHP);
+    // a word wake reaches only the waker's own program
+    front = GAMEP; ready = 0;
+    { struct pin_thread_desc d = {sizeof(d), 0, cross_waiter, 0, st[6], 65536, 0}; assert(api->create(&d, &h) == 0); }
+    wait_ready(1);
+    front = DASHP;
+    for (int i = 0; i < 50; i++) { assert(api->wake_word(&cross_word, 16) == 0); sched_yield(); }
+    // the console's pool: the game may take up to its cap, the rest is shared
+    front = GAMEP;
+    unsigned n = 4, made = 0; uint64_t extra[PIN_THREAD_MAX_WORKERS];
+    for (; n < APPTHREADS_PER_PROGRAM + 1; n++) {
+        struct pin_thread_desc d = {sizeof(d), 0, spinner, (void *)0, st[3+n], 65536, 0};
+        if (3 + n >= PIN_THREAD_MAX_WORKERS) break;
+        int r = api->create(&d, &extra[made]);
+        if (r) { assert(r == PIN_E_BUSY); break; }
+        made++;
+    }
+    assert(appthreads_live_workers(GAMEP) + appthreads_live_workers(DASHP) <= (int)PIN_THREAD_MAX_WORKERS);
+    assert(appthreads_live_workers(GAMEP) <= (int)APPTHREADS_PER_PROGRAM);
+    // a game under the dashboard (live-run): its main is not in front, yet
+    // it joins its own workers and makes new ones
+    front = DASHP; main_prog = GAMEP;
+    __atomic_store_n(&cross_word, 1, __ATOMIC_RELEASE);
+    assert(api->wake_word(&cross_word, 1) >= 0);
+    assert(api->join(h, &result, 2000000) == 0 && result == 5);
+    { struct pin_thread_desc d = {sizeof(d), 0, cross_waiter, 0, st[6], 65536, 0}; assert(api->create(&d, &h) == 0); }
+    assert(api->wake_word(&cross_word, 1) >= 0);
+    assert(api->join(h, &result, 2000000) == 0 && result == 5);
+    main_prog = NULL;
+    // the game exits: its workers retire, the dashboard's carry on
+    appthreads_stop(GAMEP);
+    assert(!appthreads_owned(GAMEP) && appthreads_live_workers(GAMEP) == 0);
+    assert(moving(1));
+    // more programs than sets
+    front = DASHP;
+    __atomic_store_n(&spin_stop[1], 1, __ATOMIC_RELEASE);
+    for (unsigned i=0;i<3;i++) assert(api->join(dsh[i], &result, 2000000) == 0 && result == 8);
+    __atomic_store_n(&spin_stop[1], 0, __ATOMIC_RELEASE);
+    static uint32_t w = 1;
+    for (unsigned i=0;i<APPTHREADS_OWNERS-1;i++) { front = (struct prog *)&other_objs[i]; assert(api->tls_set(&w) == 0); }
+    front = (struct prog *)&other_objs[APPTHREADS_OWNERS-1];
+    assert(api->tls_set(&w) == PIN_E_BUSY);
+    for (unsigned i=0;i<APPTHREADS_OWNERS-1;i++) appthreads_stop((struct prog *)&other_objs[i]);
+    assert(api->tls_set(&w) == 0);
+    appthreads_stop((struct prog *)&other_objs[APPTHREADS_OWNERS-1]);
+    appthreads_stop(DASHP);
+    front = GAMEP;
+    for (unsigned i=0; i<PIN_THREAD_MAX_WORKERS; i++) if (launched[i]) { pthread_join(threads[i], NULL); launched[i] = 0; }
+    for (unsigned i=0;i<PIN_THREAD_MAX_WORKERS;i++) free(st[i]);
+    puts("Worker sets PASS: game + dashboard at once, per-program pause, wake isolation, pool cap, live-run main, exit of one, set limit");
+}
+
+// ---- quiesce, then freeze (loader.c prog_pause_point uses these) ----
+static void quiesce_tests(void) {
+    void *st = aligned_alloc(16,65536); assert(st);
+    uint64_t h, got = 7; int result;
+    front = GAMEP;
+    struct pin_thread_caps caps = {sizeof(caps),0,0,0,0};
+    assert(api->query(&caps) == 0 && (caps.flags & PIN_THREAD_QUIESCE));
+    assert(appthreads_suspendable(GAMEP) && appthreads_quiesced(GAMEP));      // no set at all
+    __atomic_store_n(&spin_stop[0], 0, __ATOMIC_RELEASE);
+    { struct pin_thread_desc d = {sizeof(d), 0, spinner, (void *)0, st, 65536, 0}; assert(api->create(&d, &h) == 0); }
+    assert(!appthreads_suspendable(GAMEP) && !appthreads_quiesced(GAMEP));   // live workers, no opt-in: refused
+    { struct pin_thread_desc d = {sizeof(d), PIN_THREAD_DESC_QUIESCE | 2, 0, 0, 0, 0, 0}; assert(api->create(&d, &got) == PIN_E_INVAL); }
+    { struct pin_thread_desc d = {sizeof(d), PIN_THREAD_DESC_QUIESCE | 1, 0, 0, 0, 0, 0}; assert(api->create(&d, &got) == 0 && got == 1); }
+    assert(appthreads_suspendable(GAMEP) && !appthreads_quiesced(GAMEP));    // suspend may start; freeze waits
+    __atomic_store_n(&spin_stop[0], 1, __ATOMIC_RELEASE);                   // the program stops its worker ...
+    for (int i = 0; i < 1000000 && appthreads_quiesced(GAMEP); i++) sched_yield();
+    assert(!appthreads_quiesced(GAMEP));                                      // ... ended but not joined: still not quiet
+    assert(api->join(h, &result, 2000000) == 0 && result == 7);
+    assert(appthreads_quiesced(GAMEP));                                       // joined: it can be frozen
+    // main TLS and a core request do not hold up a freeze; the freeze drops the set
+    static int marker; assert(api->tls_set(&marker) == 0);
+    assert(appthreads_quiesced(GAMEP) && appthreads_owned(GAMEP));
+    appthreads_stop(GAMEP);
+    assert(!appthreads_owned(GAMEP) && api->tls_get() == NULL);
+    // after RESUMED: a fresh set without the opt-in until asked again
+    __atomic_store_n(&spin_stop[0], 0, __ATOMIC_RELEASE);
+    { struct pin_thread_desc d = {sizeof(d), 0, spinner, (void *)0, st, 65536, 0}; assert(api->create(&d, &h) == 0); }
+    assert(!appthreads_suspendable(GAMEP));
+    { struct pin_thread_desc d = {sizeof(d), PIN_THREAD_DESC_QUIESCE | 1, 0, 0, 0, 0, 0}; assert(api->create(&d, &got) == 0); }
+    { struct pin_thread_desc d = {sizeof(d), PIN_THREAD_DESC_QUIESCE | 0, 0, 0, 0, 0, 0}; assert(api->create(&d, &got) == 0 && got == 0); }
+    assert(!appthreads_suspendable(GAMEP));                                   // withdrawn
+    // the opt-in is the program's own: another program's set is unaffected
+    { struct pin_thread_desc d = {sizeof(d), PIN_THREAD_DESC_QUIESCE | 1, 0, 0, 0, 0, 0}; assert(api->create(&d, &got) == 0); }
+    front = DASHP;
+    static uint32_t w2; assert(api->wait_word(&w2, 1, 0) == PIN_E_AGAIN);
+    assert(appthreads_suspendable(DASHP));
+    appthreads_stop(GAMEP); appthreads_stop(DASHP);
+    __atomic_store_n(&spin_stop[0], 0, __ATOMIC_RELEASE);
+    front = GAMEP;
+    for (unsigned i=0; i<PIN_THREAD_MAX_WORKERS; i++) if (launched[i]) { pthread_join(threads[i], NULL); launched[i] = 0; }
+    free(st);
+    puts("Quiesce PASS: opt-in gates suspend, freeze waits for joins (not TLS/core request), stop drops the set, withdraw, per-program");
+}
 int main(void) {
     assert(!appthreads_table(sizeof(struct pin_threads_api)+1));
     available = 0; assert(!appthreads_table(0)); available = 1;
     api = appthreads_table(sizeof(*api)); assert(api);
     struct pin_thread_caps caps = {.size=sizeof(caps)};
-    assert(api->query(&caps) == 0 && caps.max_workers == PIN_THREAD_MAX_WORKERS);
+    assert(api->query(&caps) == 0 && caps.max_workers == APPTHREADS_PER_PROGRAM);
     assert((caps.flags & PIN_THREAD_CONTEXT_INDEX) && api->abi_minor >= 2);
     assert(api->context_index() == 0 && !appthreads_owned((struct prog *)&dummy_owner));
     volatile uint32_t preflight = 0;
     assert(api->wait_word(&preflight, 1, 0) == PIN_E_AGAIN);
-    assert(appthreads_owned((struct prog *)&dummy_owner));
+    assert(!appthreads_owned((struct prog *)&dummy_owner));   // a set with nothing live in it does not count
     appthreads_stop((struct prog *)&dummy_owner);
+    // The shared-core request: a control descriptor through create(), not a thread.
+    {
+        struct prog *me = (struct prog *)&dummy_owner;
+        assert(caps.flags & PIN_THREAD_CORE_REQUEST);
+        assert(appthreads_worker_cores(me) == 1);                         // the default: its own worker core
+        uint64_t got = 99;
+        struct pin_thread_desc ask = {.size=sizeof(ask), .flags=PIN_THREAD_DESC_CORES|2u};
+        assert(api->create(&ask, &got) == 0 && got == 2 && appthreads_worker_cores(me) == 2);
+        assert(appthreads_owned(me));                                      // asking starts the session
+        assert(appthreads_worker_cores((struct prog *)&got) == 1);         // another program: not the owner
+        ask.flags = PIN_THREAD_DESC_CORES|1u;                              // given back
+        assert(api->create(&ask, &got) == 0 && got == 1 && appthreads_worker_cores(me) == 1);
+        ask.flags = PIN_THREAD_DESC_CORES|2u;
+
+        ask.flags = PIN_THREAD_DESC_CORES|3u; assert(api->create(&ask, &got) == PIN_E_INVAL);
+        ask.flags = PIN_THREAD_DESC_CORES;    assert(api->create(&ask, &got) == PIN_E_INVAL);
+        ask.flags = PIN_THREAD_DESC_CORES|2u; ask.entry = worker_entry_for_core_test;
+        assert(api->create(&ask, &got) == PIN_E_INVAL);                    // a request carries no thread
+        ask.entry = 0;
+        assert(api->create(&ask, &got) == 0 && got == 2);
+        appthreads_stop(me);                                               // the session ends: back to the default
+        assert(appthreads_worker_cores(me) == 1);
+        default_cores = 2;                                                 // the system side starts with both and may narrow itself
+        assert(appthreads_worker_cores(me) == 2);
+        ask.flags = PIN_THREAD_DESC_CORES|1u;
+        assert(api->create(&ask, &got) == 0 && got == 1 && appthreads_worker_cores(me) == 1);
+        appthreads_stop(me);
+        assert(appthreads_worker_cores(me) == 2);
+        default_cores = 1;
+        struct pin_thread_desc other = {.size=sizeof(other), .flags=1u};   // any other flag is still refused
+        assert(api->create(&other, &got) == PIN_E_INVAL);
+    }
     assert(api->tls_set(&tls_markers[0]) == 0);
     void *stacks[2] = {aligned_alloc(16, 65536), aligned_alloc(16, 65536)};
     assert(stacks[0] && stacks[1]);
@@ -273,36 +466,36 @@ int main(void) {
     gate = ready = count = 0;
     void *many_stacks[PIN_THREAD_MAX_WORKERS+1];
     uint64_t many[PIN_THREAD_MAX_WORKERS];
-    for (unsigned i=0; i<=PIN_THREAD_MAX_WORKERS; i++) {
+    for (unsigned i=0; i<=APPTHREADS_PER_PROGRAM; i++) {       // one program's most, then BUSY
         many_stacks[i] = aligned_alloc(16,65536); assert(many_stacks[i]);
         d.stack = many_stacks[i]; d.entry = blocked;
-        d.arg = (void *)(uintptr_t)(i+1); d.tls = &tls_markers[i<PIN_THREAD_MAX_WORKERS ? i+1 : 0];
-        if (i<PIN_THREAD_MAX_WORKERS) assert(api->create(&d,&many[i]) == 0);
+        d.arg = (void *)(uintptr_t)(i+1); d.tls = &tls_markers[i<APPTHREADS_PER_PROGRAM ? i+1 : 0];
+        if (i<APPTHREADS_PER_PROGRAM) assert(api->create(&d,&many[i]) == 0);
         else assert(api->create(&d,&extra) == PIN_E_BUSY);
     }
-    wait_ready(PIN_THREAD_MAX_WORKERS);
+    wait_ready(APPTHREADS_PER_PROGRAM);
     appthreads_pause((struct prog *)&dummy_owner);
     appthreads_resume((struct prog *)&dummy_owner);
     __atomic_store_n(&gate,1,__ATOMIC_RELEASE);
     assert(api->wake_word(&gate,PIN_THREAD_MAX_WORKERS) >= 0);
-    for (unsigned i=0; i<PIN_THREAD_MAX_WORKERS; i++) {
+    for (unsigned i=0; i<APPTHREADS_PER_PROGRAM; i++) {
         assert(api->join(many[i],&result,10000000) == 0 && result == (int)(i+1)*11);
         free(many_stacks[i]);
     }
-    free(many_stacks[PIN_THREAD_MAX_WORKERS]);
-    assert(count == PIN_THREAD_MAX_WORKERS*10000);
+    free(many_stacks[APPTHREADS_PER_PROGRAM]);
+    assert(count == APPTHREADS_PER_PROGRAM*10000);
     // Concurrent worker requests execute on main, including during joins.
-    for (unsigned i=0;i<PIN_THREAD_MAX_WORKERS;i++) {
+    for (unsigned i=0;i<APPTHREADS_PER_PROGRAM;i++) {
         many_stacks[i] = aligned_alloc(16,65536); assert(many_stacks[i]);
         d.stack = many_stacks[i]; d.entry = main_call_worker;
         d.arg = (void *)(uintptr_t)(i+1); d.tls = &tls_markers[i+1];
         assert(api->create(&d,&many[i]) == 0);
     }
-    for (unsigned i=0;i<PIN_THREAD_MAX_WORKERS;i++) {
+    for (unsigned i=0;i<APPTHREADS_PER_PROGRAM;i++) {
         assert(api->join(many[i],&result,10000000) == 0 && result == 42);
         free(many_stacks[i]);
     }
-    assert(callback_count == PIN_THREAD_MAX_WORKERS*200);
+    assert(callback_count == APPTHREADS_PER_PROGRAM*200);
     // Main deliberately does not pump: worker GPU calls must still progress.
     d.stack=stacks[0];d.entry=direct_gpu_worker;d.arg=NULL;d.tls=&tls_markers[1];
     assert(api->abi_minor>=4 && caps.flags&PIN_THREAD_GPU_ASYNC);
@@ -368,10 +561,12 @@ int main(void) {
     assert(api->tls_set(&tls_markers[0])==0);assert(jobs->status(other,&status)==PIN_E_NOENT);
     appthreads_stop((struct prog *)&dummy_owner);
     assert(api->join(extra, NULL, 0) == PIN_E_ACCES);
-    for (unsigned i=0; i<PIN_THREAD_MAX_WORKERS; i++) if (launched[i]) pthread_join(threads[i], NULL);
+    for (unsigned i=0; i<PIN_THREAD_MAX_WORKERS; i++) if (launched[i]) { pthread_join(threads[i], NULL); launched[i] = 0; }
     for (unsigned i=0; i<2; i++) free(stacks[i]);
+    multi_owner_tests();
+    quiesce_tests();
     puts("Native worker contracts PASS: TLS, joins, timeout, stack reuse, pause, cancellation, 10000 wait/wake races");
-    puts("Main dispatch PASS: 3200 concurrent calls, TLS identity, reentrancy, pause/cancel and restart");
+    puts("Main dispatch PASS: 2400 concurrent calls, TLS identity, reentrancy, pause/cancel and restart");
     puts("Loading jobs PASS: worker progress, retirement gate, cancellation, stale handles, failures and owner teardown");
     puts("GPU event waits PASS: timeout, completion wake, poll-to-park race, pause/resume and cancellation");
 }

@@ -219,10 +219,82 @@ static int apply_os(const char *dir, long v)
     long tv;
     return sysupdate_apply_pending(id, sizeof id, &tv);
 }
-// ---- an OS update's trial: parked when it falls back (sysupdate.c) ----
-int sysupdate_test_plan(const char *answer, long shell_have, long os_have);
 #define SHA_A "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 #define SHA_B "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+// ---- pinctl deploy-shell (7.1.1): a local package staged as kind "local" ----
+// ./t local <pkg.tar.zst>: offline. The package replaces the version folder
+// atomically whatever is there (even a damaged copy with the same
+// manifest), drops the store origin / failed mark / parked copy, and a
+// leftover "<v>.old" from an interrupted swap is cleared.
+static int stage_local(const uint8_t *pkg, size_t pn, long v)
+{
+    char js[300], id[80];
+    long tv = -1;
+    st_mkdir_p("1:/system/tmp/update");
+    copy_to_drive(pkg, pn, "1:/system/tmp/update/f0.bin");
+    snprintf(js, sizeof js, "{\"store\": \"pinctl\", \"shell\": {\"id\": \"org.pinstant.dashboard\", \"version\": %ld, \"sha256\": \"\", \"kind\": \"local\", \"from\": -1, \"files\": [\"f0.bin\"]}}\n", v);
+    st_write_atomic("1:/system/tmp/update/pending.json", js, strlen(js));
+    int r = sysupdate_apply_pending(id, sizeof id, &tv);
+    return r == 1 && tv == v ? 0 : -1;
+}
+static void local_tests(const char *pkgpath)
+{
+    size_t pn = 0, n = 0;
+    uint8_t *pkg = host_read(pkgpath, &pn);
+    CHECK(pkg && pn, "read %s", pkgpath);
+    if (!pkg) return;
+    char why[112], p[200], q[200];
+    long v = -1;
+    st_mkdir_p("1:/system/tmp");
+    copy_to_drive(pkg, pn, "1:/system/tmp/x.tar.zst");
+    int r = sysupdate_unpack_shell("1:/system/tmp/x.tar.zst", "1:/system/tmp/ref", "org.pinstant.dashboard", &v, 0, 0, why, sizeof why);
+    f_unlink("1:/system/tmp/x.tar.zst");
+    CHECK(r == 0 && v > 0, "reference unpack (%d %s)", r, why);
+    size_t elf_n = 0;
+    char *elf = st_read_file("1:/system/tmp/ref/game.elf", 64u << 20, &elf_n);
+    st_rm_rf("1:/system/tmp/ref");
+    const char *D = "1:/system/shells/org.pinstant.dashboard";
+    st_mkdir_p(D);
+
+    printf("pinctl deploy-shell: nothing there -> installed, no origin:\n");
+    CHECK(stage_local(pkg, pn, v) == 0, "installed v%ld", v);
+    snprintf(p, sizeof p, "%s/%ld/game.elf", D, v);
+    char *e2 = st_read_file(p, 64u << 20, &n);
+    CHECK(e2 && n == elf_n && !memcmp(e2, elf, n), "game.elf is the package's");
+    free(e2);
+    snprintf(q, sizeof q, "%s/%ld.origin", D, v);
+    CHECK(!st_exists(q), "no store origin (a developer build)");
+    CHECK(!st_exists("1:/system/tmp/update/pending.json"), "pending used up");
+
+    printf("pinctl deploy-shell: a damaged copy with the same manifest, origin, failed mark, parked copy, stale .old -> replaced:\n");
+    put(p, "not an elf");                                   // same manifest.json, wrong game.elf
+    put(q, "{\"store\": \"https://x\", \"sha256\": \"" SHA_A "\"}");
+    snprintf(q, sizeof q, "%s/%ld.failed", D, v); put(q, SHA_A);
+    snprintf(q, sizeof q, "%s/%ld.bad", D, v); st_mkdir_p(q);
+    snprintf(q, sizeof q, "%s/%ld.old", D, v); st_mkdir_p(q);
+    CHECK(stage_local(pkg, pn, v) == 0, "installed over it");
+    e2 = st_read_file(p, 64u << 20, &n);
+    CHECK(e2 && n == elf_n && !memcmp(e2, elf, n), "game.elf replaced (not adopted on the same manifest)");
+    free(e2);
+    const char *gone[] = { "origin", "failed", "bad", "old" };
+    for (int i = 0; i < 4; i++) { snprintf(q, sizeof q, "%s/%ld.%s", D, v, gone[i]); CHECK(!st_exists(q), "%ld.%s gone", v, gone[i]); }
+
+    printf("store update of the same version, same manifest -> still adopted (unchanged):\n");
+    char js[300], id[80]; long tv;
+    copy_to_drive(pkg, pn, "1:/system/tmp/update/f0.bin");
+    snprintf(js, sizeof js, "{\"store\": \"https://x\", \"shell\": {\"id\": \"org.pinstant.dashboard\", \"version\": %ld, \"sha256\": \"" SHA_B "\", \"kind\": \"full\", \"from\": -1, \"files\": [\"f0.bin\"]}}\n", v);
+    st_write_atomic("1:/system/tmp/update/pending.json", js, strlen(js));
+    r = sysupdate_apply_pending(id, sizeof id, &tv);
+    snprintf(q, sizeof q, "%s/%ld.origin", D, v);
+    char *o = st_read_file(q, 4096, &n);
+    CHECK(r == 1 && o && strstr(o, "adopted"), "adopted, origin recorded (%d)", r);
+    free(o);
+    free(elf);
+    free(pkg);
+}
+
+// ---- an OS update's trial: parked when it falls back (sysupdate.c) ----
+int sysupdate_test_plan(const char *answer, long shell_have, long os_have);
 static void set_current(long v)
 {
     char js[64];
@@ -251,7 +323,9 @@ static int pend(const char *dir, long v, const char *sha, int with_shell)
     int r = sysupdate_apply_pending(id, sizeof id, &tv);
     return r | (tv >= 0 ? 0x100 : 0);
 }
-static int plan(long osv, const char *sha, long os_have)
+static int plan_sh(long osv, const char *sha, long os_have, long shell_have);
+static int plan(long osv, const char *sha, long os_have) { return plan_sh(osv, sha, os_have, 3); }
+static int plan_sh(long osv, const char *sha, long os_have, long shell_have)
 {
     char a[1200];
     snprintf(a, sizeof a, "{\"os\": {\"id\": \"org.pinstant.os\", \"current\": %ld, \"update\": true, \"latest\": {\"version\": %ld, \"full\": "
@@ -259,7 +333,22 @@ static int plan(long osv, const char *sha, long os_have)
              "\"shell\": {\"id\": \"org.pinstant.dashboard\", \"current\": 3, \"update\": true, \"latest\": {\"version\": 9, \"full\": "
              "{\"version\": 9, \"url\": \"/files/d-9.tar.zst\", \"size\": 2000, \"sha256\": \"" SHA_B "\"}}, \"deltas\": []}}",
              os_have, osv, osv, osv, sha);
-    return sysupdate_test_plan(a, 3, os_have);
+    return sysupdate_test_plan(a, shell_have, os_have);
+}
+// Semver names: the store's (os, shell) and ours (sysupdate_test_names).
+void sysupdate_test_names(const char *os_name, const char *shell_name);
+static int plan_names(long osv, const char *osn, long os_have, const char *have_osn, long shv, const char *shn, long shell_have, const char *have_shn)
+{
+    char a[1400];
+    snprintf(a, sizeof a, "{\"os\": {\"id\": \"org.pinstant.os\", \"update\": true, \"latest\": {\"version\": %ld, \"version_name\": \"%s\", \"full\": "
+             "{\"version\": %ld, \"url\": \"/f/os.tar.zst\", \"size\": 1000, \"sha256\": \"" SHA_B "\"}}}, "
+             "\"shell\": {\"id\": \"org.pinstant.dashboard\", \"update\": true, \"latest\": {\"version\": %ld, \"version_name\": \"%s\", \"full\": "
+             "{\"version\": %ld, \"url\": \"/f/d.tar.zst\", \"size\": 2000, \"sha256\": \"" SHA_B "\"}}, \"deltas\": []}}",
+             osv, osn, osv, shv, shn, shv);
+    sysupdate_test_names(have_osn, have_shn);
+    int r = sysupdate_test_plan(a, shell_have, os_have);
+    sysupdate_test_names("", "");
+    return r;
 }
 static int parked(void) { char v[16] = ""; return sysupdate_os_parked(v, sizeof v) ? atoi(v) : -1; }
 #define TRIAL  "1:/system/os-update.trial"
@@ -273,6 +362,18 @@ static void os_trial_tests(const char *dir)
     set_current(5);
     CHECK(sysupdate_os_boot(0) == 0 && parked() < 0, "nothing staged, nothing parked");
     CHECK(plan(10, SHA_A, 5) == 3, "the store has OS 10 + a dashboard: both are fetched");
+    CHECK(plan(6, SHA_A, -2) == 1, "os/current deployed from a PC (pinctl, version 0): the store's OS 6 is not installed over it; the dashboard still is");
+    CHECK(plan(6, SHA_A, -3) == 1, "Keep developer builds off: the store's OS 6 is still not installed over this OS 7 kernel (never older)");
+    CHECK(plan(8, SHA_A, -3) == 3, "Keep developer builds off: the store's OS 8 is installed over the PC-deployed kernel");
+    CHECK(plan_sh(10, SHA_A, 10, -3) == 0, "a dashboard 3 with no store record (developer build): the store's 9 is not installed while kept");
+    printf("semver names (integers first; the same integer: prerelease < release):\n");
+    CHECK(plan_names(7, "7.0.0", -3, "7.0.0-dev.20261212+948f949", 32, "32.0.0", 32, "32.0.0") == 2,
+          "keep off: the store's OS 7.0.0 replaces a PC-deployed 7.0.0-dev of the same integer");
+    CHECK(plan_names(7, "7.0.0", 7, "7.0.0", 32, "32.0.0", 32, "32.0.0-dev.11n+d6c49b8") == 1,
+          "a store dashboard 32.0.0 over an installed 32.0.0-dev (with a store record)");
+    CHECK(plan_names(7, "7.0.0-rc.1", 7, "7.0.0", 32, "32.0.0", 32, "32.0.0") == 0, "nothing newer: 7.0.0-rc.1 < 7.0.0, the same dashboard");
+    CHECK(plan_names(7, "7.0.0", 7, "2026.12.12", 32, "32.0.0", 32, "2026.12.11n") == 0, "an old date-style name: the integers decide (equal: nothing)");
+    CHECK(plan_names(8, "8.0.0-dev.1", 7, "7.0.0", 31, "31.9.9", 32, "32.0.0-dev") == 2, "integers first: OS 8 prerelease over 7; dashboard 31 never over 32");
     r = pend(dir, 10, SHA_A, 1);
     CHECK(r == 2, "OS 10 staged, the dashboard not installed in that boot (%#x)", r);
     CHECK(st_exists(TRIAL) && st_exists(PENDING) && st_exists("1:/system/tmp/update/f0.bin"), "trial record written; the dashboard download waits");
@@ -419,6 +520,19 @@ int main(int argc, char **argv)
         CHECK(f_mount(&fs, "1:", 1) == FR_OK, "mount drive 1");
         mounted = 1;
         os_tests(argv[2]);
+        f_mount(0, "1:", 0);
+        printf(fails ? "%d FAILED\n" : "all passed\n", fails);
+        return fails != 0;
+    }
+    if (argc == 3 && !strcmp(argv[1], "local")) {
+        disk = calloc(NSEC, 512);
+        static FATFS fs;
+        static BYTE work[FF_MAX_SS * 4];
+        MKFS_PARM opt = { FM_FAT32, 0, 0, 0, 0 };
+        CHECK(f_mkfs("1:", &opt, work, sizeof work) == FR_OK, "mkfs drive 1");
+        CHECK(f_mount(&fs, "1:", 1) == FR_OK, "mount drive 1");
+        mounted = 1;
+        local_tests(argv[2]);
         f_mount(0, "1:", 0);
         printf(fails ? "%d FAILED\n" : "all passed\n", fails);
         return fails != 0;

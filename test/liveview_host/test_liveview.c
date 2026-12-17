@@ -4,6 +4,8 @@
 #include "liveview.h"
 #include "still.h"
 #include "suspend.h"
+#include "appplane.h"
+#include "artcache.h"
 #include <assert.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -22,6 +24,17 @@ static const char *root;
 static int mounted = 1, fail_write, fail_rename, planes = 1, cleans;
 static uint32_t shade;                    // what the "game" shows
 static int64_t now = 1796000000;
+
+// a game that ran under the dashboard: its own planes, not the main ones
+static int given_planes;
+unsigned hvs_compose_planes(void *dst, unsigned w, unsigned h, unsigned stride, const struct app_plane_hw *p, int n)
+{
+    assert(w == LIVEVIEW_FRAME_W && h == LIVEVIEW_FRAME_H && stride == w * 4 && p && n > 0);
+    given_planes = n;
+    uint32_t *q = dst;
+    for (unsigned i = 0; i < w * h; i++) q[i] = 0xFF00C0DEu + (shade & 255);
+    return (unsigned)n;
+}
 
 unsigned hvs_hold_compose(void *dst, unsigned w, unsigned h, unsigned stride)
 {
@@ -247,7 +260,56 @@ int main(int argc, char **argv)
     mounted = 1;
     assert(!on_card(A));
 
+    // a game that ran under the dashboard freezes: the picture comes from its
+    // own planes (never the main planes: those are the dashboard's)
+    {
+        struct app_plane_hw two[2];
+        memset(two, 0, sizeof two);
+        liveview_test_reset();
+        shade = 7; planes = 0;                       // the main planes hold nothing of it
+        liveview_capture_planes(B, two, 2);
+        assert(given_planes == 2 && !strcmp(liveview_key(), B) && liveview_frame(B, &cw, &ch) && liveview_still_exists(B));
+        assert(liveview_still_read(B, px, 960 * 540 * 4, &si) == 0 && (si.flags & PIN_LIVE_STILL_MEMORY));
+        assert(px[0] == 0xFF00C0DEu + 7);
+        // it showed nothing of its own at the freeze (video only): an older picture would lie, so none is held
+        liveview_capture_planes(B, two, 0);
+        assert(!liveview_frame(B, &cw, &ch));
+        liveview_capture_planes(B, two, 1);
+        liveview_capture_planes(A, two, 0);
+        assert(!liveview_frame(B, &cw, &ch) && !liveview_frame(A, &cw, &ch));
+        planes = 1;
+    }
+
+    {   // auto-art: a clean quit is halved into the caller's buffer; the kept picture reads like a still
+        const char *C = "org.test.gamma";
+        uint32_t *small = malloc(STILL_W * STILL_H_PX * 4);
+        shade = 33; planes = 1;
+        liveview_capture(A, 1);                      // a held frame of A ...
+        assert(liveview_grab_small(small) == 1);     // ... the quit's compose reuses frame[]: nobody's any more
+        assert(!liveview_frame(A, 0, 0) && (small[0] & 0xFF) == 33 && (small[0] >> 24) == 0xFF);
+        planes = 0; assert(liveview_grab_small(small) == 0); planes = 1;
+        memset(&si, 0, sizeof si); si.size = sizeof si;
+        assert(liveview_art_read(C, 0, 0, &si) == PIN_E_NOENT);
+        // the art cache file, in the still format (artcache.c writes it)
+        char d[512], f[600];
+        snprintf(d, sizeof d, "%s" ARTCACHE_DIR, root); mkdir(d, 0777);
+        snprintf(d, sizeof d, "%s" ARTCACHE_DIR "/%s", root, C); mkdir(d, 0777);
+        snprintf(f, sizeof f, "%s/" ARTCACHE_FILE, d);
+        struct still_hdr h;
+        still_hdr_fill(&h, STILL_W, STILL_H_PX, STILL_CODEC_RAW, STILL_W * STILL_H_PX * 4, still_sum(small, STILL_W * STILL_H_PX * 4), 1920, 1080, 1797000000);
+        FILE *o = fopen(f, "wb"); assert(o);
+        fwrite(&h, 1, sizeof h, o); fwrite(small, 1, STILL_W * STILL_H_PX * 4, o); fclose(o);
+        assert(liveview_art_read(C, 0, 0, &si) == 0 && si.width == 960 && si.height == 540);
+        assert(liveview_art_read(C, px, 100, &si) == PIN_E_NOSPC);
+        assert(liveview_art_read(C, px, 960 * 540 * 4, &si) == 0 && !memcmp(px, small, 960 * 540 * 4));
+        assert(si.created_unix_us == 1797000000LL * 1000000LL && !(si.flags & PIN_LIVE_STILL_MEMORY));
+        assert(liveview_still_read(C, px, 960 * 540 * 4, &si) == PIN_E_NOENT);   // not a suspend still
+        o = fopen(f, "r+b"); assert(o); fseek(o, 200, SEEK_SET); fputc(0x5A, o); fclose(o);   // damaged: removed
+        assert(liveview_art_read(C, px, 960 * 540 * 4, &si) == PIN_E_IO && liveview_art_read(C, 0, 0, &si) == PIN_E_NOENT);
+        free(small);
+    }
+
     free(px);
-    puts("Liveview PASS: capture, memory and card stills, atomic write and failures, reboot read-back, resume cover, no-picture freezes, delete, damage, no card");
+    puts("Liveview PASS: capture, memory and card stills, atomic write and failures, reboot read-back, resume cover, no-picture freezes, delete, damage, no card, planes of a game under the dashboard, kept card art");
     return 0;
 }

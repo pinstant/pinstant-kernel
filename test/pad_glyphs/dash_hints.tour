@@ -11,3 +11,6 @@ D:hint_nintendo
 J:playstation
 W:200
 D:hint_playstation
+J:nintendo-xbox
+W:200
+D:hint_nintendo_xbox

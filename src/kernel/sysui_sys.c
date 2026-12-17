@@ -162,8 +162,16 @@ WREF const unsigned char *kbd_report(void);
 // (a key or button going down, the left stick past 20000; Guide doesn't count).
 static int in_style = -1, in_swap, seen_dev = -1, seen_kind, stick_held[PAD_MAX];
 static struct su_follow follow;
+// HNT1 (inputhint.c) when linked: the kernel's one record of the device used
+// last (mouse included) and the pad's family and layout, the same one every
+// program's control hints read (docs/control-hints.md).
+#include "inputhint.h"
+WREF int inputhint_get(struct pin_input_hint *out);
+static int hnt(struct pin_input_hint *h) { return inputhint_get && !inputhint_get(h); }
 int sysui_input_pad(void)
 {
+    struct pin_input_hint h;
+    if (hnt(&h)) return h.device == PIN_HINT_DEV_PAD;
     int kind = 0, dev = input_last_device ? input_last_device(&kind) : 0;
     if (dev != seen_dev || kind != seen_kind) {
         seen_dev = dev; seen_kind = kind;
@@ -187,6 +195,10 @@ int sysui_input_pad(void)
 // The family of the pad used last; before any pad has been, the first connected one.
 int sysui_pad_style(void)
 {
+    struct pin_input_hint h;
+    if (hnt(&h) && h.pad_kind)
+        return h.family == PIN_HINT_FAMILY_PLAYSTATION ? SYSUI_PAD_PLAYSTATION : h.family == PIN_HINT_FAMILY_NINTENDO ? SYSUI_PAD_NINTENDO
+             : h.family == PIN_HINT_FAMILY_GENERIC ? SYSUI_PAD_GENERIC : SYSUI_PAD_XBOX;
     if (in_style >= 0) return in_style;
     struct pad_state ps;
     for (int i = 0; gamepad_state && i < PAD_MAX; i++)
@@ -195,6 +207,8 @@ int sysui_pad_style(void)
 }
 int sysui_pad_swapped(void)
 {
+    struct pin_input_hint h;
+    if (hnt(&h) && h.pad_kind) return (h.flags & PIN_HINT_F_SWAPPED) != 0;
     if (in_style >= 0) return in_swap;
     struct pad_state ps;
     for (int i = 0; gamepad_state && i < PAD_MAX; i++)

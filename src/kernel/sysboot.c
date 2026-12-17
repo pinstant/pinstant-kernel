@@ -37,6 +37,8 @@
 #include "pin_abi.h"
 #include "klog.h"
 #include "bootimg.h"
+#include "perfboot.h"
+#include "clockgov.h"
 
 // x0 at entry = the firmware's device tree (boot.S stores it here; .data so
 // the BSS clear doesn't wipe it).
@@ -188,6 +190,7 @@ static uint32_t mb_reboot_flags(int set, uint32_t v)
     if (!mbox_call(MBOX_CH_PROP)) return 0xffffffffu;
     return mbox[5];
 }
+uint32_t sysboot_set_tryboot_flag(void) { return mb_reboot_flags(1, 1); }   // perfboot.c: an overclock trial
 
 static void os_version(const char *dir, char *out, size_t n)
 {
@@ -245,6 +248,7 @@ int sysboot_tryboot(void)
         if (!st_exists(SYSP("/os/next/kernel8.img"))) { sysboot_log("tryboot refused: os/next/kernel8.img missing"); return -2; }
         os_version(SYSP("/os/next"), v, sizeof v);
     }
+    perfboot_cancel_trial();                   // tryboot.txt must be the os/next one again
     st_write_atomic(TRY_MARKER, v, strlen(v));
     uint32_t r = mb_reboot_flags(1, 1);
     sysboot_log("tryboot: rebooting into os/next %s (set_reboot_flags -> %u)", v, (unsigned)r);
@@ -680,7 +684,10 @@ static void logsave_frame(void)
 static void cfg_repair_frame(void)
 {
     static int st;                                   // 0 config.txt, 1 tryboot.txt, 2 done
+    static int pak_left;                             // a file still names pak0.pak (unreadable counts too)
     static const char *const files[2] = { SYSP("/config.txt"), SYSP("/tryboot.txt") };
+    // the overclock ceilings (perfboot.c) only once this repair is done: one writer of these files at a time
+    perfboot_frame(sb.healthy_at && ms_now() >= sb.healthy_at, st >= 2 && !pj.step);
     if (st >= 2 || pj.step || !sysdrive_mounted() || sysdrive_write_pending()) return;
     if (sb.tryboot || !sb.healthy_at || ms_now() < sb.healthy_at) return;   // a tryboot: next boot
     size_t n = 0;
@@ -692,24 +699,37 @@ static void cfg_repair_frame(void)
     if (cn0) { free(in); in = cea; n = cn0; cea = 0; }
     free(cea);
     size_t m = out ? bootcfg_add_hdmi1(in, n, out, n + 256) : 0;
-    // agent F hook: Quake's pak moved from 256 MB to 384 MB (bootcfg_move_pak, PLATFORM_PLAN 1a)
+    // OS 7.2: the built-in Quake is retired; the firmware stops loading its pak
+    // (bootcfg_drop_pak: only "initramfs pak0.pak <addr>" lines go, the rest stays)
     char *cur = m ? out : in;
     size_t cn = m ? m : n;
-    size_t pk = cur ? bootcfg_move_pak(cur, cn, cur, cn) : 0;
+    size_t pk = cur ? bootcfg_drop_pak(cur, cn, cur, cn) : 0;
+    if (pk) cn = pk;
+    int r = 0;
     if (m || pk || cn0) {
-        int r = st_write_atomic(files[st], cur, cn);
+        r = st_write_atomic(files[st], cur, cn);
         if (cn0) sysboot_log("boot: %s: HDMI mode now CEA 1080p60 (hdmi_group=1, hdmi_mode=16; was CVT): %d", files[st] + 2, r);
         if (m) sysboot_log("boot: %s: added the hdmi_*:1 lines (HDMI1 at 1920x1080): %d", files[st] + 2, r);
-        if (pk) sysboot_log("boot: %s: pak0.pak now loads at 0x18000000 (was 0x10000000): %d", files[st] + 2, r);
+        if (pk) sysboot_log("boot: %s: removed the pak0.pak initramfs line (built-in Quake retired): %d", files[st] + 2, r);
     }
+    if ((st_exists(files[st]) && !in) || (pk && r)) pak_left = 1;   // could not read it / the write failed: keep the pak
     free(out); free(in);
     st++;
+    // Both files are free of it: the firmware will not look for sys:/pak0.pak
+    // any more, and nothing else reads it (the packaged Quake has its own copy).
+    if (st == 2 && !pak_left && st_exists(SYSP("/pak0.pak"))) {
+        int u = f_unlink(SYSP("/pak0.pak"));
+        sysboot_log("boot: removed sys:/pak0.pak (the retired built-in Quake's data): %d", u);
+    }
 }
 
 void sysboot_frame(void)
 {
     logsave_frame();
     cfg_repair_frame();
+#if !defined(USE_SMP) || USE_SMP < 2
+    clockgov_chore();                                    // no chore core: the governor ticks here (250 ms steps)
+#endif
     if (sb.healthy_at && !sb.tryboot) sysupdate_frame();     // background update check (after the dashboard is up)
     if (pj.step) {                                       // a promotion in progress: one chunk
         if (!sysdrive_mounted()) { pj_fail("(system drive went away)", -9); return; }
@@ -731,7 +751,8 @@ void sysboot_frame(void)
     if (act == TRY_START) { if (sysdrive_mounted()) promote_start(); return; }
     if (act == TRY_REVERT) {
         sysboot_log("tryboot: not confirmed by the deploying PC within %d s: rebooting into os/current", CONFIRM_MS / 1000);
-        safestop_request_stop(SAFESTOP_RESTART, SAFESTOP_F_UNATTENDED);   // the tryboot flag is one-shot: the firmware boots os/current (save-first; waits for a game that can't be saved)
+        mb_reboot_flags(1, 0);                          // no tryboot on the way back (cleared at boot as well)
+        safestop_request_stop(SAFESTOP_RESTART, SAFESTOP_F_UNATTENDED | SAFESTOP_F_TIMEOUT);   // the tryboot flag is one-shot: the firmware boots os/current (save-first; waits for a game that can't be saved)
     }
 }
 
@@ -1082,6 +1103,12 @@ int sysboot_prepare(sysboot_shell_t *out, sysboot_recovery_t *rc)
     sb.dtb_ok = tb >= 0;
     sb.tryboot = tb > 0;
     sb.mb_flags = mb_reboot_flags(0, 0);
+    // The tryboot flag is meant to be one-shot, but a plain reboot of an
+    // unconfirmed tryboot came back on the tryboot kernel again (firmware
+    // tryboot 1, 2026-12-12), with tryboot.confirm already used up, so it
+    // neither waited for a confirm nor fell back. Clear it once read: only
+    // sysboot_tryboot() sets it, for exactly the next boot.
+    if (sb.mb_flags != 0xffffffffu && (sb.mb_flags & 1)) mb_reboot_flags(1, 0);
     {
         char b[96];
         snprintf(b, sizeof b, "sys: dtb %llx tryboot %d boot-mode %d (%s) partition %d, get_reboot_flags %x", (unsigned long long)boot_dtb_ptr, tb,
@@ -1110,6 +1137,10 @@ int sysboot_prepare(sysboot_shell_t *out, sysboot_recovery_t *rc)
     }
     sdtest_boot(tick);                         // one-shot single-SD test flags on the key (sdtest.c)
     repair_current();
+    // An overclock trial (perfboot.c) is a firmware tryboot of tryboot.txt =
+    // config.txt with new ceilings and os/current's kernel: not an OS update,
+    // so none of the os/next promotion below may run. A normal boot from here.
+    if (perfboot_early(sb.tryboot)) sb.tryboot = 0;
     char vc[64];
     os_version(SYSP("/os/current"), vc, sizeof vc);
 #if USE_BOOTIMG
@@ -1158,6 +1189,7 @@ int sysboot_prepare(sysboot_shell_t *out, sysboot_recovery_t *rc)
             if (u & 2) { sysboot_log("update: rebooting into the new OS (tryboot)"); sysboot_tryboot(); }
         }
     }
+    sysupdate_dev_state(sb.tryboot);           // developer builds: the state file and the version tag
     int r;
     boot_keys_poll(); // include reports that arrived during storage/update checks
     if (esc || esc_seen || kbd_key_held(0x29)) {

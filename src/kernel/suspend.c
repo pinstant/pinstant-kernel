@@ -26,6 +26,8 @@
 #include <string.h>
 #include <stdlib.h>
 #include "suspend.h"
+#include "artcache.h"                      // a game without art keeps its still as card art
+#include "snapdel.h"                       // a quit game's snapshot goes in the background
 #include "applife.h"                         // app_suspend_list entries
 #include "liveview.h"                        // agent D: the last-frame still beside the snapshot
 #include "loader.h"
@@ -38,6 +40,7 @@
 #include "hvs.h"
 #include "fb.h"
 #include "sysui_draw.h"
+#include "liverun.h"
 #include "../lib/sha256.h"
 #include "../lib/zstd.h"
 
@@ -354,7 +357,7 @@ const char *suspend_latest(void)
     int64_t best = -1;
     if (f_opendir(&d, SUSPEND_DIR) != FR_OK) return 0;
     while (f_readdir(&d, &fi) == FR_OK && fi.fname[0]) {
-        if (!(fi.fattrib & AM_DIR)) continue;
+        if (!(fi.fattrib & AM_DIR) || snapdel_is_tombstone(fi.fname)) continue;
         struct snap_hdr h;
         if (read_hdr(fi.fname, &h, 0) || !hdr_restorable(&h)) continue;
         if (h.created_unix > best) { best = h.created_unix; snprintf(latest.key, sizeof latest.key, "%s", fi.fname); }
@@ -371,7 +374,7 @@ int suspend_scan(struct applife_susp *out, int max)
     int n = 0;
     if (f_opendir(&d, SUSPEND_DIR) != FR_OK) return 0;
     while (n < max && f_readdir(&d, &fi) == FR_OK && fi.fname[0]) {
-        if (!(fi.fattrib & AM_DIR)) continue;
+        if (!(fi.fattrib & AM_DIR) || snapdel_is_tombstone(fi.fname)) continue;   // being removed
         struct snap_hdr h;
         uint64_t size = 0;
         struct applife_susp *e = &out[n];
@@ -410,6 +413,14 @@ int suspend_scan(struct applife_susp *out, int max)
 void suspend_delete(const char *key)
 {
     if (!key || !key[0] || !storage_mounted()) return;
+    // The folder becomes a tombstone (one rename) and its files are removed
+    // in the background (snapdel.c), so a quit doesn't wait for the card.
+    int r = snapdel_retire(key);
+    if (r >= 0) {
+        liveview_still_delete(key);                  // agent D: forgets its RAM still (the file went with the folder)
+        latest_dirty();
+        return;
+    }
     char path[160];
     snap_path(path, sizeof path, key);
     if (f_unlink(path) == FR_OK) st_log("suspend: removed the snapshot of %s", key);
@@ -436,8 +447,10 @@ static int apply_budget(const char *keep)
     DIR d;
     FILINFO fi;
     if (f_opendir(&d, SUSPEND_DIR) != FR_OK) return 0;
+    uint64_t dying = 0;                              // tombstones: space being freed (snapdel.c)
     while (n < 64 && f_readdir(&d, &fi) == FR_OK && fi.fname[0]) {
         if (!(fi.fattrib & AM_DIR)) continue;
+        if (snapdel_is_tombstone(fi.fname)) { dying += snapdel_bytes(fi.fname); continue; }
         struct snap_hdr h;
         uint64_t sz;
         if (read_hdr(fi.fname, &h, &sz)) continue;
@@ -451,7 +464,7 @@ static int apply_budget(const char *keep)
     DWORD fre;
     FATFS *fs;
     if (f_getfree("0:", &fre, &fs) != FR_OK) return 0;
-    uint64_t free_b = (uint64_t)fre * fs->csize * 512;
+    uint64_t free_b = (uint64_t)fre * fs->csize * 512 + dying;
     uint64_t budget = (free_b + total) / 10;
     int kept = 1;
     while (total > budget && n > 0) {
@@ -472,7 +485,7 @@ static int apply_budget(const char *keep)
 
 int suspend_room(const struct prog *p)
 {
-    if (appthreads_owned(p)) return -1;
+    if (!appthreads_suspendable(p)) return -1;      // its workers are joined on SUSPENDING (pin_threads_quiesce), or it can't go
     if (!storage_mounted() || p->card_gone) return -1;
     uint64_t raw = 0, others = 0;
     for (int i = 0; i < NBLOCKS; i++) if (mmu_track_touched(i)) raw += BLOCK;
@@ -484,7 +497,9 @@ int suspend_room(const struct prog *p)
         while (f_readdir(&d, &fi) == FR_OK && fi.fname[0]) {
             struct snap_hdr h;
             uint64_t sz;
-            if ((fi.fattrib & AM_DIR) && read_hdr(fi.fname, &h, &sz) == 0) others += sz;   // incl. its own old one
+            if (!(fi.fattrib & AM_DIR)) continue;
+            if (snapdel_is_tombstone(fi.fname)) others += snapdel_bytes(fi.fname);   // being freed: counts as free
+            else if (read_hdr(fi.fname, &h, &sz) == 0) others += sz;   // incl. its own old one
         }
         f_closedir(&d);
     }
@@ -507,6 +522,7 @@ int suspend_persist(struct prog *p)
     if (appthreads_owned(p)) return -1;
     if (!storage_mounted() || p->card_gone) return -1;
     if (p->slot != SLOT_GAME) return -1;
+    if (liverun_settle(p)) return -1;                // agent D: running under the dashboard: frozen first (told, sound shut)
     const char *key = suspend_key(p);
     uint64_t t0 = st_ms();
     char dir[160], path[160], tmp[176];
@@ -590,6 +606,7 @@ int suspend_persist(struct prog *p)
     st_log("susp: %ub+%lluKgpu %lluK->%lluK %llums", nb, (unsigned long long)(bo_bytes >> 10),
            (unsigned long long)(raw >> 10), (unsigned long long)(comp >> 10), (unsigned long long)ms);
     liveview_still_write(key);                       // agent D: where it will resume from, for the dashboard (not fatal)
+    artcache_game_suspended(key);                    // no art of its own: the still is kept as its card art too
     int kept = apply_budget(key) == 0;
     panel_off();
     if (!kept) return -1;
@@ -700,7 +717,7 @@ int suspend_restore(struct prog *p, const char *key, char *err, size_t es)
     p->card_gen = storage_generation();
     p->job_running = 0;
     int r = abi_snapshot_load(p);
-    if (r) return restore_fail(p, err, es, r == -2 ? "GPU memory in use" : "snapshot damaged", -2);
+    if (r) return restore_fail(p, err, es, r == -2 ? "GPU memory in use" : "snapshot damaged", r == -2 ? SUSPEND_E_GPU_IN_USE : -2);
     uint32_t end;
     if (snap_get(&end, 4) || end != SNAP_END || snap_get_end()) return restore_fail(p, err, es, "snapshot damaged", -2);
     cache_sync_code((const void *)(uintptr_t)p->base, p->image_size);

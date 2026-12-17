@@ -357,6 +357,30 @@ static void test_events_keys_slots(void)
     CHECK(gamepad_count() == 0 && gamepad_keys() == 0, "all gone");
 }
 
+// Home is the OS's only: Guide (USB, Bluetooth and virtual pads alike, all
+// committed here) is never a program's event, pressed, released or held.
+static void test_guide_never_an_event(void)
+{
+    int s = gamepad_attach_virtual(PAD_KIND_XBOXONE, -1);
+    CHECK(s >= 0, "virtual pad for the Guide test");
+    uint32_t cur = gamepad_cursor();
+    int16_t ax[PAD_NAXES] = { 0 };
+    gamepad_guide_taken();
+    gamepad_set_state(s, BT(PAD_GUIDE), ax);                 // Guide down
+    gamepad_set_state(s, BT(PAD_GUIDE) | BT(PAD_A), ax);     // A while Guide is held
+    gamepad_set_state(s, BT(PAD_A), ax);                     // Guide up
+    gamepad_set_state(s, 0, ax);
+    struct pad_event e[32];
+    int n = gamepad_events(&cur, e, 32), guide = 0, a = 0;
+    for (int i = 0; i < n; i++) if (e[i].type == PADEV_BUTTON) { if (e[i].code == PAD_GUIDE) guide++; if (e[i].code == PAD_A) a++; }
+    CHECK(guide == 0, "Guide never reaches a program as an event (%d)", guide);
+    CHECK(a == 2, "the other buttons still do (A down + up: %d)", a);
+    CHECK(gamepad_guide_taken() == 1, "the OS counted the Guide press");
+    gamepad_detach(s);
+    n = gamepad_events(&cur, e, 32);
+    for (int i = 0; i < n; i++) CHECK(!(e[i].type == PADEV_BUTTON && e[i].code == PAD_GUIDE), "no Guide up on detach");
+}
+
 int main(void)
 {
     test_generic();
@@ -370,6 +394,7 @@ int main(void)
     test_bluetooth_source();
     test_last_used();
     test_events_keys_slots();
+    test_guide_never_an_event();
     printf(fails ? "gamepad_test: %d FAILED\n" : "gamepad_test: all passed\n", fails);
     return fails != 0;
 }

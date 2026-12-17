@@ -13,7 +13,11 @@ enum {
     SAFESTOP_F_FORCE = 2,   // asked again while a stop is under way: reset now (Ctrl+Alt+Del twice)
     SAFESTOP_F_UNATTENDED = 4,   // nobody asked for it at the console (a system update): it never asks and never
                             // loses a game. Where it would ask, it is put off instead (SS_DO_DEFER)
+    SAFESTOP_F_TIMEOUT = 8, // with UNATTENDED: a PC asked (pinctl reboot, a deploy's tryboot, its fallback). Put off
+                            // at most SAFESTOP_DEFER_MAX_MS, then the game is closed with its quit window (its own
+                            // saves), never forever. A system update's restart never has it
 };
+#define SAFESTOP_DEFER_MAX_MS 60000
 // The game the stop has to deal with.
 enum { SS_GAME_NONE, SS_GAME_FRONT, SS_GAME_HELD };   // HELD: frozen in memory, not yet on the card
 // Why a save did not happen.
@@ -41,6 +45,7 @@ struct safestop {
     int unsaved;            // the stop went ahead without the game's resume point
     int deferred;           // SAFESTOP_* of an unattended stop that was put off, 0 none
     int deferred_fail;      // SS_FAIL_*: why
+    int deferred_flags;     // the put-off request's flags (SAFESTOP_F_TIMEOUT: it doesn't wait forever)
 };
 
 int safestop_request(struct safestop *s, int how, int flags, int game, int can_snapshot);
@@ -50,6 +55,9 @@ int safestop_answer(struct safestop *s, int answer);
 // An unattended stop that was put off is due again once no unsaved game is
 // open (it was closed, or it reached the card since). Returns SAFESTOP_* or 0.
 int safestop_deferred_due(const struct safestop *s, int game);
+// A put-off stop that may time out (SAFESTOP_F_TIMEOUT), waiting_ms since it was put off: the stop to
+// make now with SAFESTOP_F_TOLD (the game is closed with its quit window), 0 = keep waiting.
+int safestop_deferred_timeout(struct safestop *s, unsigned long waiting_ms);
 static inline int safestop_busy(const struct safestop *s) { return s->state != SS_IDLE; }
 
 // ---- the kernel side (safestop_sys.c) ----
@@ -58,6 +66,8 @@ static inline int safestop_busy(const struct safestop *s) { return s->state != S
 // while one is under way resets at once.
 void safestop_request_stop(int how, int flags);
 int  safestop_pending(void);
+struct prog;
+int  safestop_due(const struct prog *p);   // a stop p's next pause point would start now (the mini-dash closes for it)
 // An unattended restart is waiting for a game to be closed: its SS_FAIL_*
 // (0 = none waiting); title = the game's name.
 int  safestop_waiting(char *title, int n);

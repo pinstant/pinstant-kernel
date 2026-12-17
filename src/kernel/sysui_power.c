@@ -22,14 +22,19 @@ void safestop_wait_text(int fail, const char *title, char *out, int n)
 // Quitting deletes the game's resume point (loader_run_prog: suspend_delete
 // when it ends), which the player can see, so it asks.
 static int quit_focus;
+int su_quit_hold_note;                   // opened by holding Home on a game that can't leave (sysui_overlay_open_quit)
 static void quit_enter(void) { quit_focus = 0; }
 static void quit_input(unsigned nav, int ch)
 {
     (void)ch;
     su_list_nav(nav, &quit_focus, 2);
-    if (nav & SU_BACK) { su_pop(); return; }
+    // Opened by holding Home: Cancel / Back go straight back to the game.
+    int whole = su_quit_hold_note;
+    if (nav & SU_BACK) { su_quit_hold_note = 0; if (whole) su_action(SYSUI_ACT_CLOSED); else su_pop(); return; }
     if (nav & SU_OK) {
+        su_quit_hold_note = 0;
         if (quit_focus == 1) su_action(SYSUI_ACT_QUIT);
+        else if (whole) su_action(SYSUI_ACT_CLOSED);
         else su_pop();
     }
 }
@@ -40,7 +45,9 @@ static void quit_draw(struct surf *s, long t)
     snprintf(line, sizeof line, "Quit %s?", su_title()[0] ? su_title() : "this game");
     su_header(s, "QUIT GAME", line);
     int y = su_para(s, &sysui_f_small, SU_MX, SU_TOP, SU_PW - 2 * SU_MX, 26,
-                    su_caps() & SYSUI_CAN_SUSPEND
+                    su_quit_hold_note
+                        ? "It can't wait in the background while it runs. Quit it to go to the dashboard; anything it has not saved itself is lost. Cancel keeps it running."
+                        : su_caps() & SYSUI_CAN_SUSPEND
                         ? "Its resume point is deleted, so it starts from the beginning next time. The game's own saves are kept."
                         : "Anything the game has not saved itself is lost.", SU_MIST) + 28;
     y = su_row(s, y, "Cancel", 0, quit_focus == 0, 0);

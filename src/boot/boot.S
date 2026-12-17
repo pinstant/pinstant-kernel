@@ -95,6 +95,8 @@ _start:
 // its index (0-15) to exc_handler(type, esr, elr, far), which never returns.
 .macro vslot n
     .balign 0x80
+    mov   x6, x30                 // the caller (a bad blr/br: its call site) and
+    mov   x7, sp                  // the faulting sp, for the panic log
     mov   x0, #\n
     mrs   x1, esr_el2
     mrs   x2, elr_el2
@@ -106,7 +108,9 @@ _start:
     ldr   x4, [x5, x4, lsl #3]
     cbz   x4, 1f
     mov   sp, x4
-1:  bl    exc_handler
+1:  mov   x4, x6
+    mov   x5, x7
+    bl    exc_handler
     b     .
 .endm
 

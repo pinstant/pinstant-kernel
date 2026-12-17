@@ -35,6 +35,7 @@
 #include "fb.h"
 #include "sine.h"
 #include "spin.h"
+#include "smp.h"
 #include "v3d_cl_engine.h"
 #include "v3d_tri_shaders.h"
 #include "v3d_phase_stats.h"
@@ -91,6 +92,14 @@ static struct v3d_arena arenas[V3D_POOL_ARENAS] = {
     { pool, POOL_BYTES, 0, 0, 0, V3D_ARENA_MAX_FREE(POOL_BYTES), free0_off, free0_len },
     { (uint8_t *)(uintptr_t)V3D_POOL2_BASE, V3D_POOL2_BYTES, 0, 0, 0, V3D_ARENA_MAX_FREE(V3D_POOL2_BYTES), free1_off, free1_len },
 };
+int v3d_pool_contains(const void *buf, uint32_t size)
+{
+    for (int i=0; i<V3D_POOL_ARENAS; ++i) {
+        uintptr_t off = (uintptr_t)buf - (uintptr_t)arenas[i].base;
+        if (off < arenas[i].bytes && size <= arenas[i].bytes - off) return 1;
+    }
+    return 0;
+}
 static uint32_t pool_peak;                      // most live bytes since boot (diagnostic)
 uint32_t v3d_pool_used(void) { return v3d_pool_total(arenas, V3D_POOL_ARENAS, 1); }
 uint32_t v3d_pool_size(void) { return v3d_pool_total(arenas, V3D_POOL_ARENAS, 0); }
@@ -592,15 +601,15 @@ int v3d_submit_cl_async_bos(const struct v3d_submit_cl *s,uint32_t timeout_ms,ui
     return r;
 }
 int v3d_wait_ticket(uint64_t ticket,uint64_t timeout_us) {
-    uint64_t start=gpu_now_us();
+    uint64_t start=gpu_now_us(),t0=read_cntpct();
     for(;;) {
         uint64_t irq=spin_lock_irqsave(L_GPU);
         int retired=gpu_poll_locked();
         int r=v3d_queue_status(&gpu_queue,ticket);
         spin_unlock_irqrestore(L_GPU,irq);
         gpu_notify(retired);
-        if(r!=1)return r;
-        if(timeout_us!=UINT64_MAX && gpu_now_us()-start>=timeout_us)return 1;
+        if(r!=1){smp_idle_since(t0);return r;}   /* waiting on the GPU is not CPU work (clock governor) */
+        if(timeout_us!=UINT64_MAX && gpu_now_us()-start>=timeout_us){smp_idle_since(t0);return 1;}
         __asm__ volatile("yield");
     }
 }
@@ -618,7 +627,7 @@ int v3d_submit_csd_async(const struct v3d_submit_csd *s,uint32_t timeout_ms,uint
     return v3d_submit_csd_async_bos(s,timeout_ms,ticket,0,0);
 }
 void v3d_wait_idle(void) {
-    uint64_t start=0;
+    uint64_t start=0,t0=read_cntpct();
     for(;;) {
         uint64_t irq=spin_lock_irqsave(L_GPU);
         int retired=gpu_poll_locked();
@@ -627,7 +636,7 @@ void v3d_wait_idle(void) {
         if(idle && start)v3d_js_drain(&job_stats,0,gpu_now_us()-start);
         spin_unlock_irqrestore(L_GPU,irq);
         gpu_notify(retired);
-        if(idle)return;
+        if(idle){smp_idle_since(t0);return;}
         if(!start)start=gpu_now_us();
         __asm__ volatile("yield");
     }

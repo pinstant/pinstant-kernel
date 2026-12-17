@@ -297,14 +297,33 @@ int main(int argc, char **argv)
         CHECK(find_game("com.test.slice", &gi) >= 0 && !st_exists("/pinstant/inbox/slice.tar.zst"));
         CHECK(!st_exists("/pinstant/cache/inst"));
         storage_set_slice_us(0);
+        games_rescan();
+        uint32_t gen_before = games_generation();
+        uint64_t revision = games_apps_revision();
+        CHECK(revision != 0);
+        games_path_changed("1:/pinstant/games/other");
+        games_path_changed("/pinstant/games/com.test.slice.new/.verified");
+        games_path_changed("0:/pinstant/games/com.test.slice.old/manifest.json");
+        games_path_changed("0:/pinstant/gamesaves/config");
+        games_path_changed("/pinstant/saves/com.test.one/file");
+        CHECK(games_refresh() == games_all_count() && games_generation() == gen_before);
+        CHECK(games_apps_revision() == revision);
+        games_path_changed("0:/PINSTANT/Games/com.test.slice/manifest.json");
+        CHECK(games_apps_revision() != revision);
+        CHECK(games_refresh() >= 0 && games_generation() != gen_before);
+        gen_before = games_generation();
+        CHECK(games_refresh() >= 0 && games_generation() == gen_before);
         st_rm_rf("/pinstant/games/com.test.slice");      // (the later checks count two games)
         st_rm_rf("/pinstant/saves/com.test.slice");
-        games_rescan();
+        games_path_changed("/pinstant/games/com.test.slice");
+        CHECK(games_refresh() >= 0 && find_game("com.test.slice", &gi) < 0);
     }
 
     // ---- launch + last_played ----
     st_set_wall_time(1765000000);
+    uint64_t launched_revision = games_apps_revision();
     CHECK(games_launch("com.test.one") == 7 && launched == 1);
+    CHECK(games_apps_revision() == launched_revision);
     CHECK(games_launch("com.nope") == -1);
     {
         size_t n;
@@ -409,6 +428,27 @@ int main(int argc, char **argv)
         settle();
         CHECK(games_count() == 1 && games_needs_engine_count() == 0 && games_all_count() == 2);
         CHECK(games_get(0, &gi) == 0 && !strcmp(gi.id, "com.test.rom") && gi.playable);
+        snprintf(cmd, sizeof cmd, "python3 %s/mkpkg.py %s/en.tar.zst com.test.other 1 --engine", dir, dir); sh(cmd);
+        put_host_file(pk, "/pinstant/inbox/en.tar.zst");
+        CHECK(games_install_inbox_async() == 0);
+        settle();
+        st_mkdir_p("/pinstant/system");
+        const char *prefs = "/pinstant/system/engines.json";
+        const char *choice = "{\"defaults\":{\"testfmt\":\"com.test.engine\"},\"games\":{\"com.test.rom\":\"com.test.other\"}}";
+        CHECK(st_write_atomic(prefs, choice, strlen(choice)) == 0);
+        uint32_t before_choice = games_generation();
+        games_path_changed("0:/pinstant/system/engines.json");
+        CHECK(games_refresh() == 3 && games_generation() != before_choice);
+        before_choice = games_generation();
+        CHECK(games_refresh() == 3 && games_generation() == before_choice);
+        CHECK(games_launch("com.test.rom") == 7 && !strcmp(run_id_seen, "com.test.other"));
+        CHECK(games_engine_users("com.test.other", 0, 0) == 1);
+        CHECK(games_engine_users("com.test.engine", 0, 0) == 0);
+        choice = "{\"defaults\":{\"testfmt\":\"com.test.other\"},\"games\":{\"com.test.rom\":\"com.test.gone\"}}";
+        CHECK(st_write_atomic(prefs, choice, strlen(choice)) == 0);
+        CHECK(games_launch("com.test.rom") == 7 && !strcmp(run_id_seen, "com.test.other"));
+        CHECK(st_write_atomic(prefs, "{}", 2) == 0);
+        CHECK(games_launch("com.test.rom") == 7 && !strcmp(run_id_seen, "com.test.engine"));
         eject();
     }
 
@@ -538,6 +578,31 @@ int main(int argc, char **argv)
             f_write(&f, "\x7f" "ELF", 4, &bw); f_close(&f);
             games_rescan();
             CHECK(find_all("bridged.hand.prog", &gi) < 0);
+            // docs/minidash-tabs.md: a microapp's mini-dash tab; a bad tab id is no tab, not a bad package
+            static const char *const tabs[][2] = {
+                { "org.test.tab.media", "{\"id\":\"org.test.tab.media\",\"type\":\"app\",\"presentation\":\"micro\",\"title\":\"M\",\"version\":1,"
+                                        "\"minidash_tab\":{\"id\":\"media\",\"title\":\"Media\",\"icon\":\"tv\",\"compact\":true},\"hide_from_apps\":true}" },
+                { "org.test.tab.bad",   "{\"id\":\"org.test.tab.bad\",\"type\":\"app\",\"presentation\":\"micro\",\"title\":\"B\",\"version\":1,"
+                                        "\"minidash_tab\":{\"id\":\"Bad Id\",\"title\":\"X\",\"compact\":true},\"hide_from_apps\":true}" },
+                { "org.test.tab.wide",  "{\"id\":\"org.test.tab.wide\",\"type\":\"app\",\"presentation\":\"micro\",\"title\":\"W\",\"version\":1,"
+                                        "\"minidash_tab\":{\"id\":\"media\"},\"hide_from_apps\":true}" },
+            };
+            for (int k = 0; k < 3; k++) {
+                char d[96], f2[128];
+                snprintf(d, sizeof d, "/pinstant/games/%s", tabs[k][0]);
+                st_mkdir_p(d);
+                snprintf(f2, sizeof f2, "%s/manifest.json", d);
+                CHECK(f_open(&f, f2, FA_WRITE | FA_CREATE_ALWAYS) == FR_OK);
+                f_write(&f, tabs[k][1], (UINT)strlen(tabs[k][1]), &bw); f_close(&f);
+                snprintf(f2, sizeof f2, "%s/game.elf", d);
+                CHECK(f_open(&f, f2, FA_WRITE | FA_CREATE_ALWAYS) == FR_OK);
+                f_write(&f, "\x7f" "ELF", 4, &bw); f_close(&f);
+            }
+            games_rescan();
+            CHECK(find_all("org.test.tab.media", &gi) >= 0 && !strcmp(gi.mtab_id, "media") && !strcmp(gi.mtab_title, "Media") &&
+                  !strcmp(gi.mtab_icon, "tv") && gi.mtab_compact && gi.hide_from_apps);
+            CHECK(find_all("org.test.tab.bad", &gi) >= 0 && !gi.mtab_id[0] && !gi.hide_from_apps);
+            CHECK(find_all("org.test.tab.wide", &gi) >= 0 && !gi.mtab_id[0] && !gi.hide_from_apps);   // no compact layout: no tab
         }
         eject();
         insert(img); settle();                                   // the scan at mount (a boot)

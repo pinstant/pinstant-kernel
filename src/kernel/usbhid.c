@@ -25,6 +25,7 @@
 
 #include "usbhid.h"
 #include "inputdev.h"
+#include "usb_name.h"
 #include "xhci_command.h"
 #include <stdio.h>
 #include "io.h"
@@ -482,7 +483,7 @@ static inline volatile u32 *oslot(dev_t *dv)         { return (volatile u32 *)dv
 static void clear_in(dev_t *dv) { zero(dv->in_ctx, ctx_sz * 33); }
 
 // ---- control transfers on EP0 ----
-static int control(dev_t *dv, u8 rt, u8 req, u16 val, u16 idx, u16 len, void *buf)
+static int control_timed(dev_t *dv, u8 rt, u8 req, u16 val, u16 idx, u16 len, void *buf, u32 ms)
 {
     u64 b = dma_addr(buf);
     u32 trt = len == 0 ? 0 : (rt & 0x80) ? 3 : 2;
@@ -495,12 +496,44 @@ static int control(dev_t *dv, u8 rt, u8 req, u16 val, u16 idx, u16 len, void *bu
     ring_push(&dv->ep0, 0, 0, 0, (TRB_STATUS << 10) | sdir | (1u << 5));   // IOC
     xfer_done = 0; xfer_wait_slot = dv->slot;
     doorbell(dv->slot, 1);
-    uint64_t d = deadline_ms(500);
+    uint64_t d = deadline_ms(ms);
     while (!xfer_done) { ev_poll(); if (expired(d)) return -1; }
     return (xfer_cc == 1 || xfer_cc == 13) ? 0 : -(int)xfer_cc - 100;
 }
 
+static int control(dev_t *dv, u8 rt, u8 req, u16 val, u16 idx, u16 len, void *buf)
+{
+    return control_timed(dv, rt, req, val, idx, len, buf, 500);
+}
+
 static u8 *ctl_buf;              // 512-byte DMA buffer for descriptors
+
+// A slow optional read must not own the shared descriptor buffer after
+// timeout. The slot has its own DMA storage until it is disabled.
+static u8 __attribute__((aligned(64), section(".dma"))) string_buf[MAX_DEV][256];
+
+// Some receivers stall an earlier HID request (seen on 046d:c52b).
+// The next SETUP clears the device-side stall on EP0, but the host
+// controller needs a reset and a dequeue pointer past the failed TD.
+static int prepare_strings(dev_t *dv)
+{
+    volatile u32 *ep0 = (volatile u32 *)(dv->out_ctx + ctx_sz);
+    if ((ep0[0] & 7u) != 2) return 0; // xHCI endpoint state 2 = Halted
+    u32 target = (1u << 16) | (dv->slot << 24);
+    if (cmd(0, 0, 0, (TRB_RESET_EP << 10) | target, 200)) return -1;
+    u64 next = dma_addr(&dv->ep0.t[dv->ep0.enq]) | dv->ep0.pcs;
+    return cmd((u32)next, (u32)(next >> 32), 0, (TRB_SET_DEQ << 10) | target, 200);
+}
+
+static const u8 *read_string(void *ctx, u8 index, u16 lang)
+{
+    dev_t *dv = ctx;
+    u8 *buf = string_buf[dv - devs];
+    if (!index && prepare_strings(dv)) return 0;
+    zero(buf, 256);
+    if (control_timed(dv, 0x80, 6, 0x0300 | index, lang, 255, buf, 50)) return 0;
+    return buf;
+}
 
 // ---- device enumeration ----
 static const char *spd_name(u32 s)
@@ -721,6 +754,7 @@ static int enumerate(u32 port, u32 route, u32 depth, u32 speed, u32 tt_slot, u32
     }
     if (control(dv, 0x80, 6, 0x0100, 0, 18, ctl_buf)) return -1;
     u32 dclass = ctl_buf[4];
+    u8 manufacturer = ctl_buf[14], product = ctl_buf[15];
     dv->vid=ctl_buf[8]|(ctl_buf[9]<<8);dv->pid=ctl_buf[10]|(ctl_buf[11]<<8);
     u32 vid = ctl_buf[8] | (ctl_buf[9] << 8), pid = ctl_buf[10] | (ctl_buf[11] << 8);
     {
@@ -778,7 +812,6 @@ static int enumerate(u32 port, u32 route, u32 depth, u32 speed, u32 tt_slot, u32
             if (cls == 3 && dv->pad == had_pad && dv->mouse == had_mouse) setup_keys(dv, ifn, rlen, ein);
         }
     }
-    return 0;
 #else
     if (dclass == 9) return setup_hub(dv);
 
@@ -795,8 +828,23 @@ static int enumerate(u32 port, u32 route, u32 depth, u32 speed, u32 tt_slot, u32
         }
         i += len;
     }
-    return 0;
 #endif
+    // All required setup and interrupt queues are live before asking for
+    // optional strings. Composite devices share one probe, not an identity.
+    uint32_t pad_id = 0;
+#if USE_PADS
+    if (dv->pad) pad_id = inputdev_pad_id(dv->pad_slot);
+#endif
+    if (dv->input_kbd || dv->input_mouse || pad_id) {
+        char label[64];
+        usb_input_label(label, manufacturer, product, read_string, dv);
+        if (label[0]) {
+            if (dv->input_kbd) inputdev_set_name(dv->input_kbd, label);
+            if (dv->input_mouse) inputdev_set_name(dv->input_mouse, label);
+            if (pad_id) inputdev_set_name(pad_id, label);
+        }
+    }
+    return 0;
 }
 
 // ----------------------------------------------------------- keyboards --
@@ -826,6 +874,7 @@ static void remerge(void);
 
 static uint32_t kbd_reports;                   // a count only (never what was typed)
 static int last_dev, last_kind;                // input_last_device()
+extern void inputhint_note(int device, int pad_kind, int swapped) __attribute__((weak));   // HNT1 (inputhint.c)
 // xHCI events can be consumed by a core-0 disk transfer. UI/reboot hotkeys
 // are handed back to the foreground, never executed under L_USB/L_FS.
 static volatile uint32_t hotkey_actions;
@@ -845,7 +894,7 @@ static void hotkey(unsigned action)
 }
 static void hotkeys_foreground(void)
 {
-    if (!spin_live || smp_core_id()!=1 || spin_held_by_me(L_NET) ||
+    if (!spin_live || !smp_on_fg_core() || spin_held_by_me(L_NET) ||
         spin_held_by_me(L_FS) || spin_held_by_me(L_USB)) return;
     uint32_t actions=__atomic_exchange_n(&hotkey_actions,0,__ATOMIC_ACQ_REL);
     if (actions&1) dbg_toggle();
@@ -877,7 +926,8 @@ void input_note_pad(int pad_kind) {
 
 // Virtual devices (vinput.c, agent F hook): a key / pad press there counts too.
 void input_note_used(int dev, int pad_kind) {
-    USB_GUARD; last_dev = dev ? 1 : 0; if (dev) last_kind = pad_kind; }
+    USB_GUARD; last_dev = dev ? 1 : 0; if (dev) last_kind = pad_kind;
+    if (inputhint_note) inputhint_note(dev ? 2 : 0, pad_kind, 0); }   // PIN_HINT_DEV_PAD / _KEYBOARD
 
 static uint32_t home_taps;                     // clean GUI-key taps not yet taken (usbhid_home_taps)
 static void handle_kbd_report(dev_t *dv, const u8 *r)
@@ -923,7 +973,7 @@ static void handle_kbd_report(dev_t *dv, const u8 *r)
         if (!r[i]) continue;
         int was = 0;
         for (int j = 2; j < 8; j++) if (old[j] == r[i]) was = 1;
-        if (!was) { last_dev = 0; note_phys(); break; }
+        if (!was) { last_dev = 0; note_phys(); if (inputhint_note) inputhint_note(0 /* PIN_HINT_DEV_KEYBOARD */, 0, 0); break; }
     }
 
     remerge();
@@ -1672,9 +1722,11 @@ static int usbhid_poll_locked(unsigned char *report)
     if (extra) merged_fresh = 1;
     return 1;
 }
+extern void osk_ov_kbd(unsigned char report[8]) __attribute__((weak));   // osk_ov.c: the OS keyboard types
 int usbhid_poll(unsigned char *report)
 {
     int result=usbhid_poll_locked(report);
+    if (result && osk_ov_kbd) osk_ov_kbd(report);  // while it is up, keys go to it (and stay out of here)
     hotkeys_foreground();
     return result;
 }

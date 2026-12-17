@@ -18,6 +18,7 @@ struct rconn {int state,os_deploy,after,jlen; char jbody[100];};
 static struct rconn conns[RC_MAX];
 static uint32_t tm,pending,lost,gen=1;
 static int mounted=1,prefer,result,want_tryboot=1,migrating;
+static int reboot_no_save; /* {"save":false}: a_reboot skips the save-first stop */
 static int migration_busy(void){return migrating;}
 static uint32_t now_ms(void){return tm;}
 static int sysdrive_write_pending(void){return pending;}
@@ -28,6 +29,12 @@ static void sysdrive_prefer_writes(int on){prefer=on;}
 static void dbg_log(const char*s){(void)s;}
 static void reply(struct rconn*c,int code,const char*t,const char*b){(void)t;(void)b;c->state=C_SEND;result=code;}
 static void reply_err(struct rconn*c,int code,const char*s){reply(c,code,"",s);}
+#define PIN_XFER_UPLOAD 1u
+#define PIN_XFER_DONE 1u
+#define PIN_XFER_FAILED 2u
+static int xfer_state=-1; /* the transfer card's last report (xfer.c) */
+static int xfer_report(const char*o,uint32_t id,uint32_t k,uint32_t st,uint32_t f,uint64_t d,uint64_t t,const char*ti,const char*de)
+{(void)o;(void)id;(void)k;(void)f;(void)d;(void)t;(void)ti;(void)de;xfer_state=(int)st;return 0;}
 typedef int json_tok_t;
 static int json_parse(const char*s,int n,json_tok_t*t,int cap){(void)s;(void)n;(void)t;(void)cap;return 1;}
 static int json_obj_get(const char*s,json_tok_t*t,int n,int z,const char*k){(void)s;(void)t;(void)n;(void)z;(void)k;return 0;}
@@ -49,9 +56,10 @@ int main(void){
  begin();os_flush_step();assert(!result&&os_upload_busy());
  h_reboot(&conns[1]);assert(result==409);result=0;
  for(int i=0;i<40;i++){tm+=10000;pending--;os_flush_step();assert(!result&&os_flush.active);}
- pending=0;os_flush_step();assert(result==200&&!os_upload_busy()&&!prefer&&!os_boot_unsafe);
+ os_flush.xid=7;pending=0;os_flush_step();assert(result==200&&!os_upload_busy()&&!prefer&&!os_boot_unsafe);
+ assert(xfer_state==PIN_XFER_DONE&&!os_flush.xid); /* the transfer card says it is saved */
  result=0;conns[1].jlen=1;h_reboot(&conns[1]);assert(result==200&&conns[1].after==A_TRYBOOT);
- begin();tm=15000;os_flush_step();assert(result==503&&os_boot_unsafe&&!prefer);
+ begin();os_flush.xid=8;tm=15000;os_flush_step();assert(result==503&&os_boot_unsafe&&!prefer&&xfer_state==PIN_XFER_FAILED);
  result=0;conns[1].jlen=1;h_reboot(&conns[1]);assert(result==409); /* failed upload cannot tryboot */
  begin();for(int i=0;i<60;i++){tm+=10000;pending--;os_flush_step();}
  assert(result==503); /* progress cannot extend overall 10 minute cap */

@@ -31,6 +31,8 @@ static struct prog *P(void) { return caller; }
 static int bgsched_is_bg(struct prog *p) { (void)p; return background; }
 static int loader_front(const char **id) { (void)id; return front; }
 static int loader_overlay_active(void) { return overlay; }
+static int live;
+static int live_overlay_input_owned(struct prog *p){return p==caller && live && overlay;}
 int inputdev_player(unsigned player,struct input_player_state *out) {
  assert(player==7); memset(out,0,sizeof *out); out->size=sizeof *out;
  out->devices=3;out->mouse_x=-123;calls++;return 0;
@@ -44,7 +46,9 @@ int main(void) {
  caller=&p; background=1; assert(a_input_player(7,&out)==PIN_E_ACCES);
  background=0;front=1;assert(a_input_player(7,&out)==PIN_E_ACCES);
  front=2;overlay=1;assert(a_input_player(7,&out)==PIN_E_ACCES);
- overlay=0;p.state=2;assert(a_input_player(7,&out)==PIN_E_ACCES);
+ live=1;out.devices=3;out.mouse_x=77;
+ assert(!a_input_player(7,&out)&&out.size==sizeof out&&!out.devices&&!out.mouse_x&&!polls&&!calls);
+ live=0;overlay=0;p.state=2;assert(a_input_player(7,&out)==PIN_E_ACCES);
  p.state=PROG_RUNNING;assert(a_input_player(8,&out)==PIN_E_INVAL);
  assert(a_input_player(0,0)==PIN_E_INVAL);
  p.size--;assert(a_input_player(7,&out)==PIN_E_INVAL);p.size++;

@@ -65,6 +65,8 @@ static unsigned int prop2(unsigned int tag, unsigned int a, unsigned int b, int 
 }
 unsigned int mbox_get_clock(unsigned int id)     { return prop2(0x00030002, id, 0, 6); }
 unsigned int mbox_get_max_clock(unsigned int id) { return prop2(0x00030004, id, 0, 6); }
+unsigned int mbox_get_min_clock(unsigned int id) { return prop2(0x00030007, id, 0, 6); }
+unsigned int mbox_get_clock_measured(unsigned int id) { return prop2(0x00030047, id, 0, 6); }   // what it runs at (after firmware throttling)
 unsigned int mbox_get_temp(void)                 { return prop2(0x00030006, 0, 0, 6); }
 unsigned int mbox_get_throttled(void)            { return prop2(0x00030046, 0, 0, 5); }
 unsigned int mbox_set_clock(unsigned int id, unsigned int hz)

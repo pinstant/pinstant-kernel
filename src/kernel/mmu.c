@@ -94,6 +94,8 @@ __asm__(
     "    eret\n"
     "9:  ldp  x2, x3, [sp, #16]\n"
     "    ldp  x0, x1, [sp], #32\n"
+    "    mov  x6, x30\n"                    // the caller (a bad blr: its call site) and the
+    "    mov  x7, sp\n"                     // faulting sp, for the panic log
     "    mov  x0, #\\n\n"
     "    mrs  x1, esr_el2\n"
     "    mrs  x2, elr_el2\n"
@@ -105,7 +107,9 @@ __asm__(
     "    ldr  x4, [x5, x4, lsl #3]\n"
     "    cbz  x4, 8f\n"
     "    mov  sp, x4\n"
-    "8:  bl   exc_handler\n"
+    "8:  mov  x4, x6\n"
+    "    mov  x5, x7\n"
+    "    bl   exc_handler\n"
     "    b    .\n"
     ".ltorg\n"
     ".endm\n"
@@ -162,9 +166,11 @@ static void dcache_invalidate_levels(u64 max_level)
     __asm__ volatile("dsb sy; isb");
 }
 
+unsigned long mmu_arm_ram_end;
 void mmu_init(void)
 {
-    u64 ram_end = arm_mem_end() & ~0x1FFFFFUL;           // whole 2 MB blocks only
+    mmu_arm_ram_end = arm_mem_end();
+    u64 ram_end = mmu_arm_ram_end & ~0x1FFFFFUL;         // whole 2 MB blocks only
     u64 dma_lo = (u64)__dma_start, dma_hi = (u64)__dma_end;
     u64 gpu_lo = (u64)__gpumem_start, gpu_hi = (u64)__gpumem_end;
 

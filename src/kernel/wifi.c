@@ -17,6 +17,7 @@
 #include "wifi_crypto.h"
 #include "wifi_sdio.h"
 #include "wifi_chip.h"
+#include "wifi_pick.h"
 #include "kernel.h"
 #include "dbg.h"
 #include "storage_int.h"     // FatFs
@@ -114,7 +115,10 @@ struct bcdc_dcmd {              // 16-byte control header
 
 #define WLC_GET_VERSION 1
 #define WLC_UP          2
+#define WLC_DOWN        3
+#define WLC_GET_RATE    12
 #define WLC_SET_INFRA   20
+#define WLC_GET_CHANNEL 29
 #define WLC_SET_AUTH    22
 #define WLC_SET_SSID    26
 #define WLC_DISASSOC    52
@@ -142,6 +146,35 @@ static void on_control(uint8_t *p, size_t n)
 #define MAXBSS 32
 static struct wifi_bss bss[MAXBSS];
 static int nbss, scan_busy;
+// Every BSS of the last scan (all bands, several per SSID) and when it ended:
+// a join picks the band from these while they are fresh (wifi_pick.c).
+#define MAXCAND 48
+#define CAND_FRESH_S 60
+static struct wifi_cand cands[MAXCAND];
+static int ncand;
+static uint64_t cand_at;
+static int cands_fresh(void) { return cand_at && read_cntpct() - cand_at < (uint64_t)read_cntfrq() * CAND_FRESH_S; }
+// BSSIDs a targeted join just failed on: left out of the pick for a while.
+#define NSKIP 4
+static struct { uint8_t mac[6]; uint64_t until; } skips[NSKIP];
+// The join in progress was pinned to one BSS (5 GHz): its BSSID, and the key
+// to redo it unpinned (the old behaviour) if it fails. Wiped once it ends.
+static int join_pinned, retry_plain, no_pin_once;
+static uint8_t pin_bssid[6];
+static char retry_pass[72];
+// Connected on 2.4 GHz: a scan now and then (idle link only) to move to 5 GHz.
+#define MOVE_EVERY_S 300
+#define MOVE_BACKOFF_S 1800
+static uint64_t move_at;
+static int move_scan;
+static uint32_t move_frames;
+static uint64_t move_t0;
+static void move_check(void);
+static void pm_check(void);
+static int pm_cur = -1;                          // the WLC_SET_PM in force (-1: set it again)
+static uint64_t pm_at;
+static void chan_cb(int err, const uint8_t *r, size_t n);
+static uint32_t io_type = 2;                     // WLC_GET_VERSION
 static uint64_t scan_deadline, join_deadline;
 static uint16_t scan_sync;
 static int join_sec, link_up, ssid_ok, pm_pending, wpa_link_pending;
@@ -153,18 +186,22 @@ static void tm_mark(int k);
 static void tm_end(void);
 static void link_info_cb(int err, const uint8_t *r, size_t n);
 static void stats_cb(int err, const uint8_t *r, size_t n);
+static void rate_cb(int err, const uint8_t *r, size_t n);
 static uint64_t stats_at, up_at;                 // next "link rx/tx" log line (0 = off); link up time
 static int autojoin_done, user_off;
 // Rejoin a remembered network (boot, or after the AP dropped us): one try
 // after 0/1, 2, 5, 10, 30 s, then every 60 s, until it connects or the user
 // joins / leaves something else. wifi_store_join() holds the key.
-static struct { int on, n, internal; char ssid[33]; uint64_t at; } rj;
+// Each try scans first (unless the last scan is fresh) so the join can pick
+// the band (scanned: this try's scan is done or could not start).
+static struct { int on, n, internal, scanned; char ssid[33]; uint64_t at; } rj;
 static const uint8_t rj_wait_s[] = { 1, 2, 5, 10, 30 };
 static uint8_t ap_mac[6];
 static void (*eapol_rx)(const uint8_t *frame, size_t len);   // W4 supplicant
 
 // Weak glue to the lwIP netif (src/net/wifi_netif.c).
 __attribute__((weak)) void wifi_netif_attach(void) { }
+const char *nettime_timezone_now(void) __attribute__((weak));   // src/net/nettime.c
 __attribute__((weak)) void wifi_netif_link(int up) { (void)up; }
 __attribute__((weak)) void wifi_netif_input(const uint8_t *f, size_t n) { (void)f; (void)n; }
 
@@ -226,6 +263,12 @@ static void add_bss(const uint8_t *b, size_t n)
     uint32_t iel = le32(b + 120);
     if (ieo + iel <= len) x.sec = (uint8_t)bss_security(capab, b + ieo, iel);
     else x.sec = (capab & 0x10) ? WIFI_SEC_WPA2 : WIFI_SEC_OPEN;
+    {   // every BSS, for picking the band at join time (wifi_pick.c)
+        struct wifi_cand c;
+        memcpy(c.ssid, x.ssid, sizeof c.ssid); memcpy(c.bssid, x.bssid, 6);
+        c.rssi = x.rssi; c.channel = x.channel; c.sec = x.sec;
+        ncand = wifi_cand_add(cands, ncand, MAXCAND, &c);
+    }
     for (int i = 0; i < nbss; i++)                           // one row per SSID: keep the strongest
         if (!strcmp(bss[i].ssid, x.ssid)) { if (x.rssi > bss[i].rssi) bss[i] = x; return; }
     if (nbss < MAXBSS) bss[nbss++] = x;
@@ -234,11 +277,14 @@ static void add_bss(const uint8_t *b, size_t n)
 static void scan_done(void)
 {
     scan_busy = 0;
+    cand_at = read_cntpct();
     for (int i = 1; i < nbss; i++)                           // strongest first
         for (int j = i; j > 0 && bss[j].rssi > bss[j - 1].rssi; j--) {
             struct wifi_bss t = bss[j]; bss[j] = bss[j - 1]; bss[j - 1] = t;
         }
-    char b[32]; snprintf(b, sizeof b, "%d networks", nbss);
+    int n5 = 0;
+    for (int i = 0; i < ncand; i++) n5 += wifi_ch_is_5g(cands[i].channel);
+    char b[64]; snprintf(b, sizeof b, "%d networks, %d BSSes, %d on 5 GHz", nbss, ncand, n5);
     wlog("scan done: ", b);
     // One line per result, in list order (what the mini-dash shows): lets
     // the remote log confirm a network's security without a screen grab.
@@ -263,9 +309,30 @@ static void scan_done(void)
 #define E_ESCAN_RESULT  69
 #define E_STATUS_PARTIAL 8
 
+// A join pinned to a 5 GHz BSS failed (rx or S_UP context: flags only):
+// leave that BSS out of the pick for 10 minutes, and redo the join by SSID
+// alone, as before (S_UP, retry_plain) unless the key was wrong.
+static void pin_failed(void)
+{
+    if (!join_pinned) return;
+    join_pinned = 0;
+    int k = 0;
+    for (int i = 1; i < NSKIP; i++) if (skips[i].until < skips[k].until) k = i;
+    memcpy(skips[k].mac, pin_bssid, 6);
+    skips[k].until = read_cntpct() + (uint64_t)read_cntfrq() * 600;
+    if (w.s.auth_failed) wc_wipe(retry_pass, sizeof retry_pass);
+    else retry_plain = 1;
+}
+static void pin_done(void)
+{
+    join_pinned = 0;
+    retry_plain = 0;
+    wc_wipe(retry_pass, sizeof retry_pass);
+}
+
 static void rejoin_arm(const char *ssid, uint32_t delay_ms)
 {
-    rj.on = 1; rj.n = 0;
+    rj.on = 1; rj.n = 0; rj.scanned = 0;
     snprintf(rj.ssid, sizeof rj.ssid, "%s", ssid);
     rj.at = read_cntpct() + (uint64_t)read_cntfrq() * delay_ms / 1000;
 }
@@ -274,7 +341,7 @@ static void lost_link(const char *why)
 {
     if (w.state != WIFI_CONNECTED && w.state != WIFI_CONNECTING) return;
     int was_up = w.state == WIFI_CONNECTED;
-    if (w.state == WIFI_CONNECTING) w.s.join_failed = 1;
+    if (w.state == WIFI_CONNECTING) { w.s.join_failed = 1; pin_failed(); }
     w.state = WIFI_READY;
     link_up = 0;
     wpa_link_pending = 0;
@@ -318,6 +385,7 @@ static void on_event(uint8_t *p, size_t n)
             if (w.state == WIFI_CONNECTING && join_sec != WIFI_SEC_OPEN) wpa_link_pending = 1;   // 4-way next
             if (w.state == WIFI_CONNECTING && join_sec == WIFI_SEC_OPEN) {
                 w.state = WIFI_CONNECTED;
+                pin_done();
                 w.s.join_ms = (uint32_t)((read_cntpct() - (join_deadline - (uint64_t)read_cntfrq() * 15)) * 1000 / read_cntfrq());
                 pm_pending = 1;
                 wifi_netif_link(1);
@@ -720,6 +788,11 @@ static int clm_load(void)
     return e;
 }
 
+// The country when wifi.json has none and the timezone says nothing:
+// worldwide. A build may set its own (EXTRA_CFLAGS='-DWIFI_DEFAULT_CC="GB"').
+#ifndef WIFI_DEFAULT_CC
+#define WIFI_DEFAULT_CC "XX"
+#endif
 static char country_cc[3] = "XX";   // wifi_set_country
 static int set_country(const char *cc)
 {
@@ -728,6 +801,49 @@ static int set_country(const char *cc)
     strncpy(c.abbrev, cc, 3); strncpy(c.ccode, cc, 3);
     c.rev = -1;
     return wifi_iovar_set("country", &c, sizeof c);
+}
+
+// 802.11n (nmode), 802.11ac (vhtmode), WMM (wme) and A-MPDU must be on, or
+// the firmware associates without HT and the link runs at legacy rates (the
+// UDR7 sent to the Pi at 1 Mb/s). The firmware defaults are on (-1 = auto);
+// put back any that read 0, and log them all once.
+static void modes_check(void)
+{
+    static const char *const nm[] = { "nmode", "vhtmode", "wme", "ampdu" };
+    char b[140];
+    int k = snprintf(b, sizeof b, "modes:"), down = 0;
+    for (unsigned i = 0; i < sizeof nm / sizeof nm[0]; i++) {
+        int32_t v = 0;
+        int e = wifi_iovar_get(nm[i], &v, 4);
+        if (!e && v == 0) {
+            // The firmware takes these only while down (BCME_NOTDOWN): an
+            // explicit WLC_DOWN first, then read back what stuck.
+            if (!down) { uint32_t z = 0; wifi_ioctl_set(WLC_DOWN, &z, 4); down = 1; }
+            int s = wifi_iovar_set_int(nm[i], 1);
+            int32_t r = -9;
+            wifi_iovar_get(nm[i], &r, 4);
+            k += snprintf(b + k, sizeof b - (size_t)k, " %s 0->%d (set %d)", nm[i], (int)r, s);
+        } else if (e) k += snprintf(b + k, sizeof b - (size_t)k, " %s ?(%d)", nm[i], e);
+        else k += snprintf(b + k, sizeof b - (size_t)k, " %s %d", nm[i], (int)v);
+        if (k >= (int)sizeof b) break;
+    }
+    wlog(b, 0);
+    {   // more of what decides HT, for the log (-99: the firmware has no such iovar)
+        static const char *const pn[] = { "txchain", "rxchain", "mimo_bw_cap", "ldpc_cap", "stbc_rx", "chanspec" };
+        for (unsigned i = 0; i < sizeof pn / sizeof pn[0]; i++) {   // one short line each (the log cuts long ones)
+            int32_t v = -99;
+            if (wifi_iovar_get(pn[i], &v, 4)) v = -99;
+            snprintf(b, sizeof b, "ht input %s %d (0x%x)", pn[i], (int)v, (unsigned)v);
+            wlog(b, 0);
+        }
+    }
+    struct { char abbrev[4]; int32_t rev; char ccode[4]; } c;   // what the firmware really uses
+    memset(&c, 0, sizeof c);
+    if (wifi_iovar_get("country", &c, sizeof c) == 0) {
+        char cb[48];
+        snprintf(cb, sizeof cb, "%.3s/%d (asked %s)", c.ccode, (int)c.rev, country_cc);
+        wlog("country ", cb);
+    }
 }
 
 // --------------------------------------------------------- the steps ---
@@ -910,6 +1026,7 @@ static void step(void)
         uint32_t v = 0;
         int e = wifi_ioctl_get(WLC_GET_VERSION, &v, 4);
         if (e) { char b[16]; snprintf(b, sizeof b, "%d", e); fail(WIFI_ERROR, "no ioctl reply", b); return; }
+        io_type = v;                             // 1: 802.11n chanspecs, 2: 802.11ac
         wifi_iovar_set_int("bus:txglom", 0);
         wifi_iovar_set_int("bus:rxglom", 0);
         char ver[128] = { 0 };
@@ -931,7 +1048,27 @@ static void step(void)
 
     case S_INIT2: {
         clm_load();
-        set_country(country_cc);
+        {   // The country before the radio comes up (the firmware decides
+            // 11n/11ac and the channels from it): the one saved in wifi.json,
+            // else from the timezone (time.json), else XX (worldwide).
+            char cc[3];
+            char why[64];
+            if (wifi_store_get_country(cc) == 0) snprintf(why, sizeof why, "wifi.json");
+            else {
+                const char *tz = nettime_timezone_now ? nettime_timezone_now() : "";
+                memcpy(cc, wifi_cc_from_tz(tz), 3);
+                snprintf(why, sizeof why, "timezone %s", tz && tz[0] ? tz : "unset");
+                if (!strcmp(cc, "XX") && strcmp(WIFI_DEFAULT_CC, "XX")) {   // a build's own default
+                    memcpy(cc, WIFI_DEFAULT_CC, 3);
+                    snprintf(why, sizeof why, "the build default (timezone %s)", tz && tz[0] ? tz : "unset");
+                }
+            }
+            country_cc[0] = cc[0]; country_cc[1] = cc[1];
+            int e = set_country(country_cc);
+            char b[96];
+            snprintf(b, sizeof b, "country %s from %s%s", country_cc, why, e ? " (refused)" : "");
+            wlog(b, 0);
+        }
         // Host-side WPA2 can't follow a roam the firmware does on its own
         // (docs/wifi-design.md: the host chooses the AP); a lost AP is
         // rejoined from wifi.c instead. brcmfmac pairs roam_off with a
@@ -955,6 +1092,7 @@ static void step(void)
             if (e) { char b[16]; snprintf(b, sizeof b, "%d", e); wlog("event_msgs failed ", b); }
         }
         wifi_iovar_set_int("allmulti", 1);       // mDNS (224.0.0.251) without a filter list
+        modes_check();                           // 11n / 11ac / WMM on (settable only while down)
         { uint32_t one = 1; if (wifi_ioctl_set(WLC_UP, &one, 4)) wlog("WLC_UP failed", 0); }
         wifi_netif_attach();
         w.s.up_ms = ms_since(w.t0);
@@ -1007,11 +1145,17 @@ static void step(void)
         if (w.state == WIFI_CONNECTING) wifi_wpa_poll();
         else if (w.state == WIFI_CONNECTED && join_sec != WIFI_SEC_OPEN) wifi_wpa_poll();   // group rekeys
         tm_mark(TM_WPA);
-        if (pm_pending) {                        // design 4: stay associated in power save (PM2)
+        if (pm_pending) {                        // link up: power save per pm_check (below)
             pm_pending = 0;
-            uint32_t pm = 2;
-            op_ioctl_set(WLC_SET_PM, &pm, 4, OPF_LOGFAIL, 0);
+            pm_cur = -1;
+            op_push(WLC_GET_CHANNEL, 0, 0, 12, 0, 0, chan_cb);   // the band we really joined
             stats_at = read_cntpct() + (uint64_t)read_cntfrq() * 10;
+            {   // a failed move's back-off stands
+                uint64_t m = read_cntpct() + (uint64_t)read_cntfrq() * MOVE_EVERY_S;
+                if (move_at < m) move_at = m;
+            }
+            move_t0 = read_cntpct(); move_frames = w.s.rx_frames + w.s.tx_frames;
+            move_scan = 0;
             if (rj.on) {
                 char b[40]; snprintf(b, sizeof b, " (try %d)", rj.n);
                 wlog("rejoined", b);
@@ -1030,7 +1174,25 @@ static void step(void)
             autojoin_done = 1;
             if (w.state == WIFI_READY) wifi_store_autojoin();
         }
-        if (rj.on && w.state == WIFI_READY && !scan_busy && !op_n && read_cntpct() >= rj.at) {
+        if (retry_plain && w.state == WIFI_READY && !scan_busy) {
+            // a join pinned to 5 GHz failed: the same join by SSID alone (the old way)
+            retry_plain = 0;
+            no_pin_once = 1;
+            char ssid[33];
+            memcpy(ssid, w.s.ssid, sizeof ssid);
+            int keep = rj.internal;
+            rj.internal = 1;                     // a rejoin in progress keeps going
+            int e = wifi_join(ssid, retry_pass);
+            rj.internal = keep;
+            wc_wipe(retry_pass, sizeof retry_pass);
+            wlog(e ? "5 GHz join failed, and the join by SSID was refused" : "5 GHz join failed: joining by SSID (any band)", 0);
+        }
+        if (rj.on && w.state == WIFI_READY && !scan_busy && !op_n && read_cntpct() >= rj.at && !rj.scanned &&
+            !cands_fresh()) {
+            rj.scanned = 1;                      // scan first, so the join can pick the band
+            wifi_scan_start();                   // (if it can't start, the join goes by SSID)
+        } else if (rj.on && w.state == WIFI_READY && !scan_busy && !op_n && read_cntpct() >= rj.at) {
+            rj.scanned = 0;
             int n = rj.n < (int)sizeof rj_wait_s ? rj_wait_s[rj.n] : 60;
             rj.n++;
             rj.at = read_cntpct() + (uint64_t)read_cntfrq() * (uint64_t)n;   // the next try, if this one fails
@@ -1046,9 +1208,12 @@ static void step(void)
             // every 10 s for the first 2 minutes, then once a minute: traffic
             // on the Wi-Fi link itself, and the signal (a queued get: stats_cb)
             uint32_t up = (uint32_t)((read_cntpct() - up_at) / read_cntfrq());
+            op_push(WLC_GET_RATE, 0, 0, 4, 0, 0, rate_cb);
             op_push(WLC_GET_RSSI, 0, 0, 4, 0, 0, stats_cb);
             stats_at = read_cntpct() + (uint64_t)read_cntfrq() * (up < 120 ? 10 : 60);
         }
+        move_check();
+        pm_check();
         tm_mark(TM_STATS);
         tm_end();
         return;
@@ -1060,19 +1225,63 @@ static void step(void)
 }
 
 // ---- S_UP helpers: queued-op callbacks, frame timing ----------------------
+// The elements of an association request / response, by name (public data):
+// whether HT / VHT / WMM went out and came back decides the link rate (a
+// non-HT link runs at legacy rates, and the AP may fall to 1 Mbps).
+static void ie_summary(const char *what, const uint8_t *ie, size_t n)
+{
+    char b[140];
+    int k = snprintf(b, sizeof b, "%s (%u bytes):", what, (unsigned)n);
+    int ht = 0, vht = 0, wmm = 0;
+    for (size_t i = 0; i + 2 <= n && k < (int)sizeof b - 12; ) {
+        uint8_t id = ie[i], l = ie[i + 1];
+        if (i + 2 + l > n) break;
+        const uint8_t *d = ie + i + 2;
+        if (id == 45) ht = 1;
+        if (id == 191) vht = 1;
+        if (id == 221 && l >= 4 && d[0] == 0x00 && d[1] == 0x50 && d[2] == 0xF2 && d[3] == 2) wmm = 1;
+        if (id == 1 || id == 50) {                       // rates (500 kb/s units, bit 7 = basic)
+            k += snprintf(b + k, sizeof b - (size_t)k, " %u[", id);
+            for (int j = 0; j < l && k < (int)sizeof b - 8; j++)
+                k += snprintf(b + k, sizeof b - (size_t)k, j ? ",%u" : "%u", (unsigned)(d[j] & 0x7F) / 2);
+            k += snprintf(b + k, sizeof b - (size_t)k, "]");
+        } else if (id == 221 && l >= 4) k += snprintf(b + k, sizeof b - (size_t)k, " v%02x%02x%02x-%u", d[0], d[1], d[2], d[3]);
+        else k += snprintf(b + k, sizeof b - (size_t)k, " %u", id);
+        i += 2 + (size_t)l;
+    }
+    wlog(b, 0);
+    char s[48];
+    snprintf(s, sizeof s, "%s: HT %s, VHT %s, WMM %s", what, ht ? "yes" : "NO", vht ? "yes" : "no", wmm ? "yes" : "NO");
+    wlog(s, 0);
+}
+static uint32_t link_resp_len;
+static void link_resp_cb(int err, const uint8_t *r, size_t n)
+{
+    (void)n;
+    if (!err && link_resp_len) ie_summary("assoc resp", r, link_resp_len);
+}
 static void link_ies_cb(int err, const uint8_t *r, size_t n)
 {
     (void)n;
     size_t len = err ? 0 : link_req_len;
+    if (len) ie_summary("assoc req", r, len);
     wifi_wpa_link(ap_mac, len ? r : 0, len);
+    if (link_resp_len) op_iovar("assoc_resp_ies", 0, 0, 512, 0, 0, link_resp_cb);
 }
 static void link_info_cb(int err, const uint8_t *r, size_t n)
 {
     uint32_t il[2] = { 0, 0 };                   // brcmf_cfg80211_assoc_ielen_le: req_len, resp_len
     if (!err && n >= 8) memcpy(il, r, sizeof il);
     link_req_len = il[0] <= 512 ? il[0] : 0;
+    link_resp_len = il[1] <= 512 ? il[1] : 0;
     if (link_req_len) op_iovar("assoc_req_ies", 0, 0, 512, 0, OPF_JOIN, link_ies_cb);
     else wifi_wpa_link(ap_mac, 0, 0);
+}
+static uint32_t link_rate;                       // WLC_GET_RATE: our tx rate, 500 kb/s units
+static void rate_cb(int err, const uint8_t *r, size_t n)
+{
+    link_rate = 0;
+    if (!err && n >= 4) memcpy(&link_rate, r, 4);
 }
 static void stats_cb(int err, const uint8_t *r, size_t n)
 {
@@ -1080,10 +1289,85 @@ static void stats_cb(int err, const uint8_t *r, size_t n)
     if (!err && n >= 4) memcpy(&rssi, r, 4);
     if (rssi < 0 && rssi > -128) w.s.rssi = (int16_t)rssi;
     uint32_t up = (uint32_t)((read_cntpct() - up_at) / read_cntfrq());
-    char b[72];
-    snprintf(b, sizeof b, "rx %u tx %u frames, rssi %d, up %u s", (unsigned)w.s.rx_frames, (unsigned)w.s.tx_frames,
-             w.s.rssi, (unsigned)up);
+    char b[96];
+    snprintf(b, sizeof b, "rx %u tx %u frames, rssi %d, ch %u, rate %u.%u Mb/s, up %u s", (unsigned)w.s.rx_frames,
+             (unsigned)w.s.tx_frames, w.s.rssi, w.s.channel, (unsigned)link_rate / 2, (unsigned)(link_rate & 1) * 5,
+             (unsigned)up);
     wlog("link ", b);
+}
+// WLC_GET_CHANNEL (channel_info_le: hw_channel, target_channel, scan_channel)
+static void chan_cb(int err, const uint8_t *r, size_t n)
+{
+    if (err || n < 4) return;
+    uint32_t ch = le32(r);
+    if (!ch || ch > 200) return;
+    w.s.channel = (uint8_t)ch;
+    char b[64];
+    snprintf(b, sizeof b, "on %s GHz ch%u, rssi %d", wifi_ch_is_5g(ch) ? "5" : "2.4", (unsigned)ch, w.s.rssi);
+    wlog(b, 0);
+}
+
+// Power save (design 4, decision 11.4): a game in front keeps the radio
+// associated in PM2 (fast power save, the firmware sleeps between beacons).
+// Anywhere else (dashboard, apps, a paused game under the mini-dash) PM is
+// off: PM2 put 100-700 ms on a ping that found the radio asleep, which the
+// remote tools and the store feel. Checked twice a second.
+static void pm_check(void)
+{
+    if (w.state != WIFI_CONNECTED) { pm_cur = -1; return; }
+    uint64_t now = read_cntpct();
+    if (pm_cur >= 0 && now < pm_at) return;
+    pm_at = now + read_cntfrq() / 2;
+    int game = cur && cur->app_type == PIN_APP_GAME && !loader_overlay_active();
+    int want = game ? 2 : 0;
+    if (want == pm_cur) return;
+    uint32_t pm = (uint32_t)want;
+    if (op_ioctl_set(WLC_SET_PM, &pm, 4, OPF_LOGFAIL, 0)) return;   // queue full: next time
+    pm_cur = want;
+    wlog(want ? "power save PM2 (game in front)" : "power save off", 0);
+}
+
+// Connected on 2.4 GHz: every MOVE_EVERY_S, if the link is idle (under 20
+// frames/s, no game in front), scan; if a 5 GHz BSS of the network is at
+// least WIFI_PICK_MOVE_MIN, rejoin (the join pins it). A failed move falls
+// back to the SSID join and waits MOVE_BACKOFF_S before the next try.
+static void move_check(void)
+{
+    if (w.state != WIFI_CONNECTED || !w.s.channel || wifi_ch_is_5g(w.s.channel) || rj.on) { move_scan = 0; return; }
+    uint64_t now = read_cntpct();
+    if (move_scan) {
+        if (scan_busy) return;
+        move_scan = 0;
+        if (!cands_fresh() || !wifi_store_known(w.s.ssid)) return;
+        uint8_t sk[NSKIP][6];
+        int ns = 0;
+        for (int i = 0; i < NSKIP; i++) if (skips[i].until > now) memcpy(sk[ns++], skips[i].mac, 6);
+        char why[64];
+        int i = wifi_pick_move(cands, ncand, w.s.ssid, join_sec == WIFI_SEC_OPEN, w.s.channel,
+                               (const uint8_t (*)[6])sk, ns, why, sizeof why);
+        wlog(i >= 0 ? "moving to 5 GHz: " : "staying on 2.4 GHz: ", why);
+        if (i < 0) return;
+        move_at = now + (uint64_t)read_cntfrq() * MOVE_BACKOFF_S;
+        char ssid[33];
+        memcpy(ssid, w.s.ssid, sizeof ssid);
+        rejoin_arm(ssid, 10000);                 // if both joins fail, the rejoin takes over
+        rj.internal = 1;
+        int e = wifi_store_join(ssid);
+        rj.internal = 0;
+        if (e) wlog("move: join refused", 0);
+        return;
+    }
+    if (!move_at || now < move_at || scan_busy || op_n) return;
+    uint32_t secs = (uint32_t)((now - move_t0) / read_cntfrq());
+    uint32_t frames = w.s.rx_frames + w.s.tx_frames - move_frames;
+    int game = cur && cur->app_type == PIN_APP_GAME && !loader_overlay_active();
+    move_t0 = now; move_frames = w.s.rx_frames + w.s.tx_frames;
+    if (game || !secs || frames > 20 * secs) {  // busy: look again in a minute
+        move_at = now + (uint64_t)read_cntfrq() * 60;
+        return;
+    }
+    move_at = now + (uint64_t)read_cntfrq() * MOVE_EVERY_S;
+    if (wifi_scan_start() == 0) move_scan = 1;
 }
 
 // Frame timing of the S_UP step: the longest of each part per 20 s, logged
@@ -1178,6 +1462,7 @@ void wifi_wpa_connected(void)
     }
     if (w.state != WIFI_CONNECTING) return;
     w.state = WIFI_CONNECTED;
+    pin_done();
     w.s.join_ms = (uint32_t)((read_cntpct() - (join_deadline - (uint64_t)read_cntfrq() * 15)) * 1000 / read_cntfrq());
     pm_pending = 1;
     wifi_netif_link(1);
@@ -1200,6 +1485,7 @@ static void join_refused(const char *what)
 {
     ops_drop_join();
     if (w.state != WIFI_CONNECTING) return;
+    pin_failed();
     w.state = WIFI_READY;
     w.s.join_failed = 1;
     wifi_wpa_reset();
@@ -1232,6 +1518,7 @@ int wifi_scan_start(void)
     int32_t m1 = -1;
     for (int i = 0; i < 4; i++) memcpy(q + 8 + 44 + 4 * i, &m1, 4);   // nprobes, times: defaults
     nbss = 0;
+    ncand = 0; cand_at = 0;
     scan_busy = 1;
     scan_deadline = deadline_ms(10000);
     int e = wifi_iovar_set("escan", q, sizeof q);
@@ -1288,11 +1575,47 @@ int wifi_join(const char *ssid, const char *pass)
     join_deadline = deadline_ms(15000);
     for (int i = 0; i < nbss; i++)
         if (!strcmp(bss[i].ssid, ssid)) { w.s.rssi = bss[i].rssi; w.s.channel = bss[i].channel; }
-    uint8_t s[36];
+    // Which band (wifi_pick.c), from a fresh scan: a 5 GHz pick pins the
+    // join to that BSS and channel (brcmf_join_params: the SSID, then
+    // brcmf_assoc_params_le: bssid, pad, chanspec_num, chanspec_list[1]).
+    // Anything else joins by SSID alone, as before, and the firmware picks.
+    int pin = -1;
+    pin_done();
+    if (!no_pin_once && cands_fresh()) {
+        uint8_t sk[NSKIP][6];
+        int ns = 0;
+        for (int i = 0; i < NSKIP; i++) if (skips[i].until > read_cntpct()) memcpy(sk[ns++], skips[i].mac, 6);
+        char why[64];
+        int i = wifi_pick_bss(cands, ncand, ssid, sec == WIFI_SEC_OPEN, (const uint8_t (*)[6])sk, ns, why, sizeof why);
+        if (i >= 0) {
+            const struct wifi_cand *c = &cands[i];
+            int five = wifi_ch_is_5g(c->channel);
+            char b[140];
+            snprintf(b, sizeof b, "pick %s GHz ch%u ..%02x:%02x %d dBm: %s%s", five ? "5" : "2.4", c->channel,
+                     c->bssid[4], c->bssid[5], c->rssi, why, five ? " (pinned)" : " (by SSID)");
+            wlog(b, 0);
+            if (five) pin = i;
+        } else wlog("pick: ", why);
+    }
+    no_pin_once = 0;
+    uint8_t s[52];
     memset(s, 0, sizeof s);
     uint32_t l32 = (uint32_t)sl; memcpy(s, &l32, 4);
     memcpy(s + 4, ssid, sl);
-    if (op_ioctl_set(WLC_SET_SSID, s, sizeof s, OPF_JOIN | OPF_CRIT | OPF_LOGFAIL, 0)) {
+    size_t slen = 36;
+    if (pin >= 0) {
+        const struct wifi_cand *c = &cands[pin];
+        memcpy(s + 36, c->bssid, 6);
+        uint32_t one = 1; memcpy(s + 44, &one, 4);
+        uint16_t cs = wifi_chanspec20(c->channel, io_type); memcpy(s + 48, &cs, 2);
+        slen = sizeof s;
+        w.s.rssi = c->rssi; w.s.channel = c->channel;
+        join_pinned = 1;
+        memcpy(pin_bssid, c->bssid, 6);
+        snprintf(retry_pass, sizeof retry_pass, "%s", pass ? pass : "");
+    }
+    if (op_ioctl_set(WLC_SET_SSID, s, slen, OPF_JOIN | OPF_CRIT | OPF_LOGFAIL, 0)) {
+        pin_done();
         ops_drop_join(); w.state = WIFI_READY; w.s.join_failed = 1; return -1;
     }
     wlog("joining ", w.s.ssid);
@@ -1305,6 +1628,8 @@ void wifi_leave(void)
     if (w.st != S_UP) return;
     if (!rj.internal) rj.on = 0;
     ops_drop_join();
+    pin_done();
+    move_scan = 0;
     if (w.state == WIFI_CONNECTED || w.state == WIFI_CONNECTING) {
         op_ioctl_set(WLC_DISASSOC, 0, 0, 0, 0);
         w.state = WIFI_READY;
@@ -1334,6 +1659,8 @@ void wifi_set_enabled(int on)
     if (!on && !user_off) {
         if (w.st == S_UP) wifi_leave();
         rj.on = 0;
+        pin_done();
+        move_scan = 0; move_at = 0; cand_at = 0; ncand = 0;
         if (w.fw_open) { f_close(&w.fw); w.fw_open = 0; }
         scan_busy = 0; nbss = 0;
         link_up = pm_pending = wpa_link_pending = 0;
@@ -1368,7 +1695,25 @@ int  wifi_set_country(const char *cc)
 {
     NET_GUARD;
     if (!cc || !cc[0] || !cc[1] || cc[2]) return -1;
+    if (cc[0] == country_cc[0] && cc[1] == country_cc[1]) return 0;   // already in force (autojoin's re-apply)
     country_cc[0] = cc[0]; country_cc[1] = cc[1];
-    return w.state >= WIFI_READY ? set_country(country_cc) : 0;
+    if (w.st != S_UP) return 0;                  // the bring-up applies it before WLC_UP
+    // The firmware settles 11n/11ac and the channels from the country only
+    // while down (XX left nmode 0: legacy rates): leave, down, country,
+    // modes, up, and rejoin a remembered network.
+    char ssid[33] = "";
+    int was = w.state == WIFI_CONNECTED || w.state == WIFI_CONNECTING;
+    if (was) memcpy(ssid, w.s.ssid, sizeof ssid);
+    rj.internal = 1; wifi_leave(); rj.internal = 0;
+    rj.on = 0;
+    uint32_t z = 0, one = 1;
+    wifi_ioctl_set(WLC_DOWN, &z, 4);
+    int e = set_country(country_cc);
+    modes_check();
+    if (wifi_ioctl_set(WLC_UP, &one, 4)) wlog("WLC_UP failed", 0);
+    wlog("country changed, radio restarted: ", country_cc);
+    cand_at = 0;                                 // channels may differ: scan again
+    if (was && ssid[0] && wifi_store_known(ssid)) rejoin_arm(ssid, 500);
+    return e;
 }
 

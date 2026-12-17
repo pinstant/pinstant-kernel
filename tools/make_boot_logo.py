@@ -67,7 +67,7 @@ def main():
     for nm, sz in (('logo_word_72', 72), ('logo_word_34', 34)):
         m = text_mask('pinstant', True, weight, sz, track / 1000.0)
         c_array(L, nm, 'unsigned char', list(m.tobytes()), m.width, m.height, 24)
-    m = text_mask('INSTANT PLAY. PURE PERFORMANCE.', False, 700, 18, 0.2)      # .ps-eyebrow
+    m = text_mask('YOUR GAMES. NOW.', False, 700, 18, 0.2)      # .ps-eyebrow
     c_array(L, 'logo_tagline', 'unsigned char', list(m.tobytes()), m.width, m.height, 24)
     L += ['', '#endif', '']
     open(OUT, 'w', newline='\n').write('\n'.join(L))

@@ -24,6 +24,9 @@ void mmu_enable_secondary(void);
 // SMPEN as each core found it: 0 not up yet, 1 set by the firmware, 2 was
 // clear and set here (the armstub should have: worth a log line on core 0).
 int  mmu_core_smpen(int core);
+// The ARM-side RAM end below 1 GB as the firmware reported it at mmu_init
+// (gpu_mem decides it): the background program pool stops here (bgsched.c).
+extern unsigned long mmu_arm_ram_end;
 // Fatal-exception stack top per core (0 = keep the core's sp); see mmu.c.
 extern unsigned long exc_sp[4];
 

@@ -136,6 +136,7 @@ static int is_store(const char *path)
  if(credential_leaf(leaf,legacy))return 1;
  FILINFO fi;return f_stat(path,&fi)==FR_OK && credential_leaf(fi.fname,legacy);
 }
+int store_backup_is_store(const char *path) { return is_store(path); }
 int store_backup_before_store_mutation(const char *from,const char *to)
 {
  if(!is_store(from) && !is_store(to))return 0;

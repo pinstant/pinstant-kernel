@@ -2,6 +2,7 @@
 #include "subsystem_guard.h"
 #else
 #define FS_GUARD ((void)0)
+#define FS_TRY_GUARD(ok) int ok = 1
 #endif
 // sysdrive.c - system drive (USB key, PINSTANTSYS) as FatFs drive "1:".
 // See sysdrive.h and PLATFORM_PLAN.md 3a. Always built (FatFs + the
@@ -47,10 +48,11 @@ static struct {
     FATFS fs;
 } sd = { .unit = -1 };
 
-int sysdrive_mounted(void) {
-    FS_GUARD; return sd.mounted; }
-uint32_t sysdrive_generation(void) {
-    FS_GUARD; return sd.gen; }
+// sd-stall: single words that change only under L_FS, read every frame by
+// the pump (sysboot_frame): no lock, so a present never waits behind card
+// work another core does with it held.
+int sysdrive_mounted(void) { return __atomic_load_n(&sd.mounted, __ATOMIC_ACQUIRE); }
+uint32_t sysdrive_generation(void) { return __atomic_load_n(&sd.gen, __ATOMIC_ACQUIRE); }
 
 // ---------------------------------------------------------------- diskio ---
 int sysdrive_disk_status(void)
@@ -495,8 +497,11 @@ int sysdrive_flush(uint32_t stall_ms)
     return wq_count == 0;
 }
 
-int sysdrive_write_pending(void) {
-    FS_GUARD; return sd.on_sd && storage_write_pending ? storage_write_pending() : (int)wq_count; }
+int sysdrive_write_pending(void)          // (lock-free, as sysdrive_mounted)
+{
+    if (__atomic_load_n(&sd.on_sd, __ATOMIC_ACQUIRE) && storage_write_pending) return storage_write_pending();
+    return (int)__atomic_load_n(&wq_count, __ATOMIC_ACQUIRE);
+}
 uint32_t sysdrive_write_lost(void) {
     FS_GUARD; return wq_lost; }
 static int wq_in_flight_now(void) { return wq_fly != 0; }
@@ -741,7 +746,11 @@ void sysdrive_kernel_init(void)
 
 void sysdrive_kernel_frame(void)
 {
-    FS_GUARD;
+    // sd-stall: the frame pump runs this inside every present; with L_FS held
+    // by another core (an install's card work on core 0: up to ~0.3 s for one
+    // unit) this frame's drain/poll waits for the next frame instead.
+    FS_TRY_GUARD(fs_ok);
+    if (!fs_ok) return;
     // Drain the write queue: up to ~1 ms per frame of starting commands
     // that finish at once; a slow one is only polled.
     if (wq_count) {

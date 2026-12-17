@@ -25,10 +25,26 @@ int main(void)
     CHECK(c.timeout_min == 15 && !strcmp(c.choice, "org.pinstant.saver.clock"), "15 + clock");
     c = parse("{\"timeout_min\": -3, \"choice\": 7}");
     CHECK(c.timeout_min == 5 && !c.choice[0], "bad values keep defaults");
+    c = parse("{\"rotation\":[\"a\",\"b\",\"b\",false,\"\"],\"audio_rotation\":[\"b\"]}");
+    CHECK(c.rotation[0].configured && c.rotation[0].count == 2 && !strcmp(c.rotation[0].id[1], "b") &&
+          c.rotation[1].count == 1 && !strcmp(c.rotation[1].id[0], "b"), "ordered and independently deduplicated");
     c = parse("not json");
     CHECK(c.timeout_min == 5 && !c.choice[0], "garbage keeps defaults");
     c = parse("[1,2]");
     CHECK(c.timeout_min == 5, "array keeps defaults");
+    // "When music plays" (music viz): off unless set
+    c = parse(0);
+    CHECK(!c.music_on && !c.music_choice[0], "music saver off without a file");
+    c = parse("{\"timeout_min\": 5}");
+    CHECK(!c.music_on, "music saver off by default");
+    c = parse("{\"music_choice\": \"off\"}");
+    CHECK(!c.music_on && !c.music_choice[0], "music off");
+    c = parse("{\"music_choice\": \"random\"}");
+    CHECK(c.music_on && !c.music_choice[0], "music random");
+    c = parse("{\"choice\": \"org.a\", \"music_choice\": \"org.pinstant.shader.led-spectrum\"}");
+    CHECK(c.music_on && !strcmp(c.music_choice, "org.pinstant.shader.led-spectrum") && !strcmp(c.choice, "org.a"), "music id");
+    c = parse("{\"music_choice\": 3}");
+    CHECK(!c.music_on, "bad music value keeps it off");
 
     CHECK(scrsave_is_activity(PIN_EV_KEY_DOWN, 0), "key down");
     CHECK(scrsave_is_activity(PIN_EV_KEY_UP, 0), "key up resets idle");

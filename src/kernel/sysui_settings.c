@@ -96,6 +96,7 @@ static const struct su_setting settings[] = {
     { "Muffle tone", "150 Hz|200 Hz|300 Hz|400 Hz|600 Hz|1 kHz", muffle_hz_get, muffle_hz_set, 0 },
     { "Muffle level", "-3 dB|-6 dB|-9 dB|-12 dB|-18 dB", muffle_db_get, muffle_db_set, 0 },
     { "Muffle fade", "100 ms|200 ms|300 ms|500 ms|1 s", muffle_ms_get, muffle_ms_set, 0 },
+    { "Game layout", "Behind panel|Beside panel", os_settings_game_beside, os_settings_set_game_beside, 0 },
 };
 
 int su_settings_count(void) { return (int)(sizeof settings / sizeof settings[0]); }

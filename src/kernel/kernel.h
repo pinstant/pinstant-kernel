@@ -3,6 +3,9 @@
 
 #include <stdint.h>
 
+// Compiled with kernel.c on every build, including incremental builds.
+extern const char pi_kernel_build[];
+
 // Generic timer (ARMv8). The firmware leaves the counter running.
 static inline uint64_t read_cntpct(void) {
     uint64_t v;

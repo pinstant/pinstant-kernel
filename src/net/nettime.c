@@ -136,6 +136,9 @@ static void store_url(char *out, size_t n) { snprintf(out, n, "%s", "https://pin
 #endif
 
 const char *nettime_timezone(void) { return tz; }
+// The same, reading time.json first if the poll has not yet (the Wi-Fi
+// bring-up, core 0 like the poll, picks its default country from it).
+const char *nettime_timezone_now(void) { if (!cfg_loaded) cfg_load(); return tz; }
 int nettime_source(void) { return source; }
 int64_t nettime_last_sync(void) { return last_sync; }
 

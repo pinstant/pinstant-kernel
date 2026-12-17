@@ -59,13 +59,33 @@ nothing is written.
 `get_abi(PIN_ENGINE_SETTINGS_ABI = 'PES1', size)`:
 
 - `get(id, buf, len)`: the value as text, length or `PIN_E_NOENT`;
-  `PIN_E_ACCES` unless the caller is an engine in the game slot.
-- `generation()`: bumps on every change.
+  `PIN_E_ACCES` unless the caller is the program in the game slot (an engine,
+  or a game with `dynamic_resolution`, below) or an engine running a
+  screensaver (read-only: its values as they were when it started; it cannot
+  open the mini-dash).
+- `generation()`: bumps on every change (0 for a screensaver).
 
 An older OS does not serve the table (`abi: program asked for ABI ... not
 served` in the log); the SDK helpers then return the manifest's defaults.
 An older OS ignores the `settings` manifest key (games.c reads named keys
 only).
+
+## Dynamic resolution
+
+`"dynamic_resolution": true` or `{"default": bool, "min": 25..100 by 5}` in a
+manifest adds two standard settings after the declared ones: `dynres`
+("Dynamic resolution", toggle, default off) and `dynres_min` ("Lowest
+resolution (%)", range 25..100 step 5, default 50). Together with the
+declared ones at most 8; declaring `dynres` / `dynres_min` as well, or a bad
+value, makes the whole list invalid (as for any rule). `false` adds nothing.
+
+A **game** with its own program (not an engine) may not declare `settings`,
+but this key gives it the two standard ones: `engset_parse_manifest_ex(...,
+ENGSET_GAME)` reads only the key, `engset_load_ex` loads them from the game's
+folder, the values file is `<game id>.json`, and the mini-dash shows the
+same Engine settings row and page. The SDK side (`pin_dynres.h`) and the
+rules are in the SDK's docs/dynamic-resolution.md; the scale the program
+reports (PDR1, `pin_dynres_abi.h`) shows in the performance overlay.
 
 ## Live changes
 

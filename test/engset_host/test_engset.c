@@ -27,10 +27,42 @@ static int bad(const char *settings, const char *why)
     return r != 0 && !s.n;
 }
 
+static void dynres(void)
+{
+    struct engset s;
+    char err[96];
+    const char *eng = "{\"settings\":[{\"id\":\"a\",\"label\":\"A\",\"type\":\"toggle\"}],\"dynamic_resolution\":{\"default\":true,\"min\":60}}";
+    CHECK(engset_parse_manifest(eng, strlen(eng), &s, err, sizeof err) == 0 && s.n == 3, "dynamic_resolution adds two settings after the engine's");
+    CHECK(!strcmp(s.d[1].id, "dynres") && s.d[1].type == ENGSET_TOGGLE && !strcmp(s.val[1], "true"), "dynres: a toggle, its default");
+    CHECK(!strcmp(s.d[2].id, "dynres_min") && s.d[2].type == ENGSET_RANGE && s.d[2].min == 25 && s.d[2].max == 100 &&
+          s.d[2].step == 5 && !strcmp(s.val[2], "60"), "dynres_min: 25..100 by 5, its default");
+    const char *game = "{\"settings\":[{\"id\":\"a\",\"label\":\"A\",\"type\":\"toggle\"}],\"dynamic_resolution\":true}";
+    CHECK(engset_parse_manifest_ex(game, strlen(game), &s, err, sizeof err, ENGSET_GAME) == 0 && s.n == 2 &&
+          !strcmp(s.d[0].id, "dynres") && !strcmp(s.val[0], "false") && !strcmp(s.val[1], "50"), "a game: only the standard ones, defaults off / 50");
+    const char *none = "{\"dynamic_resolution\":false}";
+    CHECK(engset_parse_manifest(none, strlen(none), &s, err, sizeof err) == 0 && s.n == 0, "false: nothing added");
+    const char *bad1 = "{\"dynamic_resolution\":{\"min\":33}}", *bad2 = "{\"dynamic_resolution\":\"on\"}";
+    const char *bad3 = "{\"settings\":[{\"id\":\"dynres\",\"label\":\"D\",\"type\":\"toggle\"}],\"dynamic_resolution\":true}";
+    CHECK(engset_parse_manifest(bad1, strlen(bad1), &s, err, sizeof err) != 0 && s.n == 0, "min off a step: refused");
+    CHECK(engset_parse_manifest(bad2, strlen(bad2), &s, err, sizeof err) != 0, "a string: refused");
+    CHECK(engset_parse_manifest(bad3, strlen(bad3), &s, err, sizeof err) != 0, "dynres declared twice: refused");
+    char seven[1024];
+    int k = snprintf(seven, sizeof seven, "{\"dynamic_resolution\":true,\"settings\":[");
+    for (int i = 0; i < 7; i++) k += snprintf(seven + k, sizeof seven - k, "%s{\"id\":\"s%d\",\"label\":\"S\",\"type\":\"toggle\"}", i ? "," : "", i);
+    snprintf(seven + k, sizeof seven - k, "]}");
+    CHECK(engset_parse_manifest(seven, strlen(seven), &s, err, sizeof err) != 0, "7 + 2 settings: refused");
+    CHECK(engset_load_text("org.x.e2", eng, "{\"values\":{\"dynres\":false,\"dynres_min\":75}}") == 3, "loads with values");
+    char v[24];
+    CHECK(engset_get("org.x.e2", "dynres", v, sizeof v) == 5 && !strcmp(v, "false"), "stored dynres");
+    CHECK(engset_get("org.x.e2", "dynres_min", v, sizeof v) == 2 && !strcmp(v, "75"), "stored dynres_min");
+    engset_unload();
+}
+
 int main(void)
 {
     struct engset s;
     char err[96];
+    dynres();
     CHECK(engset_parse_manifest(GOOD, strlen(GOOD), &s, err, sizeof err) == 0 && s.n == 3, "a good manifest parses");
     CHECK(!strcmp(s.val[0], "fit") && !strcmp(s.val[1], "true") && !strcmp(s.val[2], "80"), "values start at the defaults");
     CHECK(engset_parse_manifest("{\"id\":\"a\"}", 10, &s, err, sizeof err) == 0 && s.n == 0, "no settings: fine, none");

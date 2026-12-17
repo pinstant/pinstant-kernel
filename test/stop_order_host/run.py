@@ -16,9 +16,6 @@ def body(text, head):
 kernel = src('src/kernel/kernel.c')
 prepare = body(kernel, 'void pi_stop_prepare(void)')
 reboot = body(kernel, 'void pi_reboot(void)')
-assert 'while (1) __asm__ volatile("wfi");' in reboot
-reboot = reboot.replace('while (1) __asm__ volatile("wfi");', 'longjmp(reset_done, 1);')
-
 harness = r'''
 #include <assert.h>
 #include <setjmp.h>
@@ -38,7 +35,9 @@ static int promotion_steps, late_writer;
 void sysboot_before_reboot(void) { mark('P'); for (int i = 0; i < promotion_steps; i++) assert(fs_write() == 0); }
 void sysdrive_freeze(void) { mark('Z'); registered = 0; }
 int sysdrive_flush(uint32_t stall_ms) { assert(stall_ms == 15000); mark('F'); on_key += queued; queued = 0; return 1; }
-static void pi_watchdog_arm(unsigned ticks) { if (ticks == 10) { mark('R'); lost_at_reset = queued; } else mark('w'); }
+static void (*perfboot_before_restart)(void);
+static void watchdog_arm_raw(unsigned ticks) { assert(ticks == (2u << 16)); mark('w'); }
+static void pi_watchdog_emergency(void) { mark('R'); lost_at_reset = queued; longjmp(reset_done, 1); }
 static void dbg_log(const char *s) { (void)s; if (late_writer) fs_write(); }      // another core writing a log line now
 static void klog_mark(uint32_t f, uint64_t t) { (void)f; (void)t; }
 static void console_flush(int ms) { (void)ms; if (late_writer) fs_write(); }       // up to a second: plenty of time for a writer
@@ -92,9 +91,10 @@ def order(text, *parts):
         i = text.find(p, at + 1)
         assert i > at, f'missing or out of order: {p!r}'
         at = i
-# the only reset is in pi_reboot, after pi_stop_prepare
-assert kernel.count('pi_watchdog_arm(10)') == 1 and 'pi_watchdog_arm(10)' in reboot
-order(reboot, 'pi_stop_prepare();', 'pi_watchdog_arm(10)')
+# Ordinary restarts commit the terminal reset after the drive and console drain.
+order(reboot, 'pi_stop_prepare();', 'watchdog_arm_raw(2 << 16)', 'klog_mark(KLOG_F_REBOOT',
+      'console_flush(1000)', 'pi_watchdog_emergency();')
+assert 'pi_watchdog_arm(' not in reboot
 order(prepare, 'sysboot_before_reboot()', 'sysdrive_freeze()', 'sysdrive_flush(15000)')
 # the freeze is FatFs's unmount of the system volume, and nothing else
 drive = src('src/kernel/sysdrive.c')
@@ -122,5 +122,6 @@ order(hk, 'safestop_request_stop(1', '2 /* SAFESTOP_F_FORCE */', 'else pi_reboot
 sb = src('src/kernel/sysboot.c'); tb = body(sb, 'int sysboot_tryboot(void)')
 order(tb, 'st_write_atomic(TRY_MARKER', 'mb_reboot_flags(1, 1)', 'safestop_request_stop(SAFESTOP_RESTART')
 assert 'f_mount(' not in tb and 'pi_reboot' not in tb and 'SAFESTOP_F_UNATTENDED' in tb
-assert 'safestop_request_stop(SAFESTOP_RESTART, SAFESTOP_F_UNATTENDED)' in body(sb, 'void sysboot_frame(void)')
+order(body(sb, 'void sysboot_frame(void)'), 'act == TRY_REVERT', 'mb_reboot_flags(1, 0)',
+      'safestop_request_stop(SAFESTOP_RESTART, SAFESTOP_F_UNATTENDED | SAFESTOP_F_TIMEOUT)')
 print('stop routes: safe stop, unattended update, Ctrl+Alt+Del (once and twice), halt then start again all end in pi_stop_prepare')

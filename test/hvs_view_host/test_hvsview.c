@@ -232,6 +232,12 @@ static void whole_morph(void)
 
 int main(void)
 {
+    struct hvs_view_rect fit;
+    assert(hvsview_beside(1920,1080,640,&fit));
+    assert(fit.x==0 && fit.y==180 && fit.w==1280 && fit.h==720);
+    assert(!hvsview_beside(640,480,640,&fit));
+    assert(!hvsview_beside(320,240,640,&fit));
+    assert(!hvsview_beside(1920,1080,0,&fit));
     scalers();
     full_screen_is_unity();
     card_is_tpz();

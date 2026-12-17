@@ -4,8 +4,16 @@ Home -> Devices lists connected controller, keyboard and mouse functions from
 USB, Classic Bluetooth HID and virtual input. A opens the device actions;
 Left/Right assigns Players 1 through 8 without changing its identity. Keyboard and mouse
 can share one player, and multiple sources assigned to one player are merged.
-The list scrolls, keeps player labels visible with long names, and separates
-physical Bluetooth, USB and virtual source labels. Virtual labels identify the
+The person icon carries the assigned player number at its bottom right.
+Long names shorten to leave the icon visible. Open a device to see its ID,
+vendor and product IDs when available, and automatic or manual assignment.
+
+USB devices supply manufacturer and product names at connection time. The
+registry keeps identity and settings independent of those names. If a device
+supplies no usable name, its type and numeric IDs remain visible. A single
+receiver can expose several functions with the same name. The second line
+identifies each function, its connection state and its source. Saved Bluetooth
+names remain visible while the device is offline. Virtual labels identify the
 remote tools or owning application. Wired devices can disable/re-enable their
 input function without detaching a composite device's other functions. Virtual
 disconnect destroys that virtual input; its owner can create another.

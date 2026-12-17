@@ -2,8 +2,12 @@
 //
 // The subsystem locks, in the order they must be taken:
 //
-//   L_NET -> L_FS -> L_USB -> L_AUD -> L_GRES -> L_GPU -> L_MBOX -> L_HEAP -> L_LOG
+//   L_FG -> L_NET -> L_FS -> L_USB -> L_AUD -> L_GRES -> L_GPU -> L_MBOX -> L_HEAP -> L_LOG
 //
+// L_FG: the foreground kernel (fg.h, docs/smp-foreground.md): everything a
+// program's system call touches that has no lock of its own. Taken only
+// through fg_enter (it is re-entrant per core there), always first, never
+// by core 0's chores.
 // L_NET: lwIP, GENET, nsock/netabi and the Wi-Fi/BT drivers (one lock: the
 // Wi-Fi netif feeds lwIP and lwIP sends through it). NET comes first because
 // network handlers write files (pinctl put/deploy, the HTTP client's
@@ -36,7 +40,7 @@
 #define SPIN_H
 #include <stdint.h>
 
-enum spin_rank { SPIN_NET, SPIN_FS, SPIN_USB, SPIN_AUD, SPIN_GRES, SPIN_GPU, SPIN_MBOX, SPIN_HEAP, SPIN_LOG, SPIN_N };
+enum spin_rank { SPIN_FG, SPIN_NET, SPIN_FS, SPIN_USB, SPIN_AUD, SPIN_GRES, SPIN_GPU, SPIN_MBOX, SPIN_HEAP, SPIN_LOG, SPIN_N };
 
 struct spin {
     volatile uint32_t v;            // 0 free, else owner core + 1
@@ -46,10 +50,13 @@ struct spin {
     uint32_t max_us;                // longest hold
     uint32_t slow;                  // holds over SPIN_SLOW_US
     uint32_t taken;                 // times taken
-    uint32_t _pad[5];
+    volatile uint32_t fg_waiting;   // the foreground core is spinning for it (spin_fg_wants)
+    volatile uint64_t fg_t;         // when the foreground core last had to wait for it (ticks)
+    uint32_t _pad[2];
 } __attribute__((aligned(64)));     // one cache line each
 
 extern struct spin spin_locks[SPIN_N];
+#define L_FG   (&spin_locks[SPIN_FG])
 #define L_FS   (&spin_locks[SPIN_FS])
 #define L_USB  (&spin_locks[SPIN_USB])
 #define L_NET  (&spin_locks[SPIN_NET])
@@ -66,6 +73,10 @@ extern struct spin spin_locks[SPIN_N];
 extern volatile uint32_t spin_live;            // set once by spin_go_live()
 extern uint32_t spin_violations;               // order / recursion / foreign unlock (SPIN_CHECK)
 
+// The foreground core is waiting for l right now (a background holder can
+// end its work early), and how long ago (us) it last had to wait for it.
+static inline int spin_fg_waiting(const struct spin *l) { return l->fg_waiting != 0; }
+uint64_t spin_fg_idle_us(const struct spin *l);
 void spin_go_live(void);                       // core 0, at the hand-over, before core 1 runs kernel code
 void spin_lock(struct spin *l);
 int  spin_trylock(struct spin *l);             // 1 = taken
@@ -95,6 +106,13 @@ static inline uint32_t smp_core_id(void)
     return (uint32_t)(m & 3);
 }
 #endif
+
+// The core the foreground thread of control runs on. 1 since the stage 2
+// hand-over; with the dashboard on core 3 (docs/smp-foreground.md) the
+// thread hops between 1 (a game) and 3 (the system side), and this follows.
+// "Am I the foreground?" is asked with this, never with a literal 1.
+extern volatile uint32_t spin_fg_core;
+static inline int smp_on_fg_core(void) { return smp_core_id() == spin_fg_core; }
 
 // Debug: a module owned by one core asserts it at its entry points.
 #ifdef SPIN_CHECK

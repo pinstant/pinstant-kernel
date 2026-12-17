@@ -14,8 +14,9 @@
 # Toolchain: Zig (ships clang/lld/objcopy) at $ZIG or ~/tools/zig/zig, else a
 # system LLVM (clang + ld.lld + llvm-objcopy on PATH, e.g. Windows LLVM).
 # src/doom is work in progress and not part of the kernel yet.
-# QUAKE=0 ./build.sh leaves the Quake port out; PGL_SOFT=1 uses the
-# software rasteriser instead of the V3D back-end.
+# The built-in Quake port is retired (OS 7.2): the packaged
+# com.idsoftware.quake is the only Quake. pgl (src/pgl) stays for the
+# embedded dashboard fallback.
 
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -69,8 +70,25 @@ default_define() {
 default_define USE_SMP "${USE_SMP:-2}"
 default_define SMP_CHORES "${SMP_CHORES:-71}"
 default_define USE_BT "${USE_BT:-1}"
+# Test hooks for console checks (system/perf.simcrash, docs/performance.md):
+# developer builds only, never in a release. PERF_TEST_HOOKS=1 ./build.sh (on with DEV=1).
+default_define PERF_TEST_HOOKS "${PERF_TEST_HOOKS:-${DEV:-0}}"
 [ "${SPIN_CHECK:-1}" = 1 ] && default_define SPIN_CHECK 1
 CFLAGS="$CFLAGS$CONFIG_FLAGS ${EXTRA_CFLAGS:-}"
+# The commit this kernel is built from: semver build metadata of a developer
+# build's name ("7.1.1-dev.20261212+948f949"; ".dirty" with uncommitted src).
+GIT_HASH=$(git rev-parse --short=7 HEAD 2>/dev/null || true)
+[ -n "$GIT_HASH" ] && ! git diff --quiet HEAD -- src VERSION 2>/dev/null && GIT_HASH="$GIT_HASH.dirty"
+[ -n "$GIT_HASH" ] && CFLAGS="$CFLAGS -DPIN_GIT_HASH=\"$GIT_HASH\""
+# The OS version this tree builds (VERSION: "<integer> <semver>"; the
+# environment can override both for a one-off: OS_VERSION=12 OS_VERSION_NAME=7.2.0).
+read -r VER_INT VER_NAME < <(grep -v '^#' VERSION | grep -v '^[[:space:]]*$' | head -1)
+VER_INT="${OS_VERSION:-$VER_INT}"; VER_NAME="${OS_VERSION_NAME:-$VER_NAME}"
+case "$VER_INT" in ''|*[!0-9]*) echo "VERSION: bad package integer '$VER_INT'" >&2; exit 1 ;; esac
+[[ "$VER_NAME" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || { echo "VERSION: bad semver '$VER_NAME'" >&2; exit 1; }
+[ "$VER_INT" -ge 7 ] || { echo "VERSION: package integer $VER_INT is older than OS 7" >&2; exit 1; }
+CFLAGS="$CFLAGS -DPIN_OS_BUILT_VERSION=$VER_INT -DPIN_OS_BUILT_SEMVER=\"$VER_NAME\""
+echo "   OS version: $VER_NAME (package $VER_INT)${GIT_HASH:+, commit $GIT_HASH}"
 echo "   config:$CONFIG_FLAGS ${EXTRA_CFLAGS:-}"
 # Storage (SD card + FatFs + loader, USB system drive "1:") and networking
 # (Ethernet, Wi-Fi, lwIP, HTTP, remote tools) are part of the OS: always built,
@@ -90,16 +108,15 @@ REMOTEF=""
 # compiles the independent Dashboard project; standalone kernel needs no sibling.
 DASHBOARD_UI_DIR="${PINSTANT_DASHBOARD_DIR:-../dashboard}/src/ui"
 if [ "${UI2:-auto}" = auto ]; then
-    UI2=0; [ "${QUAKE:-1}" = 1 ] && [ -f "$DASHBOARD_UI_DIR/ui.c" ] && UI2=1
+    UI2=0; [ -f "$DASHBOARD_UI_DIR/ui.c" ] && UI2=1
 fi
 if [ "$UI2" = 1 ]; then
-    [ "${QUAKE:-1}" = 1 ] && [ -f "$DASHBOARD_UI_DIR/ui.c" ] || { echo "UI2=1 needs QUAKE=1 and PINSTANT_DASHBOARD_DIR"; exit 1; }
+    [ -f "$DASHBOARD_UI_DIR/ui.c" ] || { echo "UI2=1 needs PINSTANT_DASHBOARD_DIR"; exit 1; }
     CFLAGS="$CFLAGS -DUSE_UI2=1 -DPINSTANT_KERNEL_FALLBACK=1"
 fi
 #              # interactive GPU dashboard (agent D)
 [ "${UI_STUB_DATA:-0}" = 1 ] && CFLAGS="$CFLAGS -DUI_STUB_DATA=1" # ...with mock games/store data
-# HDMI audio + mixer and USB gamepads (agent F). Also passed to the Quake
-# group (snd_dma/snd_pi, pad input) through AVFLAGS below.
+# HDMI audio + mixer and USB gamepads (agent F).
 AVFLAGS=""
 [ "${USE_AUDIO:-1}" = 1 ] && AVFLAGS="$AVFLAGS -DUSE_AUDIO=1"
 [ "${USE_PADS:-1}" = 1 ] && AVFLAGS="$AVFLAGS -DUSE_PADS=1"
@@ -110,8 +127,12 @@ CFLAGS="$CFLAGS$AVFLAGS"
 # (boot_ramdisk). Off by default until verified on hardware; harmless on a key without boot.img.
 [ "${USE_BOOTIMG:-0}" = 1 ] && CFLAGS="$CFLAGS -DUSE_BOOTIMG=1"
 
+# pgl mini (src/kernel/mdg.h): the mini-dash drawn on the GPU, the CPU as fallback.
+# MDG=0 ./build.sh: always the CPU (for A/B checks).
+[ "${MDG:-1}" = 0 ] && CFLAGS="$CFLAGS -DUSE_MDG=0"
+
 OUT="${OUT:-build}"     # OUT=build-x ./build.sh: own object dir (parallel builds); image stays in $OUT
-mkdir -p "$OUT" "$OUT/libc" "$OUT/pgl" "$OUT/quake"
+mkdir -p "$OUT" "$OUT/libc" "$OUT/pgl"
 RES="$("${CC[@]}" -print-resource-dir)/include"
 KINC=(-Isrc/libc/include)
 [ "$UI2" = 1 ] && KINC+=("-I$DASHBOARD_UI_DIR" -Isrc/ui)
@@ -124,10 +145,9 @@ KINC=(-Isrc/libc/include)
 # AAC decoder for programs (agent E, faad2; group below). USE_AAC=0 leaves it out.
 [ "${USE_AAC:-1}" = 1 ] && CFLAGS="$CFLAGS -DUSE_AAC=1 -Isrc/faad2/include"
 KSRC="$(ls src/kernel/*.c)"
-if [ "${QUAKE:-1}" != 1 ]; then CFLAGS="$CFLAGS -DQUAKE=0"; KSRC="$(ls src/kernel/*.c | grep -v quake_glue)"; fi
 [ "${USE_VDEC:-1}" = 1 ] && KSRC="$KSRC $(ls src/kernel/vdec/*.c)"
 KSRC="$KSRC $(ls src/kernel/bt/*.c)"     # Bluetooth host stack, pure layers (agent G)
-SRCS="src/boot/boot.S src/boot/boot_motion_asset.S $KSRC src/font/font.c src/font/font2.c src/ui/ui_atlas.c"
+SRCS="src/boot/boot.S src/kernel/abi_stubs.S $KSRC src/font/font.c src/font/font2.c src/ui/ui_atlas.c"
 OBJS=""
 for f in $SRCS; do
     b=$(basename "$f"); o="$OUT/${b%.*}.o"
@@ -142,14 +162,14 @@ for f in $SRCS; do
     # -mstrict-align clang spills its vector fills to the stack and stores
     # word by word, so let these use real vector stores.
     case "$b" in
-        draw.c|recovery.c|logo.c|dbg.c|quake_glue.c|glassptr.c|pointer.c)
+        draw.c|sysui_glass.c|recovery.c|logo.c|dbg.c|glassptr.c|pointer.c|boot_anim.c)
             case "$CFLAGS" in *-DNO_MMU*) ;; *) FCFLAGS="$CFLAGS -munaligned-access" ;; esac ;;
     esac
     "${CC[@]}" $FCFLAGS "${KINC[@]}" -c "$f" -o "$o"
     OBJS="$OBJS $o"
 done
 
-# --- libc, pgl, Quake: incremental (rebuild when the source or any header of
+# --- libc, pgl: incremental (rebuild when the source or any header of
 # the group is newer than the object) ---
 newest() { ls -t "$@" 2>/dev/null | head -1; }
 build_group() {   # $1 = obj subdir, $2 = newest header, rest = flags ; sources in $GSRCS
@@ -227,18 +247,11 @@ build_group mbedtls "$(newest src/mbedtls/kernel/*.h src/libc/include/*.h)" "${C
 GSRCS="$(ls src/net/*.c) src/lib/http.c src/lib/clock.c"
 build_group net "$(newest src/net/*.h src/lib/*.h src/kernel/*.h)" "${COMMON[@]}" "${NETF[@]}" "${TLSF[@]}" -Wall -Wno-unused-function
 
-if [ "${QUAKE:-1}" = 1 ]; then
-    PGL_BACKEND=src/pgl/pgl_v3d.c
-    [ "${PGL_SOFT:-0}" = 1 ] && PGL_BACKEND=src/pgl/pgl_soft.c
-    GSRCS="src/pgl/pgl.c $PGL_BACKEND"
-    build_group pgl "$(newest src/pgl/*.h src/pgl/include/GL/*.h src/kernel/pgl_shaders.h src/kernel/v3d.h)"         "${COMMON[@]}" -Isrc/pgl/include -Isrc/kernel -Wall -Wno-unused-function
-    GSRCS=""
-    for q in $(tr -d '\r' < src/quake/QUAKE_SOURCES); do GSRCS="$GSRCS src/quake/$q.c"; done
-    build_group quake "$(newest src/quake/*.h src/pgl/include/GL/*.h src/pgl/pgl_backend.h)"         "${COMMON[@]}" -Isrc/pgl/include -DGLQUAKE -DPI400 -fcommon -fno-strict-aliasing -fwrapv -w
-fi
+GSRCS="src/pgl/pgl.c src/pgl/pgl_v3d.c"
+build_group pgl "$(newest src/pgl/*.h src/pgl/include/GL/*.h src/kernel/pgl_shaders.h src/kernel/v3d.h)"         "${COMMON[@]}" -Isrc/pgl/include -Isrc/kernel -Wall -Wno-unused-function
 
 # --- optional embedded dashboard fallback from the dashboard project.
-# Uses pgl (built with Quake) and the kernel shell contract adapter.
+# Uses pgl and the kernel shell contract adapter.
 # UI_STUB_DATA=1 swaps the real card/apps for mock data (ui_mock_shell.c).
 if [ "$UI2" = 1 ]; then
     mkdir -p "$OUT/ui"

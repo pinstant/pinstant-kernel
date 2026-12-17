@@ -32,6 +32,31 @@ static struct pin_media_status st(void)
 
 static int A, B, C;    // owners (programs)
 
+static void test_next(void)
+{
+    media_reset();
+    struct pin_media_info i = info(PIN_MEDIA_PLAYING, "One");
+    struct pin_media_status s = st();
+    struct pin_media_cmd cmd;
+    i.queue_pos = i.queue_len = 1;
+    CHECK(!media_update(&A, "player", &i, 0));
+    CHECK(!media_get(0, &s, 0) && !(s.caps & PIN_MEDIA_CAN_NEXT));
+    CHECK(media_send(0, 1, PIN_MEDIA_SRC_KEY, PIN_MEDIA_CMD_NEXT, 0, 0, 0) == PIN_E_NOENT);
+    CHECK(!media_take("player", &cmd, 0, 0));
+    i.queue_len = 2;
+    CHECK(!media_update(&A, "player", &i, 0));
+    CHECK(!media_get(0, &s, 0) && (s.caps & PIN_MEDIA_CAN_NEXT));
+    i.queue_pos = 2;
+    CHECK(!media_update(&A, "player", &i, 0));
+    CHECK(!media_get("player", &s, 0) && !(s.caps & PIN_MEDIA_CAN_NEXT));
+    i.queue_pos = i.queue_len = 0;
+    CHECK(!media_update(&A, "player", &i, 0));
+    CHECK(!media_get(0, &s, 0) && (s.caps & PIN_MEDIA_CAN_NEXT));
+    i.caps &= ~PIN_MEDIA_CAN_NEXT;
+    CHECK(!media_update(&A, "player", &i, 0));
+    CHECK(!media_get(0, &s, 0) && !(s.caps & PIN_MEDIA_CAN_NEXT));
+}
+
 static void test_basic(void)
 {
     media_reset();
@@ -200,28 +225,27 @@ static void test_volume_steps(void)
     CHECK(media_step_volume(-4096) == PIN_E_NOENT);
     CHECK(!media_app_buffering("app.volume"));
     struct pin_media_info a = info(PIN_MEDIA_PLAYING, "volume");
-    a.volume = 32768;
+    a.volume = 2000;   // stale client values never change the mixer
     CHECK(media_update(&A, "app.volume", &a, 0) == 0);
-    CHECK(media_step_volume(-4096) == 0);
-    CHECK(media_step_volume(-4096) == 0);
+    media_set_level(32768, 0);
+    CHECK(media_step_volume(-4096) == 0 && media_step_volume(-4096) == 0);
     CHECK(media_update(&A, "app.volume", &a, 1) == 0);
-    CHECK(media_step_volume(-4096) == 0);
-    struct pin_media_cmd c;
-    CHECK(media_take("app.volume", &c, 0, 0) == 1 && c.arg == 20480);
-    CHECK(media_take("app.volume", &c, 0, 0) == 0);
-    a.volume = 20480;
-    CHECK(media_update(&A, "app.volume", &a, 2) == 0);
-    CHECK(media_step_volume(4096) == 0);
-    CHECK(media_take("app.volume", &c, 0, 0) == 1 && c.arg == 24576);
-    CHECK(media_step_volume(-100000) == 0);
-    CHECK(media_take("app.volume", &c, 0, 0) == 1 && c.arg == 0);
-    CHECK(media_step_volume(100000) == 0);
-    CHECK(media_take("app.volume", &c, 0, 0) == 1 && c.arg == 65536);
+    CHECK(media_volume() == 24576 && media_waiting("app.volume") == 0);
+    CHECK(media_send("app.other", 0, PIN_MEDIA_SRC_APP, PIN_MEDIA_CMD_VOLUME, 0, 0, 0) == PIN_E_ACCES);
+    CHECK(media_send("app.volume", 0, PIN_MEDIA_SRC_APP, PIN_MEDIA_CMD_VOLUME, 32768, 0, 0) == 0);
+    CHECK(media_volume() == 32768 && !media_waiting("app.volume"));
+    media_set_level(32768, 1);
+    CHECK(media_is_muted() && media_volume() == 0);
+    CHECK(media_step_volume(4096) == 0 && media_volume() == 36864 && !media_is_muted());
+    CHECK(media_step_volume(-100000) == 0 && media_volume() == 0);
+    CHECK(media_step_volume(100000) == 0 && media_volume() == 65536);
+    media_set_level(49152, 0);
     media_owner_gone(&A);
     a.volume = 8192;
     CHECK(media_update(&B, "app.new", &a, 3) == 0);
-    CHECK(media_step_volume(4096) == 0);
-    CHECK(media_take("app.new", &c, 0, 0) == 1 && c.arg == 12288);
+    struct pin_media_status st = {.size=sizeof st};
+    CHECK(media_get(0, &st, 3) == 0 && st.volume == 49152 && (st.caps & PIN_MEDIA_CAN_VOLUME));
+    CHECK(!media_waiting("app.new"));
     a.state = PIN_MEDIA_BUFFERING;
     CHECK(media_update(&B, "app.new", &a, 4) == 0);
     CHECK(media_app_buffering("app.new") && !media_app_buffering("other.app"));
@@ -281,6 +305,7 @@ int main(void)
     test_art_and_text();
     test_active_and_pause_others();
     test_commands();
+    test_next();
     test_volume_steps();
     test_resident_lifetime();
     media_reset();

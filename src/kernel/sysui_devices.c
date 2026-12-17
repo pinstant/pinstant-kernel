@@ -1,6 +1,7 @@
 // Home Devices tab: identities, assignment and asynchronous Bluetooth actions.
 // GPL-2.0-or-later.
 #include "bt_manage.h"
+#include "../ui/ui_atlas.h"
 #include "inputdev.h"
 #include "sysui_int.h"
 #include "usbhid.h"
@@ -23,6 +24,7 @@ struct row {
 };
 static struct row rows[ROWS], selected;
 static int count, focus, top, opt_focus, confirm_focus, adding;
+static struct su_list device_list;
 static uint64_t focus_key; // the focused row's device, so the focus follows it when rows move
 static int row_state(const struct row *r) {
   if (r->d.connected)
@@ -95,11 +97,14 @@ static void refresh(void) {
     if (have || (!adding && !bt[k].paired && !bt[k].connected && !bt[k].state && !bt[k].failed))
       continue;
     rows[count] = (struct row){.bt = bt[k], .bluetooth = 1};
-    snprintf(rows[count].d.name, sizeof rows[count].d.name, "%s", bt[k].name);
     rows[count].d.source = IDEV_BT;
     rows[count].d.id = bt[k].input_id;
     if (bt[k].input_id)
       inputdev_get(bt[k].input_id, &rows[count].d);
+    // A saved assignment can supply an ID and settings before a device
+    // reconnects. Its name still lives in the Bluetooth pairing record.
+    if (!rows[count].d.name[0])
+      snprintf(rows[count].d.name, sizeof rows[count].d.name, "%s", bt[k].name);
     rows[count].d.connected = bt[k].connected;
     count++;
   }
@@ -127,6 +132,7 @@ static void refresh(void) {
 }
 int su_devices_animating(void) { return bt_devices_scanning(); }
 void su_devices_enter(void) {
+  device_list = (struct su_list){0};
   focus = top = adding = 0;
   focus_key = 0;
   note[0] = 0;
@@ -183,8 +189,12 @@ static void open_options(void) {
 }
 void su_devices_input(unsigned nav) {
   refresh();
-  su_list_nav(nav, &focus, count + 1);
+  int before = focus;
+  int used = su_list_input(&device_list, nav, &focus, 1, count, count + 1);
+  if (!used) su_list_nav(nav, &focus, count + 1);
+  if (!before && focus && device_list.selected < count) focus = device_list.selected + 1;
   focus_key = focus > 0 ? row_key(rows + focus - 1) : 0;
+  if (used) return;
   if (nav & SU_BACK) {
     su_pop();
     return;
@@ -233,7 +243,34 @@ static const char *state_word(const struct row *r) {
          : r->bluetooth              ? "Not connected"
                                      : "Input disabled";
 }
-void su_devices_draw(struct surf *s, int y, int bottom, long t) {
+// A player badge occupies 44 x 42 px. Keep a gap around the number so
+// it stays legible against both the shoulders and the tinted row.
+enum { PLAYER_BADGE_W = 44 };
+static void player_badge(struct surf *s, int right, int cy, int player, uint32_t bg) {
+  if (player < 1 || player > INPUT_PLAYERS)
+    return;
+  int x = right - PLAYER_BADGE_W, y = cy - 21;
+  if (su_icon(s, UI_ICON_USER, x, y, SU_WHITE)) {
+    // Recovery builds without the icon atlas.
+    su_rrect(s, x + 8, y + 2, 12, 12, 6, SU_WHITE);
+    su_rrect(s, x + 2, y + 16, 24, 11, 5, SU_WHITE);
+  }
+  int cx = right - 12;
+  cy += 9;
+  su_rrect(s, cx - 14, cy - 14, 28, 28, 14, bg);
+  su_rrect(s, cx - 12, cy - 12, 24, 24, 12, SU_RASP_CORE);
+  char digit[2] = {(char)('0' + player), 0};
+  const struct sfont *font = &sysui_f_small;
+  su_text(s, font, cx - su_text_w(font, digit) / 2, cy - font->line / 2, digit, SU_ON_ACCENT, right);
+}
+
+const char *su_devices_hints(void) {
+  if (!focus) return "[A|Enter] Scan [LR|Q E] Tabs";
+  return device_list.active ? "[A|Enter] Select [B|Esc] Leave list [LR|Q E] Tabs" :
+                              "[A|Enter] Browse list [B|Esc] Close [LR|Q E] Tabs";
+}
+int su_devices_at_top(void) { return focus == 0; }
+void su_devices_draw(struct surf *s, int y, int bottom, long t, int active) {
   refresh();
   char prompt[128];
   y = su_para(s, &sysui_f_small, SU_MX, y, SU_PW - 2 * SU_MX, 24,
@@ -246,6 +283,11 @@ void su_devices_draw(struct surf *s, int y, int bottom, long t) {
     top = focus;
   if (focus >= top + visible)
     top = focus - visible + 1;
+  if (active && focus && !device_list.active) {
+    int first = top ? top : 1, end = top + visible;
+    if (end > count + 1) end = count + 1;
+    su_list_outline(s, y + (first - top) * (SU_ROW_H + SU_ROW_GAP), end - first);
+  }
   for (int i = top; i <= count && i < top + visible; i++) {
     if (!i) {
       // The scan button: a spinner inside it while the scan runs, then
@@ -253,13 +295,13 @@ void su_devices_draw(struct surf *s, int y, int bottom, long t) {
       int scanning = bt_devices_scanning();
       int ry = y;
       y = su_row(s, y, "Add Bluetooth device", scanning ? 0 : adding ? "Scan again" : 0,
-                 focus == 0, !scanning);
+                 active && focus == 0, !scanning);
       if (scanning)
         su_spinner(s, SU_PW - SU_MX - 34, ry + SU_ROW_H / 2, 11, t, SU_RASP_LIGHT);
       continue;
     }
     const struct row *r = rows + i - 1;
-    char sub[128], player[20];
+    char sub[128];
     const char *kind = r->d.kind == IDEV_KEYBOARD ? "keyboard"
                        : r->d.kind == IDEV_MOUSE  ? "mouse"
                        : r->d.kind == IDEV_PAD    ? "controller"
@@ -271,26 +313,24 @@ void su_devices_draw(struct surf *s, int y, int bottom, long t) {
     uint32_t tint = state_tint(r->state);
     snprintf(sub, sizeof sub, "  \xB7  %s %s%s", source, kind,
              r->bluetooth && !r->bt.supported ? "  \xB7  Unsupported" : "");
-    player[0] = 0;
-    if (r->d.id)
-      snprintf(player, sizeof player, "Player %d", r->d.player);
-    uint32_t bg = focus == i ? SU_SLATE : SU_GRAPHITE;
+    uint32_t bg = active && device_list.active && focus == i ? SU_SLATE : SU_GRAPHITE;
     if (tint)
       // pale on light, deep on dark: the text keeps its contrast. Cyan a little
       // stronger, so it cannot be taken for the green of a connected row.
       bg = su_mix(bg, tint, tint == SU_NEW ? (su_pal.light ? 60 : 84) : (su_pal.light ? 40 : 64));
-    if (focus == i)
+    if (active && device_list.active && focus == i)
       su_focus_ring(s, SU_MX, y, SU_PW - 2 * SU_MX, SU_ROW_H, SU_ROW_R, SU_CARBON);
     su_rrect(s, SU_MX, y, SU_PW - 2 * SU_MX, SU_ROW_H, SU_ROW_R, bg); // the focused row keeps its state colour
     int right = SU_PW - SU_MX - 18;
-    su_text(s, &sysui_f_body, SU_MX + 18, y + 8, r->d.name, SU_WHITE,
-            right - 130);
+    if (r->d.id && r->d.player) {
+      player_badge(s, right, y + SU_ROW_H / 2, r->d.player, bg);
+      right -= PLAYER_BADGE_W + 12;
+    }
+    su_text(s, &sysui_f_body, SU_MX + 18, y + 8, r->d.name, SU_WHITE, right);
     // the state word in its colour (the plain text colour on a tinted row
     // would do, but the word is the label: keep it the strongest thing there)
     int wx = su_text(s, &sysui_f_small, SU_MX + 18, y + 42, word, tint ? su_mix(tint, SU_WHITE, su_pal.light ? 90 : 110) : SU_MIST, right);
     su_text(s, &sysui_f_small, wx, y + 42, sub, tint ? su_mix(SU_MIST, SU_WHITE, 80) : SU_MIST, right);
-    su_text(s, &sysui_f_small, right - su_text_w(&sysui_f_small, player),
-            y + 12, player, SU_RASP_LIGHT, right);
     y += SU_ROW_H + SU_ROW_GAP;
   }
 }
@@ -366,9 +406,7 @@ static const char *setting_value(int n, char *out, int len) {
   struct input_device *d = &selected.d;
   switch (setting_at(n)) {
   case SET_PLAYER:
-    if (d->player_auto) snprintf(out, (size_t)len, "Auto (Player %d)", d->player);
-    else snprintf(out, (size_t)len, "Player %d", d->player);
-    return out;
+    return d->player_auto ? "Auto" : "Manual";
   case SET_LAYOUT:
     return inputdev_button_layout(d->id) == INPUT_LAYOUT_NINTENDO ? "Nintendo (A right)" : "Xbox (A bottom)";
   case SET_TOUCH:
@@ -507,7 +545,11 @@ static void opt_draw(struct surf *s, long t) {
   int y = SU_TOP;
   if (selected.d.id) {
     char text[80];
-    snprintf(text, sizeof text, "Device ID %u", selected.d.id);
+    if (selected.d.vid || selected.d.pid)
+      snprintf(text, sizeof text, "Device ID %u  \xB7  VID %04X  \xB7  PID %04X",
+               selected.d.id, (unsigned)selected.d.vid, (unsigned)selected.d.pid);
+    else
+      snprintf(text, sizeof text, "Device ID %u", selected.d.id);
     y = su_para(s, &sysui_f_small, SU_MX, y, SU_PW - 2 * SU_MX, 24, text,
                 SU_MIST) +
         24;
@@ -528,7 +570,15 @@ static void opt_draw(struct surf *s, long t) {
   }
   for (int i = 0; i < action_count(); i++) {
     char value[40];
-    y = su_row(s, y, action_name(i), setting_value(i, value, sizeof value), opt_focus == i, 0);
+    const char *v = setting_value(i, value, sizeof value);
+    int player = setting_at(i) == SET_PLAYER;
+    y = su_row(s, y, action_name(i), player ? 0 : v, opt_focus == i, 0);
+    if (player) {
+      int cy = y - SU_ROW_GAP - SU_ROW_H / 2, right = SU_PW - SU_MX - 24;
+      player_badge(s, right, cy, selected.d.player, opt_focus == i ? SU_SLATE : SU_GRAPHITE);
+      right -= PLAYER_BADGE_W + 12;
+      su_text(s, &sysui_f_body, right - su_text_w(&sysui_f_body, v), cy - sysui_f_body.line / 2, v, SU_MIST, right);
+    }
   }
   su_hints(s, nsettings ? "[A|Enter] Select [<>|<>] Change [B|Esc] Back" : "[A|Enter] Select [B|Esc] Back");
 }

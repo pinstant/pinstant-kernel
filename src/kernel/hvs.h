@@ -59,6 +59,7 @@ struct hvs_plane {
     int overlay;
     int argb;                           // straight per-pixel alpha
 };
+void hvs_game_inset(unsigned right);
 int  hvs_planes(struct hvs_plane *p, int max);
 
 // The real HDMI output (remote status): the channel, its mode, where our
@@ -76,7 +77,7 @@ void hvs_output(struct hvs_output *o);
 
 // Show `buf` (w x h XRGB8888, ARM physical < 1 GB, not cached or cleaned by
 // the caller) as opaque unity overlay plane i (0/1 demos, 2 debug log, 3 mini-dash,
-// 4 toast, 5 pointer, 6 system notice, 7 performance overlay) at (x,y), next flip.
+// 4 toast, 5 pointer, 6 system notice, 7 performance overlay, 8 guide panel) at (x,y), next flip.
 void hvs_set_overlay(int i, const void *buf, unsigned int w, unsigned int h, unsigned int pitch,
                      int x, int y);
 // Overlay i blends per pixel (ARGB, not premultiplied) instead of opaque.
@@ -93,6 +94,7 @@ uint64_t hvs_last_latch_us(void);
 uint64_t hvs_vblank_wait_ticks(void);
 // Screen size (unchanged if the HVS isn't ours yet).
 void hvs_screen_size(unsigned *w, unsigned *h);
+void hvs_main_source(unsigned *w, unsigned *h);   // the program's picture before scaling (performance overlay)
 
 // Replace the main plane with buf (w x h XRGB8888, ARM physical < 1 GB,
 // already in DRAM: clean caches first) scaled to full screen, and flip
@@ -107,6 +109,11 @@ void hvs_present_scaled(const void *buf, unsigned int w, unsigned int h, unsigne
 // Shown from the next flip (hvs_refresh()).
 void hvs_set_guest(const void *buf, unsigned int w, unsigned int h, unsigned int pitch, int x, int y,
                    int argb, unsigned int scrim_a12, int above_overlays);
+// docs/modal-apps.md "Window glass": the guest window's glass, drawn between the scrim and
+// the window while the window shows: buf (w x h ARGB, per-pixel alpha for
+// its rounded corners; cleaned from the cache) at (x, y), unscaled. buf = 0
+// removes it. Takes effect at the next flip.
+void hvs_set_guest_backdrop(const void *buf, unsigned int w, unsigned int h, unsigned int pitch, int x, int y);
 
 // Agent A: an app's display_commit plane set (appplane.h: checked and
 // clipped), bottom to top, in place of the main plane; over a decoded YUV
@@ -127,6 +134,9 @@ void hvs_release_app(void);
 // Agent D (liveview.c): composite the app's RGB planes as shown now into dst;
 // -> planes used, 0 = none (dst untouched).
 unsigned hvs_hold_compose(void *dst, unsigned w, unsigned h, unsigned stride);
+// The same for planes that are not on screen as the main planes (a game
+// running under the dashboard): laid out for the whole screen, into dst.
+unsigned hvs_compose_planes(void *dst, unsigned w, unsigned h, unsigned stride, const struct app_plane_hw *p, int n);
 void hvs_begin_recovery(void);  // clear main app state and refresh fallback at first recovery latch
 // Agent D: the view set (hvsview.h, docs/live-view.md). A second plane set,
 // laid out for the whole screen like an app's, shown inside a rectangle
@@ -155,4 +165,8 @@ struct hvs_yuv;
 void hvs_present_yuv(const struct hvs_yuv *p);
 #endif
 
+// Pinstant Duo (duo.c): the number of the last display list built, and of
+// the one on screen (a list built later than a change carries it).
+uint64_t hvs_build_seq(void);
+uint64_t hvs_latched_seq(void);
 #endif

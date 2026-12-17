@@ -40,6 +40,7 @@
 #define PINSTANT_PIN_SHELL_H
 
 #include <stdint.h>
+#include <stddef.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -63,8 +64,9 @@ struct pin_image {
 };
 
 /* Game art (PLATFORM_PLAN.md 4a), one set for the dashboard and the store.
- * Sizes as the package ships them: icon 512x512, hero 1920x620 (no text;
- * subject in the right two-thirds), logo up to 1280x400 with alpha (drawn
+ * Sizes as the package ships them: icon 512x512, hero 1920x1080 (16:9, the
+ * full-screen background, filled and anchored top right; no text; focus top
+ * right; older packages may have a 1920x620 hero), logo up to 1280x400 with alpha (drawn
  * over the hero), card 1280x720, cover 600x900 (optional: the shell falls
  * back to card). Smaller store variants keep the aspect ratio. */
 enum pin_art {
@@ -136,11 +138,50 @@ struct pin_app_info {
      * are listed so a shell can show them in settings, never as games. */
     char     format[33];               /* "" native; else requires.format ("nes") */
     char     format_name[32];          /* display name of the format ("NES") */
-    char     engine_name[64];          /* default engine that runs it; "" = none installed */
+    char     engine_name[64];          /* selected engine that runs it; "" = none installed */
     /* 0.5. An engine's own entry (type "engine") is never a game: shells list
      * it only in their engine settings / the Library's engines section. */
+    int      duo;                      /* native game, engine or game using a Duo engine */
+    char     engine_id[65];             /* resolved provider of this cart, "" when unavailable */
+    int      engine_pinned;             /* cart override active instead of format default */
     char     provides[128];            /* engine: its format ids, comma-separated ("nes,fds") */
 };
+#ifndef PINSTANT_KERNEL_FALLBACK  /* supplied by libpinshell only */
+/* Licence and links: what a package (its manifest.json) or a store entry says
+ * about its licence. Everything is optional: an old package fills in what it
+ * has (often just `license` and a link or two) and leaves the rest empty.
+ *   license    SPDX expression ("MIT", "GPL-2.0-only"), "" = not stated
+ *   note       a sentence in plain words (manifest/store license_note)
+ *   copyright  one line: who holds the copyright
+ *   links      typed web links; label is filled in from the type when the
+ *              entry has none ("Source code", "Website", "Licence text", ...)
+ *   parts      third-party components inside, each under its own licence
+ *              (parts_total may be more than fit in parts[])
+ *   text_size  bytes of full licence text there are to read (0 = none)
+ * The text itself comes from pin_shell_*_licence_text(): up to cap - 1 bytes
+ * into buf (NUL-terminated); returns the length copied, 0 none, -1 not ready. */
+#define PIN_SHELL_HAS_LICENCE 1
+#define PIN_LICENCE_MAX_LINKS 8
+#define PIN_LICENCE_MAX_PARTS 24
+struct pin_licence_link { char type[16]; char label[48]; char url[256]; };
+struct pin_licence_part { char name[48]; char version[24]; char license[48]; char copyright[96]; char url[160]; };
+struct pin_licence {
+    char license[64];
+    char note[320];
+    char copyright[160];
+    int  n_links;
+    struct pin_licence_link links[PIN_LICENCE_MAX_LINKS];
+    int  n_parts, parts_total;
+    struct pin_licence_part parts[PIN_LICENCE_MAX_PARTS];
+    int  text_size;
+};
+const char *pin_shell_link_label(const char *type);       /* "source" -> "Source code"; unknown: "Link" */
+int  pin_shell_app_licence(int i, struct pin_licence *out);            /* installed app i: 0 ok */
+int  pin_shell_app_licence_text(int i, char *buf, int cap);            /* its licenses/ files, one after another */
+int  pin_shell_store_licence(int s, const char *id, struct pin_licence *out);   /* 0 ready, 1 loading, -1 error */
+int  pin_shell_store_licence_text(int s, const char *id, char *buf, int cap);
+#endif
+
 uint32_t pin_shell_apps_generation(void);
 int      pin_shell_app_count(void);
 int      pin_shell_app_get(int i, struct pin_app_info *out);   /* 0 ok */
@@ -156,8 +197,11 @@ uint64_t pin_shell_app_art_revision(int i, int kind);
 /* Launch an installed app. In-kernel shell (today): runs it and returns
  * when it exits (>= 0 exit code). SDK shell: does not return on success -
  * the shell is unloaded and started again afterwards; pin_shell_last_run()
- * then tells what happened. < 0 = could not start (see launch_error). */
+ * then tells what happened. < 0 = could not start (see launch_error).
+ * A shell that asked to stay loaded (PIN_LAUNCH_F_STAY) gets 1 back when
+ * the game is done (exited, or suspended under it). */
 int         pin_shell_launch(const char *id);
+int         pin_shell_launch_duo(const char *id, int alternate);
 const char *pin_shell_launch_error(void);
 /* After a (re)start: the last app run, its exit status. 0 = there was one. */
 int         pin_shell_last_run(char *id, int idsz, int *status);
@@ -169,7 +213,7 @@ struct pin_suspended {
     char title[64];
 };
 void pin_shell_suspended(struct pin_suspended *out);
-int  pin_shell_resume(void);           /* back into the frozen game */
+int  pin_shell_resume(void);           /* back into the frozen game; 1 for a staying shell when it is done */
 int  pin_shell_quit_suspended(void);   /* ask it to quit (it may save first) */
 
 /* ------------------------------------------------------------- network (libpinsys) */
@@ -273,7 +317,7 @@ void pin_shell_download_status(const char *id, struct pin_dl_status *out);
 
 /* ------------------------------------------------------------- engines (6d, 0.4) */
 /* Formats provided by the installed engines, each with its engines and the
- * default one (the engine pin_shell_launch() uses for games of that format).
+ * default one. A cart with its own choice uses pin_app_info.engine_id.
  * Games whose format is not listed here have engine_name "" and should not
  * be shown as playable. Changes bump pin_shell_apps_generation(). */
 #define PIN_SHELL_MAX_ENGINES 8
@@ -292,6 +336,7 @@ struct pin_format_info {
 int pin_shell_format_count(void);
 int pin_shell_format_get(int i, struct pin_format_info *out);           /* 0 ok */
 int pin_shell_format_set_default(const char *format, const char *engine_id);
+int pin_shell_game_set_engine(const char *id, const char *engine_id); /* "" follows format default */
 /* Marketplace: the engine to offer for a format ("Needs an engine for NES"
  * -> Install). 0 = found (id filled), 1 = loading, -1 = none / offline. */
 int pin_shell_store_engine_for(const char *format, char *engine_id, int n);
@@ -315,6 +360,8 @@ int  pin_shell_system_count(void);
 int  pin_shell_system_get(int i, struct pin_system_info *out);           /* 0 ok */
 /* kind: PIN_ART_ICON, _HERO, _LOGO or _CARD (from the default engine's package) */
 struct pin_image pin_shell_system_art(int i, int kind);
+/* Optional system-specific media published by an alternate provider. */
+struct pin_image pin_shell_provider_art(const char *format, const char *engine, int kind);
 /* Tags of installed app i: manifest tags, then derived "emulated" (system
  * format) / "native" (own ELF). Returns the count (only max written). */
 int  pin_shell_app_tags(int i, char (*tags)[33], int max);
@@ -366,6 +413,79 @@ int  pin_shell_store_rename(int s, const char *name);
 void pin_shell_store_browse_in(int s, const char *query, const char *category, const char *creator_id);
 /* The store of merged result i / library entry i (badge, detail page). */
 int  pin_shell_store_result_store(int i);
+#ifndef PINSTANT_KERNEL_FALLBACK  /* supplied by libpinshell only */
+/* os7: "New and updated": the default store's newest games, most recently
+ * published or updated first (the store's sort=updated), apart from the
+ * browse list and its filters. Fetched in the background once online and
+ * again after pin_shell_store_newest_refresh(); count -1 while loading. */
+#define PIN_SHELL_HAS_NEWEST 1
+int  pin_shell_store_newest_count(void);
+int  pin_shell_store_newest(int i, struct pin_store_game *out);
+void pin_shell_store_newest_refresh(void);
+
+/* os7: the shell's decode worker (shell_work.c). Pure computation on memory
+ * the job owns (decoding pictures, baking a background): no kernel calls,
+ * no stdio, nothing the frame loop touches meanwhile. submit returns 0 when
+ * queued for the worker, 1 when it already ran here (no worker on this
+ * console or a full queue); either way poll pin_shell_work_done and keep
+ * the job and its memory alive until it is 1. The worker runs only while
+ * the shell is in front: launching or resuming a game through libpinshell
+ * stops it first; call pin_shell_work_stop yourself before anything else
+ * that puts another program in front (a screensaver). */
+#define PIN_SHELL_HAS_WORK 1
+struct pin_shell_work {
+    void (*fn)(void *arg);
+    void *arg;
+    volatile uint32_t done;
+    /* os7.1 (PIN_SHELL_HAS_WORK2): set by submit; the caller leaves them */
+    volatile uint32_t cancel;
+    int prio;
+    struct pin_shell_work *next_;
+};
+int  pin_shell_work_submit(struct pin_shell_work *w);
+int  pin_shell_work_done(const struct pin_shell_work *w);
+void pin_shell_work_stop(void);
+void pin_shell_work_stats(int *on_worker, int *on_main);
+/* os7.1: a pool of workers (2) and priorities. VISIBLE (what is on screen)
+ * runs before PREFETCH (what is next) before IDLE; F_IO marks a job that
+ * reads files, which it must do with the helpers below (or libpinshell's
+ * own): on a kernel with worker requests (WRQ1) it runs on a worker, else
+ * on the main context from pin_shell_poll within a few ms a frame (returns
+ * 2). cancel: a job not started yet finishes without running (done is set);
+ * one already running finishes as usual. pin_shell_work_io: 1 when file
+ * jobs run on workers. */
+#define PIN_SHELL_HAS_WORK2 1
+#define PIN_SHELL_WORK_VISIBLE  0
+#define PIN_SHELL_WORK_PREFETCH 1
+#define PIN_SHELL_WORK_IDLE     2
+#define PIN_SHELL_WORK_F_IO     0x10
+int  pin_shell_work_submit2(struct pin_shell_work *w, int prio_flags);
+void pin_shell_work_cancel(struct pin_shell_work *w);
+int  pin_shell_work_io(void);
+/* Files from the main context or from an F_IO job: a whole file, malloc'd
+ * and NUL-terminated (free it), or NULL; a file's modification time. */
+void *pin_shell_file_read(uint32_t pin_root, const char *path, size_t *len);
+int  pin_shell_file_mtime(uint32_t pin_root, const char *path, int64_t *mtime_us);
+/* Whole file, not atomic (give it a check of its own): 0 or < 0. */
+int  pin_shell_file_write(uint32_t pin_root, const char *path, const void *data, size_t len);
+/* From an F_IO job on a worker only: app_suspend_list (first 0) through a
+ * worker request. The total count, or PIN_E_NOSYS (not on a worker, or a
+ * kernel without PIN_REQ_SUSPEND_LIST: call app_suspend_list on main). */
+#define PIN_SHELL_HAS_SUSPEND_LIST_REQ 1
+struct pin_suspend_entry;
+int  pin_shell_suspend_list(struct pin_suspend_entry *out, int max);
+/* A lazy shell: the installed-apps list is read ahead on a worker (WRQ1)
+ * and swapped in when complete, so pin_shell_app_count may be 0 (the old
+ * list, after the first) for a moment; pin_shell_apps_loading is 1 then. */
+void pin_shell_lazy_apps(int on);
+int  pin_shell_apps_loading(void);
+/* Installed-app and system art (pin_shell_app_art, pin_shell_system_art)
+ * is decoded on the worker: no pixels yet while this is > 0 means it is on
+ * its way (ask again next frame), not that there is none. */
+int  pin_shell_art_pending(void);
+int  pin_shell_art_waiting(void); /* last app/system/provider image is still decoding */
+#endif
+
 int  pin_shell_library_store(int i);
 /* A game of a given store (two stores may list the same id). */
 int  pin_shell_store_detail_at(int s, const char *id, struct pin_store_detail *out);   /* 0 / 1 loading / -1 */

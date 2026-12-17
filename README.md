@@ -30,18 +30,15 @@ A few of our files contain parts derived from GPL-2.0-only Linux code (listed
 in `docs/licence-audit.md`, section 7) and stay GPL-2.0-only, so a kernel built
 with them is, as a whole, distributable under GPL-2.0 only.
 
-## Quake (GLQuake on the V3D GPU)
+## Quake
 
-Press **Q** on the dashboard to play id Software's Quake (shareware episode),
-drawn by the Pi's V3D 4.2 GPU through a small GL 1.1 subset (`src/pgl`) on our
-own driver - no Linux, no Mesa at run time. 1280x720, HVS-scaled to 1080p,
-60 fps. Controls: arrows or WASD move, Ctrl fire, Space (or E) jump, Enter/Esc
-menus. Details, build flags and attribution: `QUAKE_PORT.md`.
+The built-in Quake port (`src/quake`, Q on the dashboard) was retired in OS 7.2
+(the project owner, 2026-12-13). Quake is the packaged `com.idsoftware.quake`, installed and
+launched like any game through the SDK. `QUAKE_PORT.md` is kept as history.
 
-Third-party code: Quake by id Software (GPL-2.0, `src/quake/`, headers kept);
-the texture tiling and slice layout in `src/pgl/pgl_v3d.c` and the shader
-binaries in `src/kernel/pgl_shaders.h` come from Mesa (MIT). Game data:
-`data/quake/id1/pak0.pak`, the freely distributable Quake shareware data.
+Third-party code: the texture tiling and slice layout in `src/pgl/pgl_v3d.c`
+and the shader binaries in `src/kernel/pgl_shaders.h` come from Mesa (MIT);
+pgl draws the embedded dashboard fallback.
 SD card stack (always built): FatFs R0.15a by ChaN (`src/fatfs/`, FatFs
 licence, BSD-style), zstd 1.5.6 decoder (`src/lib/zstddeclib.c`, BSD,
 Meta Platforms), stb_image 2.34 (`src/lib/stb_image.h`, MIT/public domain,
@@ -55,7 +52,7 @@ Tomar) and Linux's GENET and Broadcom PHY drivers (GPL-2.0, Broadcom).
 ## Build
 
 ```sh
-./build.sh          # multicore release -> kernel8.img (Quake included)
+./build.sh          # multicore release -> kernel8.img
 USE_SMP=0 ./build.sh # explicit single-core diagnostic fallback
 DEV=1 ./build.sh    # dev build: boot watchdog safety net, debug log held 20 s
 ```

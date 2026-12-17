@@ -38,6 +38,33 @@ uint32_t su_mix(uint32_t a, uint32_t b, unsigned t255);   // a -> b
 
 struct surf { uint32_t *px; int w, h, stride; };   // stride in pixels
 
+// A GPU frame (mdg.h, the mini-dash's panel only): a surface whose px is
+// su_gpu_px draws into su_gpu_rec: every primitive below becomes quads and
+// no pixel is touched. Anything drawing pixels itself must go through
+// su_cov / su_img / su_dim / su_backdrop so both paths draw it.
+struct mdg_rec;
+extern uint32_t su_gpu_px[1];
+extern struct mdg_rec *su_gpu_rec;
+#define SU_REC(s) ((s)->px == su_gpu_px ? su_gpu_rec : (struct mdg_rec *)0)
+
+// Coverage in one colour, pixel by pixel (shapes, the pad glyphs' text):
+// begin with the box, put each pixel (box-relative), end. CPU: blends as it
+// goes; GPU: a mask (cached by content).
+struct su_cov { struct surf *s; int x, y, w, h; uint32_t c; uint8_t *m; };
+void su_cov_begin(struct su_cov *k, struct surf *s, int x, int y, int w, int h, uint32_t c);
+static inline void su_cov_put(struct su_cov *k, int i, int j, unsigned a);
+void su_cov_end(struct su_cov *k);
+// The same for an image with straight alpha (0xAARRGGBB per pixel).
+struct su_img { struct surf *s; int x, y, w, h; uint32_t *m; };
+void su_img_begin(struct su_img *k, struct surf *s, int x, int y, int w, int h);
+void su_img_put(struct su_img *k, int i, int j, uint32_t argb);
+void su_img_end(struct su_img *k);
+// The whole surface toward c by a255 (modal scrims).
+void su_dim(struct surf *s, uint32_t c, unsigned a255);
+// The panel's backdrop: full (w x h, CPU) or small (sw x sh, its columns
+// [cx, cx + cw) scaled bilinear to the surface; GPU). Either may be 0.
+void su_backdrop(struct surf *s, const uint32_t *full, const uint32_t *small, int sw, int sh, int cx, int cw);
+
 // Same layout as recovery_font.h's rf_glyph_t / rf_face_t.
 struct sfont_glyph { unsigned int off; unsigned char w, h; signed char ox, oy; unsigned char adv; };
 struct sfont { const struct sfont_glyph *g; const unsigned char *px; int size, ascent, line; };
@@ -64,5 +91,18 @@ void su_spinner(struct surf *s, int cx, int cy, int r, long t, uint32_t c);
 // dashboard UI (no atlas linked).
 #define SU_ICON 28
 int  su_icon(struct surf *s, int icon, int x, int y, uint32_t c);
+// Tint the first n rows and the remaining rows separately over a level fill.
+int  su_icon_split(struct surf *s, int icon, int x, int y, int n, uint32_t upper, uint32_t lower);
+
+static inline void su_cov_put(struct su_cov *k, int i, int j, unsigned a)
+{
+    if ((unsigned)i >= (unsigned)k->w || (unsigned)j >= (unsigned)k->h || !a) return;
+    if (k->m) { k->m[j * k->w + i] = (uint8_t)(a > 255 ? 255 : a); return; }
+    struct surf *s = k->s;
+    int x = k->x + i, y = k->y + j;
+    if (SU_REC(s) || (unsigned)x >= (unsigned)s->w || (unsigned)y >= (unsigned)s->h) return;
+    uint32_t *p = s->px + y * s->stride + x;
+    *p = a >= 255 ? (k->c & 0xFFFFFF) : su_mix(*p, k->c, a);
+}
 
 #endif

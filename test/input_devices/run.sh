@@ -3,8 +3,10 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 T=$(mktemp -d)
 trap 'rm -rf "$T"' EXIT
-${CC:-cc} -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -DHOST -DINPUTDEV_HOST_HOOKS -Isrc/kernel test/input_devices/test_registry.c src/kernel/inputdev.c src/kernel/gamepad.c -o "$T/registry"
+${CC:-cc} -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -DHOST -DINPUTDEV_HOST_HOOKS -Isrc/kernel test/input_devices/test_registry.c src/kernel/inputdev.c src/kernel/gamepad.c src/kernel/inputhint.c src/kernel/pin_hints.c -o "$T/registry"
 "$T/registry"
+${CC:-cc} -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -DHOST -Isrc/kernel test/input_devices/test_usb_name.c src/kernel/usb_name.c -o "$T/usb_name"
+"$T/usb_name"
 ${CC:-cc} -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -DHOST -Isrc/kernel test/input_devices/test_store.c src/kernel/inputdev.c src/kernel/inputdev_store.c src/lib/json.c -o "$T/store"
 INPUT_TEST_CONFIG="$T/config.json" "$T/store" save
 INPUT_TEST_CONFIG="$T/config.json" "$T/store" load

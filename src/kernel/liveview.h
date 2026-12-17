@@ -25,6 +25,13 @@
 // of its own (video-only planes, or frozen behind its launch cover) what is
 // held of the same game stays; another game's is dropped.
 void liveview_capture(const char *key, int owns_display);
+// The same for a game that ran under the dashboard (liverun.c): its planes
+// were never the main planes, so they are given (as appplane_build() laid
+// them out for the whole screen). count 0 = it showed nothing of its own:
+// no picture is held then (the one from before it went under the dashboard
+// is an older moment).
+struct app_plane_hw;
+void liveview_capture_planes(const char *key, const struct app_plane_hw *planes, int count);
 
 // Write the still taken at the last freeze of `key` beside its snapshot
 // (temporary file, then rename: a power cut leaves the old one or none).
@@ -42,6 +49,9 @@ int  liveview_still_exists(const char *key);
 // is needed), PIN_E_IO (damaged: the file is removed). xrgb may be 0 with
 // cap 0 to ask for the size only.
 int  liveview_still_read(const char *key, void *xrgb, uint32_t cap_bytes, struct pin_live_still *out);
+
+// The screenshot kept as card art for `key` (artcache.h), as still_read.
+int  liveview_art_read(const char *key, void *xrgb, uint32_t cap_bytes, struct pin_live_still *out);
 
 // What to show full screen while `key` resumes: the frame in memory if it
 // is that game's, else its still from the card (loaded now). 1 and the

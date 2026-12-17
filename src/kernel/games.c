@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "games.h"
+#include "pin_engine_choice.h"
 #include "storage.h"
 #include "storage_int.h"
 #include "loader.h"
@@ -32,11 +33,12 @@ typedef struct {
     uint64_t perms;            // manifest "permissions" (PIN_PERM_* bits)
     // engine-run game (6d), or engine-run screensaver app (docs/screensavers.md): requires.format + content[]
     char format[33];
+    uint32_t min_api;
     int  n_content;
     char content[16][96];
     // engine (6d): provides[]
     int  n_prov;
-    struct { char format[33]; char name[48]; uint32_t api; } prov[8];
+    struct { char format[33]; char name[48]; uint32_t api; } prov[16];
     int  engine;               // engine-run game: index of the engine that runs it, else -1
 } game_t;
 
@@ -202,6 +204,13 @@ static int parse_manifest(doc_t *d, game_t *g)
     if ((g->type == GT_GAME || g->type == GT_APP) && rq >= 0 && t[rq].type == JSON_OBJ &&
         json_get_str(js, t, n, rq, "format", g->format, sizeof g->format) == 0) {
         if (!valid_format(g->format)) { snprintf(last_err, sizeof last_err, "manifest: bad format"); return -1; }
+        g->min_api = 1;
+        if (json_obj_get(js, t, n, rq, "format_api") >= 0) {
+            if (json_get_int(js,t,n,rq,"format_api",&v) || v<1 || v>0x7fffffff) {
+                snprintf(last_err,sizeof last_err,"manifest: bad minimum format_api"); return -1;
+            }
+            g->min_api = (uint32_t)v;
+        }
         int ct = json_obj_get(js, t, n, 0, "content");
         if (ct >= 0 && t[ct].type == JSON_ARR)
             for (int k = 0; k < t[ct].size && g->n_content < 16; k++) {
@@ -216,21 +225,27 @@ static int parse_manifest(doc_t *d, game_t *g)
     }
     int pv = json_obj_get(js, t, n, 0, "provides");
     if (g->type == GT_ENGINE && pv >= 0 && t[pv].type == JSON_ARR)
-        for (int k = 0; k < t[pv].size && g->n_prov < 8; k++) {
+        for (int k = 0; k < t[pv].size && g->n_prov < 16; k++) {
             int e = json_arr_get(t, n, pv, k);
             if (e < 0 || t[e].type != JSON_OBJ) continue;
             if (json_get_str(js, t, n, e, "format", g->prov[g->n_prov].format, sizeof g->prov[0].format) ||
                 !valid_format(g->prov[g->n_prov].format)) continue;
             json_get_str(js, t, n, e, "name", g->prov[g->n_prov].name, sizeof g->prov[0].name);
-            g->prov[g->n_prov].api = json_get_int(js, t, n, e, "format_api", &v) ? 1 : (uint32_t)v;
+            v = 1;
+            if (json_obj_get(js,t,n,e,"format_api") >= 0 &&
+                (json_get_int(js,t,n,e,"format_api",&v) || v<1 || v>0x7fffffff)) {
+                snprintf(last_err,sizeof last_err,"manifest: bad provider format_api"); return -1;
+            }
+            g->prov[g->n_prov].api = (uint32_t)v;
             g->n_prov++;
         }
     int pm = json_obj_get(js, t, n, 0, "permissions");
     if (pm >= 0 && t[pm].type == JSON_ARR && g->type != GT_BRIDGE) {
-        static const char *names[] = { "storage.all", "apps.manage", "net", "saves.all", "system", "input.inject" };   // input.inject: agent F
+        static const char *names[] = { "storage.all", "apps.manage", "net", "saves.all", "system", "input.inject",   // input.inject: agent F
+                                       "multiplayer" };                                                            // social phase 3
         for (int k = 0; k < t[pm].size; k++) {
             int e = json_arr_get(t, n, pm, k);
-            for (int b = 0; b < 6; b++) if (e >= 0 && json_streq(js, &t[e], names[b])) g->perms |= 1ULL << b;
+            for (int b = 0; b < 7; b++) if (e >= 0 && json_streq(js, &t[e], names[b])) g->perms |= 1ULL << b;
         }
     }
     // An item a store bridge delivered ("bridged.<bridge>...", libpinsys
@@ -251,6 +266,42 @@ static int parse_manifest(doc_t *d, game_t *g)
     {
         int bgk = json_obj_get(js, t, n, 0, "background"), on = 0;
         i->background = bgk >= 0 && json_bool(js, &t[bgk], &on) == 0 && on;   // agent F: background ticks
+        if (!json_get_int(js, t, n, 0, "background_memory_mb", &v) && v > 0) i->background_mb = (int)v;   // bgsched.c rounds / caps
+    }
+    {   // docs/minidash-tabs.md: the mini-dash tab of a microapp (a bad id = no tab, not a bad package)
+        int mt = json_obj_get(js, t, n, 0, "minidash_tab"), on = 0;
+        if (mt >= 0 && t[mt].type == JSON_OBJ && json_get_str(js, t, n, mt, "id", i->mtab_id, sizeof i->mtab_id) == 0) {
+            int okid = i->mtab_id[0] != 0;
+            for (const char *c = i->mtab_id; *c; c++)
+                if (!((*c >= 'a' && *c <= 'z') || (*c >= '0' && *c <= '9') || *c == '-' || *c == '_')) okid = 0;
+            if (!okid) i->mtab_id[0] = 0;
+            else {
+                json_get_str(js, t, n, mt, "title", i->mtab_title, sizeof i->mtab_title);
+                json_get_str(js, t, n, mt, "icon", i->mtab_icon, sizeof i->mtab_icon);
+                int ck = json_obj_get(js, t, n, mt, "compact");
+                i->mtab_compact = ck >= 0 && json_bool(js, &t[ck], &on) == 0 && on;
+                if (!i->mtab_compact) i->mtab_id[0] = 0;   // only an app with a compact layout gets a tab (the project owner, 2026-12-12)
+            }
+        }
+        int wg = json_obj_get(js, t, n, 0, "window_glass");   // docs/modal-apps.md "Window glass": on unless false
+        on = 1;
+        i->no_window_glass = wg >= 0 && json_bool(js, &t[wg], &on) == 0 && !on;
+        int hk = json_obj_get(js, t, n, 0, "hide_from_apps");
+        on = 0;
+        i->hide_from_apps = hk >= 0 && json_bool(js, &t[hk], &on) == 0 && on && i->mtab_id[0];
+
+        int dk = json_obj_get(js, t, n, 0, "duo"), duo = 0;
+        i->duo = (g->type == GT_GAME || g->type == GT_ENGINE) && !g->format[0] && dk >= 0 &&
+                 json_bool(js, &t[dk], &duo) == 0 && duo;
+        int mvk = json_obj_get(js, t, n, 0, "music_visualiser"), mv = 0;
+        i->music_viz = mvk >= 0 && json_bool(js, &t[mvk], &mv) == 0 && mv;
+        // Accept the same capability that libpinsys exposes to Settings.
+        int tags = json_obj_get(js, t, n, 0, "tags");
+        if (tags >= 0 && t[tags].type == JSON_ARR)
+            for (int j = 0; j < t[tags].size && !i->music_viz; j++) {
+                int tag = json_arr_get(t, n, tags, j);
+                if (tag >= 0 && json_streq(js, &t[tag], "visualiser")) i->music_viz = 1;
+            }
     }
     int ar = json_obj_get(js, t, n, 0, "age_rating");
     if (ar >= 0) {
@@ -416,53 +467,63 @@ static void recover(void)
     st_rm_rf(PIN_CACHE "/inst");
 }
 
-// engines.json "defaults"[format] (written by the shell's Settings > Engines)
-static void default_engine(const char *format, char *out, size_t osz)
+// Read the card once for a whole scan and again at launch. The dashboard
+// may have changed a cart override or format default since the last scan.
+static int resolve_engine(const game_t *game, const doc_t *d)
 {
-    out[0] = 0;
-    doc_t d;
-    if (doc_load(&d, PIN_DIR "/system/engines.json")) return;
-    int df = json_obj_get(d.js, d.t, d.n, 0, "defaults");
-    if (df >= 0) json_get_str(d.js, d.t, d.n, df, format, out, osz);
-    doc_free(&d);
-}
-
-// The engine for a format: the default if installed and playable, else the
-// installed engine with the smallest id that provides it. -1 if none.
-static int engine_for(const char *format)
-{
-    char def[72];
-    default_engine(format, def, sizeof def);
+    const char *format = game->format;
+    char def[72] = "", cart[72] = "";
+    if (d->js) {
+        int df = json_obj_get(d->js, d->t, d->n, 0, "defaults");
+        int cg = json_obj_get(d->js, d->t, d->n, 0, "games");
+        if (df >= 0) json_get_str(d->js, d->t, d->n, df, format, def, sizeof def);
+        if (cg >= 0) json_get_str(d->js, d->t, d->n, cg, game->info.id, cart, sizeof cart);
+    }
     int best = -1;
     for (int i = 0; i < n_games; i++) {
         game_t *e = &games[i];
         if (e->type != GT_ENGINE || !e->info.playable) continue;
         int ok = 0;
-        for (int k = 0; k < e->n_prov; k++) if (!strcmp(e->prov[k].format, format)) ok = 1;
+        for (int k = 0; k < e->n_prov; k++)
+            if (!strcmp(e->prov[k].format, format) && e->prov[k].api >= game->min_api) ok = 1;
         if (!ok) continue;
-        if (def[0] && !strcmp(e->info.id, def)) return i;
-        if (best < 0 || strcmp(e->info.id, games[best].info.id) < 0) best = i;
+        if (pin_engine_prefer(e->info.id, best < 0 ? 0 : games[best].info.id, cart, def)) best = i;
     }
     return best;
 }
 
+static int engine_for(const game_t *g)
+{
+    doc_t d;
+    doc_load(&d, PIN_DIR "/system/engines.json");
+    int ei = resolve_engine(g, &d);
+    doc_free(&d);
+    return ei;
+}
+
+static uint32_t choice_epoch, resolved_epoch;
 static void resolve_engines(void)
 {
+    resolved_epoch = __atomic_load_n(&choice_epoch, __ATOMIC_ACQUIRE);
+    doc_t d;
+    doc_load(&d, PIN_DIR "/system/engines.json");
     n_vis = n_needs = 0;
     for (int i = 0; i < n_games; i++) {
         game_t *g = &games[i];
         if (g->type == GT_APP && g->format[0]) {    // a data-only screensaver: usable when its engine is here
-            g->engine = engine_for(g->format);
+            g->engine = resolve_engine(g, &d);
             g->info.playable = g->engine >= 0;
         }
         if (g->type != GT_GAME) continue;
         if (g->format[0]) {
-            g->engine = engine_for(g->format);
+            g->engine = resolve_engine(g, &d);
             g->info.playable = g->engine >= 0;
+            g->info.duo = g->engine >= 0 && games[g->engine].info.duo;
             if (g->engine < 0) { needs[n_needs++] = i; continue; }
         }
         vis[n_vis++] = i;
     }
+    doc_free(&d);
 }
 
 // Grow all registry arrays together; leave the successfully scanned prefix
@@ -480,39 +541,103 @@ static int grow_registry(void)
     games = next; vis = nv; needs = nn; game_cap = cap;
     return 1;
 }
+// games/<name>/manifest.json into *g, checked as a listed game. 0 = listed.
+// Reads the card only; touches no registry state (sd-stall: the install's
+// end runs it on core 0, games_install_publish).
+static int load_entry(const char *name, game_t *g)
+{
+    char p[200];
+    snprintf(p, sizeof p, PIN_GAMES "/%s/manifest.json", name);
+    doc_t d;
+    if (doc_load(&d, p)) { st_log("games: %s: no/bad manifest", name); return -1; }
+    memset(g, 0, sizeof *g);
+    int r = parse_manifest(&d, g);
+    doc_free(&d);
+    if (r) { st_log("games: %s: %s", name, last_err); return -1; }
+    if (strcmp(g->info.id, name)) { st_log("games: %s: id mismatch", name); return -1; }
+    if (g->type == GT_BRIDGE) {                // listed, never started; without its script it is not a bridge
+        snprintf(p, sizeof p, PIN_GAMES "/%s/%s", name, g->entry);
+        if (!st_exists(p)) { st_log("games: %s: bridge script %s missing", name, g->entry); return -1; }
+    } else if (!g->format[0]) {
+        snprintf(p, sizeof p, PIN_GAMES "/%s/%s", name, g->entry);
+        g->info.playable = st_exists(p) && loader_abi_supported(g->info.sdk_api);
+    }
+    return 0;
+}
+
+// Mount, install publication and uninstall already maintain the registry.
+// A direct card edit can bypass them. Writers can run on another core.
+// Only a completed scan may consume the epoch it observed at the start.
+static uint32_t edit_epoch, scan_epoch;
+static uint64_t apps_revision = 1;
+
+uint64_t games_apps_revision(void)
+{
+    return __atomic_load_n(&apps_revision, __ATOMIC_ACQUIRE);
+}
+
+static void library_changed(void)
+{
+    __atomic_add_fetch(&apps_revision, 1, __ATOMIC_RELEASE);
+}
+static int scan_complete;
+
+void games_path_changed(const char *path)
+{
+    if (!path) return;
+    if (path[0] && path[1] == ':') {
+        if (*path != '0') return;
+        path += 2;
+    }
+    while (*path == '/') path++;
+    const char *root = PIN_DIR + 1;
+    size_t n = strlen(root);
+    if (strncasecmp(path, root, n) || (path[n] && path[n] != '/')) return;
+    path += n;
+    while (*path == '/') path++;
+    if (!strcasecmp(path, "system/engines.json")) {
+        __atomic_add_fetch(&choice_epoch, 1, __ATOMIC_RELEASE);
+        library_changed();
+        return;
+    }
+    if (*path && (strncasecmp(path, "games", 5) || (path[5] && path[5] != '/'))) return;
+    if (*path) {
+        path += 5;
+        while (*path == '/') path++;
+        const char *end = strchr(path, '/');
+        if (!end) end = path + strlen(path);
+        // The installer writes <id>.new/.verified before publishing.
+        // Neither staging nor rollback directories appear in scan().
+        // A rename to an active id notifies us of the destination too.
+        if (path[0] == '.' || (end - path >= 4 &&
+            (!strncasecmp(end - 4, ".new", 4) || !strncasecmp(end - 4, ".old", 4)))) return;
+    }
+    __atomic_add_fetch(&edit_epoch, 1, __ATOMIC_RELEASE);
+    library_changed();
+}
+
 static void scan(void)
 {
+    scan_complete = 0;
+    scan_epoch = __atomic_load_n(&edit_epoch, __ATOMIC_ACQUIRE);
     free_all();
     DIR dd;
     FILINFO fi;
     if (f_opendir(&dd, PIN_GAMES) != FR_OK) { gen++; return; }
-    while (f_readdir(&dd, &fi) == FR_OK && fi.fname[0]) {
+    int complete = 1;
+    FRESULT result;
+    while ((result = f_readdir(&dd, &fi)) == FR_OK && fi.fname[0]) {
         if (!(fi.fattrib & AM_DIR) || ends_with(fi.fname, ".new") || ends_with(fi.fname, ".old") || fi.fname[0] == '.')
             continue;
-        char p[200];
-        snprintf(p, sizeof p, PIN_GAMES "/%s/manifest.json", fi.fname);
-        doc_t d;
-        if (doc_load(&d, p)) { st_log("games: %s: no/bad manifest", fi.fname); continue; }
-        if (!grow_registry()) { doc_free(&d); st_log("games: registry allocation failed"); break; }
-        game_t *g = &games[n_games];
-        memset(g, 0, sizeof *g);
-        int r = parse_manifest(&d, g);
-        doc_free(&d);
-        if (r) { st_log("games: %s: %s", fi.fname, last_err); continue; }
-        if (strcmp(g->info.id, fi.fname)) { st_log("games: %s: id mismatch", fi.fname); continue; }
-        if (g->type == GT_BRIDGE) {                // listed, never started; without its script it is not a bridge
-            snprintf(p, sizeof p, PIN_GAMES "/%s/%s", fi.fname, g->entry);
-            if (!st_exists(p)) { st_log("games: %s: bridge script %s missing", fi.fname, g->entry); continue; }
-        } else if (!g->format[0]) {
-            snprintf(p, sizeof p, PIN_GAMES "/%s/%s", fi.fname, g->entry);
-            g->info.playable = st_exists(p) && loader_abi_supported(g->info.sdk_api);
-        }
+        if (!grow_registry()) { st_log("games: registry allocation failed"); complete = 0; break; }
+        if (load_entry(fi.fname, &games[n_games])) { complete = 0; continue; }
         n_games++;
         st_busy_tick();
     }
     f_closedir(&dd);
     resolve_engines();
     load_last_played();
+    scan_complete = complete && result == FR_OK;
     gen++;
     st_log("games: %d installed", n_games);
 }
@@ -523,6 +648,7 @@ void games_on_mount(int w)
     if (w) recover();
     scan();
     games_inbox_scan();
+    library_changed();
 }
 
 // Re-read /pinstant/games (an install by another path, or the shell asking
@@ -536,8 +662,24 @@ int games_rescan(void)
     return n_games;
 }
 
+int games_refresh(void)
+{
+    if (!storage_mounted()) return -1;
+    if (!scan_complete || scan_epoch != __atomic_load_n(&edit_epoch, __ATOMIC_ACQUIRE))
+        return games_rescan();
+    // Changing an engine pin can change Duo and playability. The
+    // manifests and decoded artwork are still valid.
+    if (resolved_epoch != __atomic_load_n(&choice_epoch, __ATOMIC_ACQUIRE)) {
+        resolve_engines();
+        gen++;
+    }
+    games_inbox_scan();
+    return n_games;
+}
+
 void games_on_unmount(void)
 {
+    scan_complete = 0;
     free_all();
     writable = 0;
     gen++;
@@ -635,6 +777,13 @@ int games_find(const char *id)
     for (int i = 0; i < n_games; i++) if (!strcmp(games[i].info.id, id)) return i;
     return -1;
 }
+// artcache.h: does the manifest name art the dashboard shows on a card?
+int games_has_own_art(const char *id)
+{
+    int i = id ? games_find(id) : -1;
+    if (i < 0) return 1;                             // not a game we know: never captured
+    return games[i].art_path[GAME_ART_CARD][0] || games[i].art_path[GAME_ART_COVER][0] || games[i].art_path[GAME_ART_HERO][0];
+}
 
 // (agent E, appmgr.c) How many installed games engine `engine_id` runs now;
 // the first one's title in title. An engine in use is not uninstalled.
@@ -643,11 +792,14 @@ int games_engine_users(const char *engine_id, char *title, int tsz)
     int e = games_find(engine_id), n = 0;
     if (title && tsz > 0) title[0] = 0;
     if (e < 0) return 0;
+    doc_t d;
+    doc_load(&d, PIN_DIR "/system/engines.json");
     for (int i = 0; i < n_games; i++)
-        if (games[i].format[0] && games[i].engine == e) {      // engine-run games and screensavers
+        if (games[i].format[0] && resolve_engine(&games[i], &d) == e) {      // engine-run games and screensavers
             if (!n && title && tsz > 0) snprintf(title, (size_t)tsz, "%s", games[i].info.title);
             n++;
         }
+    doc_free(&d);
     return n;
 }
 
@@ -656,7 +808,7 @@ int games_engine_users(const char *engine_id, char *title, int tsz)
 // at the engine for its format. Returns the engine, or 0 if none is installed.
 static game_t *arm_engine(game_t *g)
 {
-    int ei = engine_for(g->format);
+    int ei = engine_for(g);
     if (ei < 0) return 0;
     game_t *e = &games[ei];
     static struct loader_engine_req rq;
@@ -666,8 +818,10 @@ static game_t *arm_engine(game_t *g)
     memset(&rq, 0, sizeof rq);
     rq.engine_dir = edir;
     rq.engine_save_dir = esdir;
+    rq.duo = e->info.duo;  // recheck the selected engine at launch, even after a default change
     rq.format = g->format;
-    for (int k = 0; k < e->n_prov; k++) if (!strcmp(e->prov[k].format, g->format)) rq.format_api = e->prov[k].api;
+    for (int k = 0; k < e->n_prov; k++)
+        if (!strcmp(e->prov[k].format, g->format) && e->prov[k].api > rq.format_api) rq.format_api = e->prov[k].api;
     rq.game_id = g->info.id;
     rq.game_version = (uint32_t)g->info.version;
     rq.n_content = g->n_content;
@@ -710,8 +864,8 @@ int games_launch_check(const char *id)
     }
     char path[200];
     if (g->format[0]) {
-        int ei = engine_for(g->format);
-        if (ei < 0) { snprintf(last_err, sizeof last_err, "needs an engine for %s", g->format); return -1; }
+        int ei = engine_for(g);
+        if (ei < 0) { snprintf(last_err, sizeof last_err, "needs an engine for %s API %u", g->format,g->min_api); return -1; }
         snprintf(path, sizeof path, PIN_GAMES "/%s/%s", games[ei].info.id, games[ei].entry);
     } else {
         snprintf(path, sizeof path, PIN_GAMES "/%s/%s", id, g->entry);
@@ -752,7 +906,7 @@ int games_launch(const char *id)
     if (g->format[0]) {
         // 6d: run it with the engine for its format
         game_t *e = arm_engine(g);
-        if (!e) { snprintf(last_err, sizeof last_err, "needs an engine for %s", g->format); return -1; }
+        if (!e) { snprintf(last_err, sizeof last_err, "needs an engine for %s API %u", g->format,g->min_api); return -1; }
         st_log("games: launching %s with engine %s (%s)", id, e->info.id, g->format);
         r = loader_run(e->info.id, gdir, sdir, e->entry, e->info.sdk_api, err, sizeof err);
         engine_req = 0;
@@ -771,7 +925,7 @@ int games_inbox_count(void) { return inbox_n; }
 
 static int is_pkg(const char *n) { return ends_with(n, ".tar.zst") || ends_with(n, ".tar"); }
 
-int games_inbox_scan(void)
+static int inbox_count(void)
 {
     DIR dd;
     FILINFO fi;
@@ -781,6 +935,12 @@ int games_inbox_scan(void)
             if (!(fi.fattrib & AM_DIR) && is_pkg(fi.fname)) n++;
         f_closedir(&dd);
     }
+    return n;
+}
+
+int games_inbox_scan(void)
+{
+    int n = inbox_count();
     if (n != inbox_n) { inbox_n = n; gen++; }
     return n;
 }
@@ -904,7 +1064,65 @@ static struct {
     char cur[160], nw[160], old[160];
     uint32_t slow_us, units;           // the slowest single unit (the floor of a slice) and its phase
     int slow_ph;
+    char ok_ids[32][72];               // ids installed by this job (games_install_publish)
+    int n_done;
 } ij;
+
+// sd-stall: what the finished install changed, read from the card by
+// whichever core ran its last unit (core 0 since the install moved off the
+// frame), so the foreground's games_install_publish() updates the registry
+// with no card I/O instead of rescanning every game (~0.5 s on 78 games, all
+// of it inside the dashboard's present). Only the storage job touches it,
+// always under L_FS (core 0's slice, or the foreground's storage_poll).
+static struct {
+    int ready;                         // g[0..n) and inbox_n describe the card now
+    int n;
+    game_t *g;
+    int inbox_n;
+} pub;
+
+static void pub_prepare(void)
+{
+    free(pub.g);
+    memset(&pub, 0, sizeof pub);
+    if (ij.n_done && !(pub.g = calloc((size_t)ij.n_done, sizeof *pub.g))) return;
+    doc_t st;
+    int have_st = doc_load(&st, PIN_STATE) == 0;
+    int lp = have_st ? json_obj_get(st.js, st.t, st.n, 0, "last_played") : -1;
+    for (int i = 0; i < ij.n_done; i++) {
+        game_t *g = &pub.g[pub.n];
+        if (load_entry(ij.ok_ids[i], g)) { if (have_st) doc_free(&st); free(pub.g); pub.g = 0; pub.n = 0; return; }   // rescan instead
+        int64_t v;
+        if (lp >= 0 && !json_get_int(st.js, st.t, st.n, lp, g->info.id, &v)) g->info.last_played = v;
+        pub.n++;
+    }
+    if (have_st) doc_free(&st);
+    pub.inbox_n = inbox_count();
+    pub.ready = 1;
+}
+
+int games_install_publish(void)
+{
+    if (!pub.ready) { free(pub.g); memset(&pub, 0, sizeof pub); return -1; }
+    int ok = 1;
+    for (int k = 0; k < pub.n && ok; k++) {
+        int i = 0;
+        while (i < n_games && strcmp(games[i].info.id, pub.g[k].info.id)) i++;
+        if (i < n_games) for (int a = 0; a < GAME_ART_COUNT; a++) free(games[i].art_px[a]);   // the old copy's art
+        else if (grow_registry()) n_games++;
+        else { ok = 0; break; }
+        games[i] = pub.g[k];
+    }
+    free(pub.g);
+    memset(&pub, 0, sizeof pub);
+    if (!ok) return -1;                                  // (the caller rescans)
+    resolve_engines();
+    inbox_n = pub.inbox_n;
+    library_changed();
+    gen++;
+    st_log("games: %d installed", n_games);
+    return 0;
+}
 
 #define IJ_ERR(...) snprintf(ij.err, sizeof ij.err, __VA_ARGS__)
 
@@ -965,6 +1183,11 @@ static size_t ij_feed(const uint8_t *p, size_t n)
 {
     if (n > IJ_FEED) n = IJ_FEED;
     if (ij.tar_end) return n;                            // padding after the end: dropped
+    // sd-stall: one file boundary per unit (a create, or a close), so a 16 KB
+    // run of small files (seen: 216 single-sector writes, 0.9 s) is many short
+    // units, each with the card lock free in between.
+    size_t span = tar_span(&ij.tr);
+    if (span && n > span) n = span;
     int r = tar_feed(&ij.tr, p, n);
     if (r < 0) { IJ_ERR("%s", ij.s.msg[0] ? ij.s.msg : "bad tar"); ij_fail(); }
     else if (r > 0) ij.tar_end = 1;
@@ -1184,6 +1407,7 @@ static void ij_unit(void)
         snprintf(sv, sizeof sv, PIN_SAVES "/%s", ij.id);
         st_mkdir_p(sv);
         st_log("games: installed %s v%d (%d files)", ij.id, ij.version, ij.listed);
+        if (ij.n_done < 32) snprintf(ij.ok_ids[ij.n_done++], sizeof ij.ok_ids[0], "%s", ij.id);
         ij.ok = 1;
         ij.ph = IJ_END;
         return;
@@ -1235,12 +1459,13 @@ int games_install_step(uint64_t deadline_us)
         if (ij.ph < 0) {
             int fails = ij.fails;
             st_log("games: install: %u units, slowest %u us (phase %d)", ij.units, ij.slow_us, ij.slow_ph);
+            pub_prepare();
             snprintf(last_err, sizeof last_err, "%s", ij.firsterr);
             free(ij.list);
             memset(&ij, 0, sizeof ij);                   // (ph = IJ_LIST for the next job)
             return fails ? FR_INT_ERR : FR_OK;
         }
-    } while (st_us() < deadline_us);
+    } while (st_us() < deadline_us && !st_install_yield());
     return 1;
 }
 

@@ -33,6 +33,7 @@ struct su_page {
 
 extern const struct su_page su_page_home, su_page_wifi, su_page_country, su_page_text, su_page_netopt;
 extern const struct su_page su_page_quit, su_page_power;   // sysui_power.c
+extern int su_quit_hold_note;            // the Quit page says why it opened (Home held on a game that can't leave)
 extern const struct su_page su_page_engset;                // sysui_engset.c: the engine's settings
 
 void su_push(const struct su_page *p);
@@ -66,11 +67,18 @@ int  su_follow_input(struct su_follow *f, int kb_any, int pad_any);             
 #define SU_STICK_ON  20000
 #define SU_STICK_OFF 12000
 int  su_stick_pushed(int *held, int lx, int ly);
+// A contiguous group of data rows is a single spatial focus target.
+// Ordinary menu buttons still use su_list_nav directly.
+struct su_list { int active, selected; };
+int su_list_input(struct su_list *list, unsigned nav, int *focus, int first, int count, int total);
+void su_list_outline(struct surf *s, int y, int rows);
 void su_list_nav(unsigned nav, int *focus, int n);
 
 void su_devices_enter(void);
 void su_devices_input(unsigned nav);
-void su_devices_draw(struct surf *s,int y,int bottom,long t);
+int su_devices_at_top(void);
+const char *su_devices_hints(void);
+void su_devices_draw(struct surf *s,int y,int bottom,long t,int active);
 int  su_devices_animating(void);                // a Bluetooth scan is running: its spinner turns
 // Why a Bluetooth attempt failed, in plain words (stage BT_FAIL_*, the stack's code).
 void su_bt_fail_text(int stage, int code, char *out, int n);
@@ -100,8 +108,10 @@ void su_text_open_native(const char *, const char *, const char *, int, int, int
 // Now Playing card (sysui_media.c, agent D): the OS media session's player,
 // docked at the bottom of Home. Focus stops: the position bar (when the player
 // can seek), then the controls.
+int su_saver_card(struct surf *s, long now, int force);
 int  su_media_refresh(long now, int force);  // 1 = redraw (serial changed, or the position moved)
 int  su_media_present(void);
+int  su_media_editing(void);
 int  su_media_height(void);                   // 0 = no card
 int  su_media_stops(void);                    // 0..2
 unsigned su_media_input(int stop, unsigned nav, long now);   // returns the nav it didn't use

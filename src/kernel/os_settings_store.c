@@ -15,7 +15,7 @@
 void os_settings_poll(void)
 {
 #ifndef HOST
-    if (spin_live && (smp_core_id() != 1 || spin_held_by_me(L_NET) ||
+    if (spin_live && (!smp_on_fg_core() || spin_held_by_me(L_NET) ||
                       spin_held_by_me(L_FS) || spin_held_by_me(L_USB)))
         return;
 #endif
@@ -44,6 +44,8 @@ void os_settings_poll(void)
         if (js && os_settings_parse(js, len, &s) == 0 && os_settings_adopt_loaded(&s))
             written = gen = os_settings_generation();
         free(js);
+        os_settings_load_done();                       // a volume chosen before this is kept, and saved
+        gen = os_settings_generation();
     }
     if (os_settings_stored() && gen != written) {
         struct os_settings s;

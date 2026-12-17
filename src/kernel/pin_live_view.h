@@ -11,11 +11,12 @@
 #define PIN_LIVE_VIEW_H
 #include <stdint.h>
 #define PIN_LIVE_VIEW_ABI UINT32_C(0x31564C50)   /* "PLV1" */
+#define PIN_LIVE_VIEW_HAS_ART_READ 1              /* this header has art_read (OS 7) */
 
 /* pin_live_info.state */
 #define PIN_LIVE_NONE    0u      /* no game is held in memory */
 #define PIN_LIVE_FROZEN  1u      /* held in memory, not running (hold Home / Y) */
-#define PIN_LIVE_RUNNING 2u      /* running under the dashboard (reserved; not sent yet) */
+#define PIN_LIVE_RUNNING 2u      /* running under the dashboard: place() shows its live picture */
 /* pin_live_info.flags */
 #define PIN_LIVE_F_VIEW  (1u << 0)   /* place() can show its picture as a display plane */
 #define PIN_LIVE_F_STILL (1u << 1)   /* still_read(id) has its last frame */
@@ -33,6 +34,10 @@ struct pin_live_info {
 /* pin_live_place.flags */
 #define PIN_LIVE_PLACE_UNDER (1u << 0)   /* below the shell's planes: the shell commits an ARGB
                                             plane with a transparent hole over the rectangle */
+#define PIN_LIVE_PLACE_REST  (1u << 1)   /* the picture stays at this size for now (not a step of an
+                                            animation): a running game is told to render at about
+                                            this size (PIN_EV_VIEW_CHANGED). Ignored for a frozen one;
+                                            older consoles answer PIN_E_INVAL: place again without it */
 struct pin_live_place {
     uint32_t size;               /* sizeof(struct pin_live_place) */
     uint32_t flags;              /* PIN_LIVE_PLACE_* (0 = above the shell's planes) */
@@ -81,5 +86,11 @@ struct pin_live_view_api {
      * says whether it can still resume). */
     int (*still_info)(const char *id, struct pin_live_still *out);
     int (*still_read)(const char *id, void *xrgb, uint32_t cap_bytes, struct pin_live_still *out);
+    /* Appended (OS 7, auto-art): check size before calling. The picture the
+     * console keeps as card art of a game whose manifest names no card, cover
+     * or hero art: taken at a clean quit, or its suspend still. Same contract
+     * as still_read (960 x 540 today; PIN_E_NOENT none kept). xrgb 0 with
+     * cap_bytes 0 asks for the size only. */
+    int (*art_read)(const char *id, void *xrgb, uint32_t cap_bytes, struct pin_live_still *out);
 };
 #endif

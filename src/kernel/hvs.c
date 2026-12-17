@@ -12,6 +12,9 @@
 // GPL-2.0 like this project. BCM2711 = "HVS5" / VC4_GEN_5 there.
 
 #include "perf_overlay.h"
+#include "dev_overlay.h"
+#include "guide_ov.h"
+extern void osk_ov_prepare(void) __attribute__((weak));   // osk_ov.c (host tests go without)
 #include "hvs.h"
 #include "io.h"
 #include "kernel.h"
@@ -24,7 +27,9 @@
 #include "appplane.h"         // the app's plane set (agent A)
 #include "display_hold.h"
 #include "boot_motion.h"
-#include "hvsview.h"          // the view set (agent D)
+#include "hvsview.h"
+#include "scene.h"          // the view set (agent D)
+#include "fg.h"
 
 // DT bcm2711.dtsi: hvs@7e400000, reg size 0x8000. Bus 0x7exxxxxx is ARM
 // 0xFExxxxxx in the firmware's default low-peripheral mode (io.h).
@@ -129,15 +134,21 @@ static unsigned int lbm_next;             // next free LBM word while building a
 #define SLOT_WORDS  400                    // dlist words per slot (scaled planes are 17 each). Worst case
                                            // (agent A): bars 17 + YUV 32 + 4 app planes 68 + guest 34 +
                                            // overlays 2..4 51 + notice 17 + performance 17 + pointer 17 + end 1 = 254,
-                                           // + the view set (agent D), 4 planes of up to 18 = 72: 326. Two slots and
+                                           // + the view set (agent D), 4 planes of up to 18 = 72: 326, + the guide
+                                           // panel 17 (guide_ov.c): 343, + the on-screen keyboard 17 (osk_ov.c): 360, + the transfer card 17 (xfer.c): 377,
+                                           // + the guest window's glass 17 (docs/modal-apps.md "Window glass"): 394. Two slots and
                                            // the kernels (32) are 832 words; the smaller of our two possible blocks
                                            // (3072..4095, hvs_init) holds 1024.
 
 // Extra unity plane on top (hvs_set_overlay), e.g. the V3D's output.
-#define NOV 8                  // 0,1 demo; 2 log; 3 mini-dash; 4 toast; 5 pointer; 6 system-card notice; 7 performance overlay
+#define NOV 12                 // 0,1 demo; 2 log; 3 mini-dash; 4 toast; 5 pointer; 6 system-card notice; 7 performance overlay; 8 guide panel; 9 keyboard; 10 dev-build tag; 11 transfer card
 #define OV_POINTER 5
 #define OV_NOTICE 6
 #define OV_FPS 7
+#define OV_GUIDE 8             // guide_ov.c: a pinned guide, over the game and under everything else
+#define OV_DEVVER 10           // dev_overlay.c: the developer-build version tag, bottom-right
+#define OV_XFER 11             // xfer.c: the transfer card, with the toasts
+#define OV_OSK 9               // osk_ov.c: the on-screen keyboard, over the program, its guest window and the mini-dash
 static const void *ov_buf[NOV];
 static unsigned int ov_w[NOV], ov_h[NOV], ov_pitch[NOV];
 static int ov_x[NOV], ov_y[NOV];
@@ -147,8 +158,15 @@ static uint64_t t_latch;                 // counter value at the last latched fl
 // latch has not been seen yet, and the time spent waiting for latches.
 static int fr_pending;
 static uint64_t wait_ticks;
+// Pinstant Duo (duo.c): every display list built gets a number; the number
+// of the list the HVS has latched follows (hvs_latched_seq), so a program whose
+// planes ride in the next list knows when its buffer is on screen.
+static volatile uint64_t build_seq, latched_seq_v, slot_seq[2];
+static unsigned slot_off_seq(void);
 static void latched(void)
 {
+    unsigned s = slot_off_seq();
+    if (s < 2 && slot_seq[s] > latched_seq_v) latched_seq_v = slot_seq[s];
     t_latch = read_cntpct();
     if (fr_pending) { fr_pending = 0; perf_overlay_frame_latched(t_latch); }
 }
@@ -294,6 +312,19 @@ static int g_x, g_y, g_argb, g_above;
 static unsigned int __attribute__((aligned(64), section(".fbmem"))) g_black[16 * 16];
 #define G_LBM_START (TP_LBM_START + 8192)        // the scrim's (tiny) line buffer, clear of the main plane's
 
+static const void *gb_buf;                       // docs/modal-apps.md "Window glass": the window's glass
+static unsigned int gb_w, gb_h, gb_pitch;
+static int gb_x, gb_y;
+void hvs_set_guest_backdrop(const void *buf, unsigned int w, unsigned int h, unsigned int pitch_, int x, int y)
+{
+    gb_buf = buf; gb_w = buf ? w : 0; gb_h = buf ? h : 0; gb_pitch = pitch_; gb_x = x; gb_y = y;
+}
+static int backdrop_on(void)
+{
+    return gb_buf && gb_w && gb_h && gb_x >= 0 && gb_y >= 0 &&
+           gb_x + (int)gb_w <= (int)scr_w && gb_y + (int)gb_h <= (int)scr_h;
+}
+
 void hvs_set_guest(const void *buf, unsigned int w, unsigned int h, unsigned int pitch_, int x, int y,
                    int argb, unsigned int scrim_a12, int above_overlays)
 {
@@ -307,6 +338,11 @@ static int plane_guest(volatile unsigned int *d)
     if (g_scrim) {
         n += plane_vp(d, g_black, 0, 0, 16, 16, 16 * 4, scr_w, scr_h, g_scrim, G_LBM_START);
     }
+    if (g_buf && backdrop_on()) {                   // the window's glass, under it
+        int k = plane_unity_at(d + n, gb_buf, gb_x, gb_y, gb_w, gb_h, gb_pitch);
+        if (k) d[n + 2] = CTL2_ALPHA(0xFFF);        // per pixel: its rounded corners
+        n += k;
+    }
     if (g_buf && g_x >= 0 && g_y >= 0 && g_x + (int)g_w <= (int)scr_w && g_y + (int)g_h <= (int)scr_h) {
         int k = plane_unity_at(d + n, g_buf, g_x, g_y, g_w, g_h, g_pitch);
         if (g_argb && k) d[n + 2] = CTL2_ALPHA(0xFFF);   // alpha mode 0 = per pixel (pipeline)
@@ -319,9 +355,12 @@ static int plane_guest(volatile unsigned int *d)
 static const void *main_src;
 static unsigned int main_w, main_h, main_pitch;
 
+static unsigned game_inset;
+void hvs_game_inset(unsigned right) { game_inset = right; }
+
 static int plane_bars(volatile unsigned int *d)
 {
-    if (!vp_bars) return 0;                 // the viewport fills the screen
+    if (!vp_bars && !game_inset) return 0;                 // the viewport fills the screen
     lbm_next = 0;
     int n = raw_scaled(d, g_black, 0, 0, 16, 16, 16 * 4, out_w, out_h, 0xFFF);
     d[9] = vp_scaled ? 0 : BAR_LBM;
@@ -368,28 +407,42 @@ static unsigned view_alpha;
 
 // The view's planes on the real output (through the viewport), or in
 // 1920x1080 screen space (screenshots, the release copy).
-static int view_layout(struct hvs_view_plane *out, int screen_space, uint32_t lbm_base, uint32_t lbm_cap)
+static int layout(const struct app_plane_hw *in, int count, struct hvs_view_rect rect, unsigned alpha,
+                  struct hvs_view_plane *out, int screen_space, uint32_t lbm_base, uint32_t lbm_cap)
 {
-    if (!view_on || !view_n) return 0;
-    struct hvs_view_rect r = view_r;
+    struct hvs_view_rect r = rect;
     unsigned ow = scr_w, oh = scr_h;
     if (!screen_space) {
         ow = out_w; oh = out_h;
         if (!vp_scaled) { r.x += (int32_t)vp_x; r.y += (int32_t)vp_y; }
         else {
-            unsigned x0 = vp_x + (unsigned)view_r.x * vp_w / scr_w, x1 = vp_x + ((unsigned)view_r.x + view_r.w) * vp_w / scr_w;
-            unsigned y0 = vp_y + (unsigned)view_r.y * vp_h / scr_h, y1 = vp_y + ((unsigned)view_r.y + view_r.h) * vp_h / scr_h;
+            unsigned x0 = vp_x + (unsigned)rect.x * vp_w / scr_w, x1 = vp_x + ((unsigned)rect.x + rect.w) * vp_w / scr_w;
+            unsigned y0 = vp_y + (unsigned)rect.y * vp_h / scr_h, y1 = vp_y + ((unsigned)rect.y + rect.h) * vp_h / scr_h;
             r.x = (int32_t)x0; r.y = (int32_t)y0; r.w = x1 - x0; r.h = y1 - y0;
         }
     }
-    return hvsview_map(view_in, view_n, scr_w, scr_h, &r, ow, oh, view_alpha, lbm_base, lbm_cap, out);
+    return hvsview_map(in, count, scr_w, scr_h, &r, ow, oh, alpha, lbm_base, lbm_cap, out);
 }
 
-static int planes_view(volatile unsigned int *d)
+static int view_layout(struct hvs_view_plane *out, int screen_space, uint32_t base, uint32_t cap)
 {
-    struct hvs_view_plane v[APP_PLANES_MAX];
-    uint32_t base = vp_scaled ? lbm_next : VIEW_LBM_START;
-    int m = view_layout(v, 0, base, LBM_WORDS - base);
+    if (!view_on || !view_n) return 0;
+    return layout(view_in, view_n, view_r, view_alpha, out, screen_space, base, cap);
+}
+
+static int game_layout(struct hvs_view_plane *out, int screen_space)
+{
+    struct hvs_view_rect r;
+    if (!game_inset || !n_ap || !main_src || !hvsview_beside(scr_w, scr_h, game_inset, &r)) return 0;
+    // The black matte owns the first 64 words on scaled outputs.
+    uint32_t base = vp_scaled ? 64 : 0;
+    int n = layout(ap, n_ap, r, 255, out, 0, base, APP_LBM_WORDS - base);
+    if (n <= 0 || !screen_space) return n;
+    return layout(ap, n_ap, r, 255, out, 1, 0, ~0u);
+}
+
+static int emit_layout(volatile unsigned int *d, const struct hvs_view_plane *v, int m)
+{
     int n = 0;
     for (int i = 0; i < m; i++) {
         uint32_t w[HVSV_PLANE_WORDS_MAX];
@@ -399,6 +452,20 @@ static int planes_view(volatile unsigned int *d)
         if (vp_scaled) lbm_next += v[i].lbm_words;
     }
     return n;
+}
+
+static int planes_view(volatile unsigned int *d)
+{
+    struct hvs_view_plane v[APP_PLANES_MAX];
+    uint32_t base = vp_scaled ? lbm_next : VIEW_LBM_START;
+    return emit_layout(d, v, view_layout(v, 0, base, LBM_WORDS - base));
+}
+
+static int planes_game(volatile unsigned int *d)
+{
+    struct hvs_view_plane v[APP_PLANES_MAX];
+    int n = game_layout(v, 0);
+    return n > 0 ? emit_layout(d, v, n) : planes_app(d);
 }
 
 // The view set as screenshot planes, in screen space (overlay = -3).
@@ -476,7 +543,11 @@ static int main_is_yuv;
 
 static void build(int s, const void *buf)
 {
+    slot_seq[s & 1] = ++build_seq;                   // Pinstant Duo: what this list carries (hvs_latched_seq)
     perf_overlay_prepare();
+    dev_overlay_prepare();
+    guide_ov_prepare();
+    if (osk_ov_prepare) osk_ov_prepare();
     volatile unsigned int *d = DLIST + slot_off[s];
 #if USE_VDEC
     if (main_is_yuv) {
@@ -496,11 +567,15 @@ static void build(int s, const void *buf)
         }
         int n = hvs_yuv_plane((volatile uint32_t *)d, &y);
         n += planes_app(d + n);                     // agent A: the app's RGB planes over its video
+        n += plane_overlay(d + n, OV_GUIDE);
         if (!g_above) n += plane_guest(d + n);
         for (int i = 2; i < OV_POINTER; i++)
             n += plane_overlay(d + n, i);
+        n += plane_overlay(d + n, OV_XFER);
         if (g_above) n += plane_guest(d + n);
+        n += plane_overlay(d + n, OV_OSK);
         n += plane_overlay(d + n, OV_NOTICE);
+        n += plane_overlay(d + n, OV_DEVVER);
         n += plane_overlay(d + n, OV_FPS);
         n += plane_overlay(d + n, OV_POINTER);
         d[n] = CTL0_END;
@@ -511,16 +586,20 @@ static void build(int s, const void *buf)
     d += plane_bars(d);
     if (main_src) {                         // e.g. a game's GPU-rendered frame
         int n = view_under ? planes_view(d) : 0;   // agent D: a held game's picture behind the dashboard's hole
-        n += n_ap ? planes_app(d + n)       // agent A: the app's plane set
+        n += n_ap ? planes_game(d + n)       // agent A: the app's plane set
               : main_w == scr_w && main_h == scr_h
               ? plane_unity_at(d + n, main_src, 0, 0, main_w, main_h, main_pitch)
               : plane_scaled(d + n, main_src, 0, 0, main_w, main_h, main_pitch, scr_w, scr_h, 0xFFF);
         if (!view_under) n += planes_view(d + n);
+        n += plane_overlay(d + n, OV_GUIDE);      // a pinned guide (guide_ov.c) over the game
         if (!g_above) n += plane_guest(d + n);   // agent F: modal app window over the frame
         for (int i = 2; i < OV_POINTER; i++)  // debug log, the mini-dash, toasts, over the frame
             n += plane_overlay(d + n, i);
+        n += plane_overlay(d + n, OV_XFER);
         if (g_above) n += plane_guest(d + n);    // agent F: microapp window over the mini-dash
+        n += plane_overlay(d + n, OV_OSK);       // the on-screen keyboard (osk_ov.c)
         n += plane_overlay(d + n, OV_NOTICE);
+        n += plane_overlay(d + n, OV_DEVVER);
         n += plane_overlay(d + n, OV_FPS);
         n += plane_overlay(d + n, OV_POINTER);   // agent F: the pointer over everything
         d[n] = CTL0_END;
@@ -540,8 +619,11 @@ static void build(int s, const void *buf)
     if (!g_above) n += plane_guest(d + n);
     for (int i = 0; i < OV_POINTER; i++)
         n += plane_overlay(d + n, i);
+    n += plane_overlay(d + n, OV_XFER);
     if (g_above) n += plane_guest(d + n);
+    n += plane_overlay(d + n, OV_OSK);
     n += plane_overlay(d + n, OV_NOTICE);
+    n += plane_overlay(d + n, OV_DEVVER);
     n += plane_overlay(d + n, OV_FPS);
     n += plane_overlay(d + n, OV_POINTER);    // agent F: the pointer over everything
     d[n] = CTL0_END;
@@ -570,6 +652,14 @@ static int flip_queued(void)
     return 1;
 }
 static void flip_settle(void) { while (flip_queued()) ; }
+static unsigned slot_off_seq(void)
+{
+    if (ch < 0) return 2;
+    unsigned a = mmio_read(SCALER_DISPLACT(ch));
+    return a == slot_off[0] ? 0 : a == slot_off[1] ? 1 : 2;
+}
+uint64_t hvs_build_seq(void) { return build_seq; }
+uint64_t hvs_latched_seq(void) { return latched_seq_v; }
 
 // Never overwrite the list that is actually scanning out, including after
 // a previous latch timeout. The last requested slot is not proof of a latch.
@@ -607,6 +697,7 @@ static int flip_to(int s)
     last_written = off;
     uint64_t d = deadline_ms(100), retry = deadline_ms(1), entered = read_cntpct();
     int ok = 0;
+    unsigned fgd = fg_wait_begin();                  // the list is built: the other foreground core may go on (fg.h)
     for (;;) {
         if (mmio_read(SCALER_DISPLACT(ch)) == off && mmio_read(SCALER_DISPLIST(ch)) == off) { ok = 1; break; }
         if (expired(d)) break;
@@ -619,6 +710,7 @@ static int flip_to(int s)
             retry = deadline_ms(1);
         }
     }
+    fg_wait_end(fgd);
     if (displaced && fights++ < 8) dbg_loghex("hvs: firmware list displaced ours: ", foreign);
     if (ok) latched();
     __atomic_store_n(&wait_ticks, wait_ticks + (read_cntpct() - entered), __ATOMIC_RELAXED);
@@ -873,6 +965,8 @@ static int capture_guest(struct hvs_plane *p, int n, int max)
 {
     if (g_scrim && n < max)
         p[n++] = (struct hvs_plane){ g_black, 16, 16, 64, 0, 0, scr_w, scr_h, g_scrim, -2, 0 };
+    if (g_buf && backdrop_on() && n < max)
+        p[n++] = (struct hvs_plane){ gb_buf, gb_w, gb_h, gb_pitch, gb_x, gb_y, gb_w, gb_h, 0xFFF, -2, 1 };
     if (g_buf && n < max && g_x >= 0 && g_y >= 0 &&
         g_x + (int)g_w <= (int)scr_w && g_y + (int)g_h <= (int)scr_h)
         p[n++] = (struct hvs_plane){ g_buf, g_w, g_h, g_pitch, g_x, g_y, g_w, g_h, 0xFFF, -2, g_argb };
@@ -904,7 +998,14 @@ int hvs_planes(struct hvs_plane *p, int max)
     if (main_is_yuv) view = 0;
 #endif
     if (view && view_under) n = capture_view(p, n, max);
-    if (n_ap) {
+    struct hvs_view_plane v[APP_PLANES_MAX];
+    int fit = game_layout(v, 1);
+    if (fit > 0) {
+        if (n < max) p[n++] = (struct hvs_plane){ g_black, 16, 16, 64, 0, 0, scr_w, scr_h, 0xFFF, -1, 0 };
+        for (int i = 0; i < fit && n < max; ++i)
+            p[n++] = (struct hvs_plane){ (const void *)(uintptr_t)v[i].addr, v[i].sw, v[i].sh, v[i].pitch,
+                v[i].x, v[i].y, v[i].dw, v[i].dh, v[i].a12, -1, v[i].argb };
+    } else if (n_ap) {
         for (int i = 0; i < n_ap && n < max; i++, n++)
             p[n] = (struct hvs_plane){ (const void *)(uintptr_t)ap[i].addr, ap[i].sw, ap[i].sh, ap[i].pitch,
                                        ap[i].x, ap[i].y, ap[i].dw, ap[i].dh, ap[i].a12, -1, ap[i].argb };
@@ -919,10 +1020,14 @@ int hvs_planes(struct hvs_plane *p, int max)
         p[n++] = (struct hvs_plane){ last_flip, scr_w, scr_h, scr_pitch, 0, 0, scr_w, scr_h, 0xFFF, -1, 0 };
     }
     if (view && !view_under) n = capture_view(p, n, max);
+    if (main_src) n = capture_overlay(p, n, max, OV_GUIDE);
     if (!g_above) n = capture_guest(p, n, max);
     for (int i = main_src ? 2 : 0; i < OV_POINTER; i++) n = capture_overlay(p, n, max, i);
+    n = capture_overlay(p, n, max, OV_XFER);
     if (g_above) n = capture_guest(p, n, max);
+    n = capture_overlay(p, n, max, OV_OSK);
     n = capture_overlay(p, n, max, OV_NOTICE);
+    n = capture_overlay(p, n, max, OV_DEVVER);
     n = capture_overlay(p, n, max, OV_FPS);
     n = capture_overlay(p, n, max, OV_POINTER);
     return n;
@@ -1007,6 +1112,14 @@ void hvs_present_scaled(const void *buf, unsigned int w, unsigned int h, unsigne
 // Agent F (bgsched.c): when the last flip latched (microseconds of the
 // counter, 0 = none yet). Frames are 1/60 s apart on this console.
 void hvs_screen_size(unsigned *w, unsigned *h) { if (scr_w) { *w = scr_w; *h = scr_h; } }
+// The size of the picture the program on screen hands over (the source of its main plane,
+// before the HVS scales it): the bottom plane of a program's set, the GPU frame, else the screen.
+void hvs_main_source(unsigned *w, unsigned *h)
+{
+    if (n_ap) { *w = ap[0].sw; *h = ap[0].sh; }
+    else if (main_src) { *w = main_w; *h = main_h; }
+    else { *w = scr_w; *h = scr_h; }
+}
 uint64_t hvs_last_latch_us(void) { return t_latch ? t_latch * 1000000ULL / read_cntfrq() : 0; }
 
 // Agent A: the app's plane set (see hvs.h).
@@ -1045,6 +1158,7 @@ static int present_app(const struct app_plane_hw *p, int n, const struct hvs_yuv
     }
     count_frame();
     slot = inactive_slot();
+    scene_prepare();
     build(slot, 0);
     if (nowait) { flip_nowait(slot); return 1; }
     if (flip_to(slot)) retire_boot_main();
@@ -1089,6 +1203,17 @@ void hvs_release_app(void)
 // (w x h XRGB, stride bytes per row): the picture hvs_release_app() would
 // keep. Returns the planes used; 0 (dst untouched) when the app shows none
 // or only a decoded video frame, which has no CPU-readable RGB. liveview.c.
+unsigned hvs_compose_planes(void *dst, unsigned w, unsigned h, unsigned stride, const struct app_plane_hw *p, int n)
+{
+    struct hvs_plane hold[APP_PLANES_MAX];
+    unsigned m = 0;
+    for (int i = 0; i < n && i < APP_PLANES_MAX; i++) hold[m++] = (struct hvs_plane){
+        (const void *)(uintptr_t)p[i].addr, p[i].sw, p[i].sh, p[i].pitch,
+        p[i].x, p[i].y, p[i].dw, p[i].dh, p[i].a12, -1, p[i].argb};
+    if (m) display_hold_rgb(dst, w, h, stride, hold, m);
+    return m;
+}
+
 unsigned hvs_hold_compose(void *dst, unsigned w, unsigned h, unsigned stride)
 {
 #if USE_VDEC

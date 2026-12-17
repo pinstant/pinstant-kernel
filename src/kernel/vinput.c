@@ -291,6 +291,8 @@ void vin_idle(struct vin *v, uint64_t now_us)
 #ifndef VINPUT_HOST
 #include "loader.h"
 #include "loader_int.h"
+extern void osk_ov_tick(const void *front) __attribute__((weak));          // osk_ov.c, the OS keyboard
+extern int  osk_ov_mouse_button(int code, int down) __attribute__((weak));
 #include "kernel.h"
 #include "usbhid.h"
 #include "gamepad.h"
@@ -381,16 +383,6 @@ static void ensure(void) { if (!ready) vinput_init(); }
 void vinput_hw_mouse(int type, int code, int value, int value2) {
     USB_GUARD; ensure(); k_mouse(type, code, value, value2); }
 
-int vinput_mouse_drain(struct vin_ev *out, int max)
-{
-    USB_GUARD;
-    int n = mq_n < max ? mq_n : max;
-    for (int i = 0; i < n; i++) out[i] = (struct vin_ev){ mq[i].type, mq[i].code, mq[i].value, mq[i].value2 };
-    memmove(mq, mq + n, sizeof mq[0] * (size_t)(mq_n - n));
-    mq_n -= n;
-    return n;
-}
-
 void vinput_frame(struct prog *front)
 {
     USB_GUARD;
@@ -400,17 +392,20 @@ void vinput_frame(struct prog *front)
     uint64_t now = time_us();
     if (now - last_idle > 250000) { last_idle = now; vin_idle(&V, now); }
     pointer_tick(front);
+    if (osk_ov_tick) osk_ov_tick(front);                    // the OS keyboard: input, painting
     if (V.drops_total != drops_logged && now - last_drop_log > 1000000) {
         st_log("vinput: rate limit dropped %u events", (unsigned)(V.drops_total - drops_logged));
         drops_logged = V.drops_total;
         last_drop_log = now;
     }
     if (!mq_n) return;
+    for (int i = 0; i < mq_n; i++)                          // clicks on the OS keyboard are its own
+        if (mq[i].type == VEV_MOUSE_BUTTON && osk_ov_mouse_button && osk_ov_mouse_button(mq[i].code, mq[i].value)) mq[i].type = 0;
     if (front && front->app_type == PIN_APP_SHELL && !loader_overlay_active()) {
         // Games consume the assigned-P1 registry route; shell/pointer stays global.
         static const int ty[] = { 0, 0, PIN_EV_MOUSE_MOVE, PIN_EV_MOUSE_BUTTON, PIN_EV_MOUSE_WHEEL };
         for (int i = 0; i < mq_n; i++)
-            abi_event_push_ex(front, ty[mq[i].type], mq[i].code, mq[i].value, mq[i].value2, 0x80);
+            if (mq[i].type) abi_event_push_ex(front, ty[mq[i].type], mq[i].code, mq[i].value, mq[i].value2, 0x80);
     }
     mq_n = 0;
 }

@@ -111,6 +111,7 @@ int  wifi_store_known(const char *ssid);       // 1 if remembered
 int  wifi_store_names(char out[][33], int max);  // remembered SSIDs (no keys): count
 void wifi_store_autojoin(void);                // once, when the driver is up
 int  wifi_store_join(const char *ssid);        // join with the stored key: 0 started, -1 unknown, -2 refused
+int  wifi_store_get_country(char out[3]);       // the saved country: 0 found, -1 none
 int  wifi_store_set_country(const char *cc);   // sets nothing in the driver: call wifi_set_country too
 void wifi_store_set_enabled(int on);
 int  wifi_store_enabled(void);                 // 1 unless wifi.json says "enabled":false

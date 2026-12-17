@@ -98,7 +98,13 @@ the key in `sysdrive_flush`, and every stop ends in the same function,
    flush and the reset and be lost;
 3. `sysdrive_flush(15000)`: everything queued goes to the key.
 
-Then `pi_reboot` resets. `pi_reboot` is the only place a reset is armed.
+After the flush, `pi_reboot` arms a two-second guard for logging, records
+the reboot marker, drains the serial log and calls `pi_watchdog_emergency`.
+A restart from the network core works even if the foreground has stopped
+sending heartbeats. Once the terminal reset starts, another core cannot
+extend the countdown with its usual 15-second feed. The terminal loop also
+reasserts the reset if a feed was already in progress. The halt screen
+keeps its normal heartbeat until the user chooses **Start again**.
 
 | Route | How it gets there |
 |---|---|

@@ -31,6 +31,7 @@ static int said(const char *t)
     for (int i = 0; i < n_texts; i++) if (!strcmp(texts[i], t)) return 1;
     return 0;
 }
+#include "../../src/kernel/pin_dynres_abi.h"
 #define su_text rec_su_text
 #include "../../src/kernel/perf_overlay.c"
 #undef su_text
@@ -51,6 +52,9 @@ static struct { const uint32_t *px; unsigned w, h, pitch; int x, y; } plane;
 static const uint32_t *previous;
 void hvs_screen_size(unsigned *w, unsigned *h) { *w = scr_w; *h = scr_h; }
 void hvs_frame_stats(unsigned *f, unsigned *m) { stats_calls++; *f = sample_fps; *m = 16667; }
+static unsigned src_w = 1280, src_h = 720;          // what the program on screen renders
+void hvs_main_source(unsigned *w, unsigned *h) { *w = src_w; *h = src_h; }
+void hvs_output(struct hvs_output *o) { memset(o, 0, sizeof *o); o->channel = 1; o->out_w = 1920; o->out_h = 1080; }
 void hvs_set_overlay_argb(int slot, int on) { assert(slot == 7 && on == 1); argbs++; }
 void hvs_set_overlay(int slot, const void *p, unsigned w, unsigned h, unsigned pitch, int x, int y)
 {
@@ -82,6 +86,31 @@ uint32_t perf_src_temp_mc(void) { temp_calls++; return fake_temp; }
 uint32_t perf_src_throttled(void) { throttle_calls++; return fake_throttled; }
 uint32_t perf_src_clock_hz(int v3d) { clock_calls[v3d != 0]++; return fake_clock[v3d != 0]; }
 int perf_src_hidden(void) { hidden_calls++; return fake_hidden; }
+// The clock governor (docs/performance.md): a minute of Mild heating past the
+// back-off, a firmware throttle, then cooling and recovery.
+void perf_src_gov(struct perf_gov_view *v)
+{
+    memset(v, 0, sizeof *v);
+    v->have = 1; v->mode = 1; v->state = 4;
+    v->arm_lo = 1200; v->arm_hi = 2000; v->v3d_lo = 400; v->v3d_hi = 600; v->back_off_c = 75;
+    v->arm_mhz = fake_clock[0] / 1000000u; v->v3d_mhz = fake_clock[1] / 1000000u; v->temp_mc = (int)fake_temp;
+}
+unsigned perf_src_history(struct perf_hist *out, unsigned max)
+{
+    unsigned n = max < 150 ? max : 150;
+    for (unsigned i = 0; i < n; i++) {
+        int t = i < 60 ? 600 + (int)i * 3 : i < 80 ? 780 - (int)(i - 60) : 760 - (int)(i - 80) * 2;
+        int a = i < 50 ? 2000 : i < 64 ? 2000 - (int)(i - 50) * 50 : i < 100 ? 1300 : 1300 + (int)(i - 100) * 20;
+        if (a > 2000) a = 2000;
+        if (t < 600) t = 600;
+        out[i].arm = (uint16_t)a;
+        out[i].v3d = (uint16_t)(400 + (a - 1200) / 4);
+        out[i].temp_dc = (uint16_t)t;
+        out[i].marks = (uint8_t)(i >= 50 && i < 64 && (i & 1) ? PERF_HIST_GOV : i == 62 ? PERF_HIST_FW : 0);
+        out[i]._pad = 0;
+    }
+    return n;
+}
 static unsigned source_calls(void) { return counter_calls + temp_calls + throttle_calls + clock_calls[0] + clock_calls[1]; }
 static unsigned firmware_calls(void) { return temp_calls + throttle_calls + clock_calls[0] + clock_calls[1]; }
 
@@ -147,6 +176,10 @@ static void settle_sample(void)                    // two full sampler rounds, t
         fake_counters.gpu_us[0] += 25000; fake_counters.gpu_us[1] += 150000; fake_counters.gpu_us[2] += 25000;
         fake_counters.gpu_us[3] += 7500; fake_counters.gpu_jobs += 80;
         fake_counters.vblank_wait_us += 72500; fake_counters.worker_us[0] += 212500; fake_counters.worker_us[1] += 200000;
+        // cores 1-3 asleep: the game core only waits for the latch; workers 85 % and 80 % busy;
+        // with the foreground on core 3, core 1 sleeps through
+        fake_counters.idle_us[1] += fake_counters.fg_core == 1 ? 0 : 250000;
+        fake_counters.idle_us[2] += 37500; fake_counters.idle_us[3] += 50000;
         perf_overlay_sample();
     }
 }
@@ -154,6 +187,7 @@ static void realistic(void)
 {
     memset(&fake_counters, 0, sizeof fake_counters);
     fake_counters.gpu_up = 1; fake_counters.workers = 1; fake_counters.sys_busy_pct = 12;
+    fake_counters.cores = 1; fake_counters.fg_core = 1;
     fake_counters.pool_used = 182u << 20; fake_counters.pool_size = 454u << 20;
 }
 
@@ -420,7 +454,15 @@ static void test_overlay(void)
     settle_sample(); settle_sample();
     CHECK(clock_calls[0] >= 1 && clock_calls[1] >= 1);
     show();
-    CHECK(said("Core 0 system") && said("12%") && said("Core 1 main") && said("71%") && said("85%") && said("80%"));
+    CHECK(said("Core 0 chores") && said("12%") && said("Core 1 game") && said("71%") && said("Core 2 workers") && said("85%") &&
+          said("Core 3 workers") && said("80%"));
+    // the dashboard up: the foreground runs on core 3, core 1 sleeps
+    fake_counters.fg_core = 3; settle_sample(); settle_sample(); show();
+    CHECK(said("Core 1 (no game)") && said("0%") && said("Core 3 system") && said("51%") && !said("Core 1 game"));
+    // no per-core figures (single-core build): the older rows, by what they measure
+    fake_counters.cores = 0; settle_sample(); show();
+    CHECK(said("Foreground") && said("Worker 1") && said("Worker 2") && !said("Core 3 system"));
+    realistic(); settle_sample(); settle_sample();
     CHECK(said("10 / 60 / 10 %") && said("320 /s") && said("ARM 1800  V3D 500 MHz") && said("OK") && said("Bin / render / compute"));
     static const struct { uint32_t bits; const char *text; } power[] = {
         { 0x1, "Under-voltage" }, { 0x50005, "Under-voltage" }, { 0x4, "Throttled" }, { 0x2, "Frequency capped" }, { 0x8, "Frequency capped" },
@@ -430,7 +472,7 @@ static void test_overlay(void)
         settle_sample(); show();
         CHECK(said(power[i].text));
     }
-    fake_counters.workers = 0; settle_sample(); show();
+    fake_counters.workers = 0; fake_counters.cores = 0; settle_sample(); show();
     CHECK(said("--"));                                                        // no worker cores: dashes on their rows
     realistic();
     // dropping below level 3 stops the sources and forgets the old numbers
@@ -491,12 +533,57 @@ static void test_overlay(void)
     scr_w = 200; scr_h = 80; h2 = hides; perf_overlay_prepare();
     CHECK(!plane.px && hides == h2 + 1);
     scr_w = 1920; scr_h = 1080; perf_overlay_prepare();
-    CHECK(plane.px && plane.h == PANEL_H(FULL_ROWS));
+    CHECK(plane.px && plane.h == PANEL_H(FULL_ROWS + 2));
 }
 
 // Developer mode (src/net/devmode.c, remote.c) and the overlay are separate
 // switches. remote.c only tells os_settings what developer mode is; nothing
 // flows the other way. Modelled here with the real devmode rules.
+// PDR1: the scale shows in every level while reports keep coming, and goes after 3 s or a 0.
+static void test_dynres(void)
+{
+    realistic();
+    os_settings_set_perf_corner(PERF_CORNER_TOP_RIGHT);
+    for (int level = 1; level < PERF_LEVELS; level++) {
+        os_settings_set_perf_level(level);
+        perf_overlay_dynres(0, 0, 0, 0);
+        show();
+        int w0 = (int)plane.w, h0 = (int)plane.h;
+        if (level == PERF_LEVEL_FULL)      // full: always the resolution and dynamic resolution's state
+            CHECK(said("Resolution") && said("1280x720 -> 1920x1080") && said("Dynamic") && said("off") && !said("1440x810 (75%)"));
+        else CHECK(!said("Resolution") && !said("1440x810 (75%)"));
+        perf_overlay_dynres(750, 1440, 810, 350);
+        show();
+        if (level == PERF_LEVEL_FULL) {
+            CHECK(said("1440x810 -> 1920x1080") && said("75%, min 35%") && (int)plane.h == h0);
+            perf_overlay_dynres2(750, 1440, 810, 350, 812, 0);           // GPU-driven: its share of the budget
+            show();
+            CHECK(said("75%, min 35%, GPU 81%"));
+            perf_overlay_dynres2(750, 1440, 810, 350, 240, PIN_DYNRES_F_CPU_BOUND);
+            show();
+            CHECK(said("75%, min 35%, CPU-bound") && !said("75%, min 35%, GPU 24%"));
+            perf_overlay_dynres(750, 1440, 810, 350);
+        }
+        else if (level >= PERF_LEVEL_DETAIL) CHECK(said("Resolution") && said("1440x810 (75%)") && (int)plane.h == h0 + 26);
+        else if (level == PERF_LEVEL_FPS) CHECK(said("59.9 FPS  75%") && (int)plane.h == h0);
+        else CHECK(said("75% res") && (int)plane.h == h0);
+        CHECK((int)plane.w == w0 && inside_safe_area());
+        tick(3100000);                                       // no report for over 3 s: gone
+        show();
+        CHECK(!said("75% res") && !said("1440x810 (75%)") && (int)plane.h == h0);
+        if (level != PERF_LEVEL_FULL) CHECK(!said("Resolution"));
+    }
+    perf_overlay_dynres(1000, 1920, 1080, 500);
+    int dw = 0, dh = 0;
+    uint32_t sc, ww, hh;
+    uint32_t mn;
+    CHECK(perf_overlay_dynres_get(&sc, &ww, &hh, &mn) && sc == 1000 && ww == 1920 && hh == 1080 && mn == 500);
+    perf_overlay_dynres(0, 0, 0, 0);
+    CHECK(!perf_overlay_dynres_get(&sc, &ww, &hh, &mn));
+    perf_overlay_size_dyn(PERF_LEVEL_FULL, 1, &dw, &dh);
+    CHECK(dw * dh == PERF_MAX_PIXELS);
+}
+
 static void test_devmode(void)
 {
     struct { int choice, keyfile, enabled, listening; } remote = { 0, 0, 0, 0 }, was;
@@ -662,6 +749,17 @@ static void previews(const char *dir)
             snprintf(name, sizeof name, "level%d-%s-%s", level, os_settings_level_name(level), os_settings_corner_name(corner));
             write_preview(dir, name);
         }
+    // a game at a dynamic resolution (PDR1)
+    for (int level = 1; level < PERF_LEVELS; level++) {
+        os_settings_set_perf_level(level);
+        os_settings_set_perf_corner(PERF_CORNER_TOP_RIGHT);
+        perf_overlay_dynres(750, 1440, 810, 350);
+        show();
+        char name[64];
+        snprintf(name, sizeof name, "dynres-level%d-%s", level, os_settings_level_name(level));
+        write_preview(dir, name);
+    }
+    perf_overlay_dynres(0, 0, 0, 0);
     // how it steps aside: a toast in the same corner, and the open mini-dash
     os_settings_set_perf_level(PERF_LEVEL_GRAPH);
     os_settings_set_perf_corner(PERF_CORNER_TOP_RIGHT);
@@ -732,6 +830,7 @@ int main(int argc, char **argv)
     test_ring();
     test_place();
     test_overlay();
+    test_dynres();
     test_devmode();
     if (fails) { printf("%d of %d checks FAILED\n", fails, checks); return 1; }
     printf("Performance overlay PASS (%d checks): off = no plane and no work, on without developer mode, every level in "

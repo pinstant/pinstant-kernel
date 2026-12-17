@@ -20,6 +20,9 @@ _Static_assert(AUDIO_RATE == AUDIO_MONITOR_RATE, "viewer PCM rate must match fin
 // Optional in focused host mixer tests; production links audio_monitor.c.
 extern void audio_monitor_push(const int16_t *,uint32_t,uint64_t,uint32_t) __attribute__((weak));
 extern void audio_monitor_gap(void) __attribute__((weak));
+// Music visualisers' tap (audio_viz.c, MUSIC-VIZ-PLAN.md 2.2): the same played frames, with the
+// master gain to undo. Weak for focused host mixer tests, like the monitor.
+extern void audio_viz_push(const int16_t *,uint32_t,uint64_t,uint32_t,int) __attribute__((weak));
 #include "audenc.h"
 #include "soundfile.h"
 #include "audio_echo.h"
@@ -382,10 +385,24 @@ static uint64_t tick_hz(void) { return read_cntfrq(); }
 
 // Target gains from vol (0..65536) and pan (-32768..32767). Balance law:
 // centre = unity on both sides, full pan silences the other.
+// The OS's volume for one program (volume keys, volkeys.c): a gain on
+// everything it plays, its own voices and the kernel streams it feeds
+// (audio_open). Unity unless the user turned that program down or muted it.
+struct osvol_owner { const void *owner; uint32_t gain; int media; };
+static uint32_t media_gain = 65536;
+static struct osvol_owner osvol_owners[AX_GROUP_OWNERS];
+static uint32_t osvol_of(const void *owner)
+{
+    if (owner) for (int i = 0; i < AX_GROUP_OWNERS; i++) if (osvol_owners[i].owner == owner)
+        return osvol_owners[i].media ? media_gain : osvol_owners[i].gain;
+    return 65536;
+}
 static void set_gains(struct voice *p)
 {
     int pan = p->pan < -32768 ? -32768 : p->pan > 32767 ? 32767 : p->pan;
     int vol = p->vol < 0 ? 0 : p->vol > 65536 ? 65536 : p->vol;
+    const void *who = p->owner ? p->owner : p->fown;
+    if (who) vol = (int)((int64_t)vol * osvol_of(who) >> 16);
     struct group_values *g = owner_groups(p->owner, 0);
     if (g) {
         unsigned k = (p->vflags >> 8) & 3;
@@ -894,7 +911,8 @@ int audio_init(void)
     AUDIO_LOCK;
     for (int i = 0; i < AUDIO_ALLV; i++) { v[i].type = V_FREE; v[i].owner = 0; }
     for (int i = 0; i < AX_SOUNDS; i++) snd[i].owner = 0;
-    for (int i = 0; i < AX_GROUP_OWNERS; i++) flt_owners[i].owner = 0;
+    media_gain = 65536;
+    for (int i = 0; i < AX_GROUP_OWNERS; i++) flt_owners[i].owner = osvol_owners[i].owner = 0;
     gain_cur = master * 256;
     // The hardware reset is silent; keep late mixing/capture shadow in sync.
     memset(shadow,0,sizeof shadow);
@@ -1282,6 +1300,7 @@ static void pump(int from_irq)
     }
 #endif
     if (audio_monitor_push && monitor_frames) audio_monitor_push(shadow,HDA_RING_FRAMES,abs_pos,monitor_frames);
+    if (audio_viz_push && monitor_frames) audio_viz_push(shadow,HDA_RING_FRAMES,abs_pos,monitor_frames,master);
     capture_played(abs_pos, d);
     abs_pos += d;
     flt_now += d;
@@ -1601,6 +1620,7 @@ void audio_stream_set_filter_owner(int id, const void *owner)
     if (!valid(id, V_STREAM)) return;
     v[id].fown = owner;
     flt_resync(&v[id]);
+    if (osvol_of(owner) != 65536) { set_gains(&v[id]); ramp_to(&v[id], RAMP_MIN); }   // the OS volume of its program
 }
 void audio_stream_close(int id) { AUDIO_LOCK; if (valid(id, V_STREAM)) v[id].type = V_FREE; }
 
@@ -2295,6 +2315,16 @@ int ax_voice_ctl(const void *owner, int h, uint32_t op, int32_t value, uint32_t 
 
 // Has owner a voice that is playing (or starting)? bgsched.c: a background
 // instance with music keeps its ticks under overlays (docs/media-session.md).
+// Underruns of owner's streams so far (voices it holds now): what a
+// background player's deadline boost is measured by (bgsched.c, perf).
+uint32_t ax_owner_underruns(const void *owner)
+{
+    AUDIO_LOCK;
+    uint32_t n = 0;
+    for (int i = AUDIO_KVOICES; i < AUDIO_VOICES; i++)
+        if (v[i].owner == owner && v[i].type == V_STREAM) n += v[i].underruns;
+    return n;
+}
 int ax_owner_playing(const void *owner)
 {
     AUDIO_LOCK;
@@ -2303,6 +2333,84 @@ int ax_owner_playing(const void *owner)
             (v[i].state == AXS_PLAYING || v[i].state == AXS_STARTING)) return 1;
     return 0;
 }
+
+// Does owner play something that lasts now: a stream (its own or a kernel
+// stream it feeds) that has sound to put out, or a looping sound? One-shot
+// sounds (UI clicks) do not count. volkeys.c: what the volume keys follow.
+int ax_owner_streaming(const void *owner)
+{
+    AUDIO_LOCK;
+    if (!owner) return 0;
+    for (int i = 0; i < AUDIO_VOICES; i++) {
+        const struct voice *p = &v[i];
+        if (p->type == V_FREE || flt_who(p) != owner || !flt_sounding(p)) continue;
+        if (p->type == V_STREAM || (p->type == V_SAMPLE && p->loop)) return 1;
+    }
+    return 0;
+}
+
+// AUDIO_LOCK held. Re-target voices once per change, outside the sample loop.
+static void owner_retarget(const void *owner, uint32_t ramp_ms)
+{
+    for (int i = 0; i < AUDIO_VOICES; i++) {
+        struct voice *p = &v[i];
+        if (p->type == V_FREE || flt_who(p) != owner) continue;
+        if (p->after != AXA_NONE || p->state == AXS_PAUSED) continue;  // resume picks up the new gain
+        set_gains(p);
+        if (p->gstep >= 0) ramp_to(p, ramp_ms * 48);
+    }
+}
+
+static struct osvol_owner *volume_slot(const void *owner, int create)
+{
+    struct osvol_owner *slot = 0;
+    for (int i = 0; i < AX_GROUP_OWNERS; i++) {
+        if (osvol_owners[i].owner == owner) return &osvol_owners[i];
+        if (!osvol_owners[i].owner && !slot) slot = &osvol_owners[i];
+    }
+    if (!create || !slot) return 0;
+    *slot = (struct osvol_owner){owner, 65536, 0};
+    return slot;
+}
+
+int ax_owner_volume(const void *owner, uint32_t gain, uint32_t ramp_ms)
+{
+    if (!owner) return PIN_E_INVAL;
+    if (gain > 65536) gain = 65536;
+    AUDIO_LOCK;
+    struct osvol_owner *slot = volume_slot(owner, gain != 65536);
+    if (!slot) return gain == 65536 ? 0 : PIN_E_NOMEM;
+    slot->gain = gain;
+    if (!slot->media) {
+        owner_retarget(owner, ramp_ms);
+        if (gain == 65536) slot->owner = 0;
+    }
+    return 0;
+}
+
+void ax_media_owner(const void *owner, int enabled)
+{
+    if (!owner) return;
+    AUDIO_LOCK;
+    struct osvol_owner *slot = volume_slot(owner, enabled);
+    if (!slot || slot->media == !!enabled) return;
+    slot->media = !!enabled;
+    if (media_gain != slot->gain) owner_retarget(owner, 20);
+    if (!enabled && slot->gain == 65536) slot->owner = 0;
+}
+
+void ax_media_volume(uint32_t gain)
+{
+    AUDIO_LOCK;
+    if (gain > 65536) gain = 65536;
+    if (gain == media_gain) return;
+    media_gain = gain;
+    for (int i = 0; i < AX_GROUP_OWNERS; i++)
+        if (osvol_owners[i].owner && osvol_owners[i].media)
+            owner_retarget(osvol_owners[i].owner, 20);
+}
+
+uint32_t ax_owner_volume_get(const void *owner) { AUDIO_LOCK; return osvol_of(owner); }
 
 int ax_voice_state(const void *owner, int h, struct pin_voice_state *o)
 {
@@ -2345,6 +2453,7 @@ void ax_owner_gone(const void *owner)
     }
     for (int i = 0; i < AX_GROUP_OWNERS; i++) if (group_owners[i].owner == owner) group_owners[i].owner = 0;
     for (int i = 0; i < AX_GROUP_OWNERS; i++) if (flt_owners[i].owner == owner) flt_owners[i].owner = 0;   // the next program in its slot starts open
+    for (int i = 0; i < AX_GROUP_OWNERS; i++) if (osvol_owners[i].owner == owner) osvol_owners[i].owner = 0;   // ... and at full OS volume
     for (int i = 0; i < AUDIO_KVOICES; i++) if (v[i].fown == owner) { v[i].fown = 0; v[i].flt = (struct ax_flt){ 0 }; }
 }
 

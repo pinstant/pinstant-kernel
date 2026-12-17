@@ -50,7 +50,7 @@ int main(void){
  fixture();context_open();fake_context_present=0;step(0,0);panelshot("removed",720);
  CHECK(choose()==SYSUI_ACT_NONE&&!context_selected&&sysui_active(),"owner removal swallows stale activation instead of Game/Quit");
  press(0);CHECK(quit_game()==SYSUI_ACT_QUIT,"fresh Game activation still works after owner removal");
- fixture();context_open();press(K_RIGHT);press(K_LEFT);CHECK(choose()==SYSUI_ACT_CLOSED&&context_selected==11,"left/right navigate context and Apps");
+ fixture();context_open();press(K_RIGHT);CHECK(choose()==SYSUI_ACT_CLOSED&&context_selected==11,"Right in the content stays in context");
  fixture();fake_context.rows[3].flags=0;context_open();CHECK(choose()==SYSUI_ACT_CLOSED&&context_target==1,"OFF toggle queues ON");
  fixture();context_open();CHECK(sysui_frame(t,K_ESC,none)==SYSUI_ACT_CLOSED&&!context_selected,"B/Esc closes without action");t+=16;
  fixture();fake_context.count=0;context_open();panelshot("empty",720);CHECK(choose()==SYSUI_ACT_NONE,"empty snapshot has no selection");sysui_close();
@@ -84,6 +84,7 @@ int main(void){
  press(0);CHECK(choose()==SYSUI_ACT_NONE,"choices reopen on the current value");press(0);
  CHECK(sysui_frame(t,K_ESC,none)==SYSUI_ACT_NONE&&sysui_active()&&os_settings_perf_corner()==PERF_CORNER_BOTTOM_LEFT,"B cancels the choices without a change");t+=16;
  press(0);for(int n=0;n<9;n++)press(K_DOWN);for(int n=0;n<9;n++)press(K_UP);
+ press(K_DOWN); // leave the focused tab bar for the first setting
  CHECK(choose()==SYSUI_ACT_NONE,"level choices from the first row again");press(0);for(int n=0;n<9;n++)press(K_DOWN);
  CHECK(choose()==SYSUI_ACT_NONE&&os_settings_perf_level()==PERF_LEVEL_FULL,"the last choice is Everything; focus cannot run past it");
  uint32_t gen=os_settings_generation();int x,y,w,h,p,d;sysui_panel(640,720,&x,&y,&w,&h,&p,&d);

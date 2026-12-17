@@ -16,6 +16,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "dev_overlay.h"
+#include "semver.h"
 #include "sysupdate.h"
 #include "sysboot.h"
 #include "sysdrive.h"
@@ -478,6 +480,83 @@ static long os_version_num(void)
     if (nt <= 0 || json_get_int(js, t, nt, 0, "version", &v)) v = -1;
     free(js);
     return (long)v;
+}
+
+// os/current was put there by a PC (pinctl deploy-os writes "source": "pinctl"
+// and version 0): a test kernel. The store's OS is never installed over it,
+// whatever its version, or a test deploy would be "updated" away (2026-12-12:
+// an OS 7 test kernel was replaced by the store's OS 6). A store install or a
+// release package (mkbootdrive) clears it.
+static int dev_running_next;                   // this boot is a tryboot of os/next (sysupdate_dev_state)
+static int os_deployed_from_pc(void)
+{
+    size_t len;
+    char *js = st_read_file(dev_running_next ? SYSP("/os/next/os.json") : SYSP("/os/current/os.json"), 8192, &len);
+    if (!js) return 0;
+    json_tok_t t[48];
+    char src[24] = "";
+    int nt = json_parse(js, len, t, 48);
+    if (nt > 0) json_get_str(js, t, nt, 0, "source", src, sizeof src);
+    free(js);
+    return !strcmp(src, "pinctl");
+}
+
+// The OS version this kernel was built as: a kernel deployed from a PC has
+// version 0 in os.json, and "never downgrade" needs its real one. Its semver
+// (the project owner, 2026-12-12): major = the integer's line, so nothing goes backwards;
+// fixes bump minor or patch. A PC-deployed build is "<semver>-dev.<yyyymmdd>
+// +<commit>". Both come from the tree's VERSION file through build.sh, so
+// every build knows its real version (7.0.0 - 7.1.0 hard-coded "7.0.0" / 7
+// here and misnamed themselves); a build without them is refused.
+#if !defined(PIN_OS_BUILT_VERSION) || !defined(PIN_OS_BUILT_SEMVER)
+#ifdef SYSUPDATE_HOST
+#define PIN_OS_BUILT_VERSION 7               // the host harness's fixtures
+#define PIN_OS_BUILT_SEMVER "7.0.0"
+#else
+#error "PIN_OS_BUILT_VERSION / PIN_OS_BUILT_SEMVER missing: build with build.sh (it reads VERSION)"
+#endif
+#endif
+#ifndef PIN_GIT_HASH
+#define PIN_GIT_HASH ""
+#endif
+#define PIN_STR_(x) #x
+#define PIN_STR(x) PIN_STR_(x)
+// What this kernel was built as, findable in kernel8.img: mkbootdrive
+// os-package refuses a package whose --version / --version-name differ.
+const char pin_os_built_tag[] __attribute__((used)) =
+    "PINSTANT-OS-BUILT:" PIN_STR(PIN_OS_BUILT_VERSION) " " PIN_OS_BUILT_SEMVER;
+static void json_name(const char *path, char *out, size_t n);
+static void dev_os_name(char *out, size_t n)
+{
+    (void)*(volatile const char *)pin_os_built_tag;    // keeps the tag through --gc-sections
+    static const char *mon = "JanFebMarAprMayJunJulAugSepOctNovDec";
+    const char *d = __DATE__;                          // "Dec 12 2026"
+    int m = 1;
+    for (int i = 0; i < 12; i++) if (!strncmp(mon + 3 * i, d, 3)) m = i + 1;
+    snprintf(out, n, PIN_OS_BUILT_SEMVER "-dev.%.4s%02d%02d%s%s", d + 7, m, atoi(d + 4),
+             PIN_GIT_HASH[0] ? "+" : "", PIN_GIT_HASH);
+}
+
+// Settings > Developer: "Keep developer builds" (the dashboard writes
+// system/config/dev_builds.json {"keep": 0|1}; absent = on). While on, the
+// store's OS is not installed over a kernel deployed from a PC, nor the
+// store's dashboard over a dashboard version that has no store origin
+// record (pinctl deploy-shell or a copied shell). Off: normal updates, still
+// never older than what runs.
+#define DEV_BUILDS_JSON  SYSP("/system/config/dev_builds.json")
+#define DEV_STATE_JSON   SYSP("/system/config/dev_builds_state.json")
+static int keep_dev_builds(void)
+{
+    size_t len;
+    char *js = st_read_file(DEV_BUILDS_JSON, 1024, &len);
+    if (!js) return 1;
+    json_tok_t t[8];
+    int nt = json_parse(js, len, t, 8), k = 1;
+    int i = nt > 0 && t[0].type == JSON_OBJ ? json_obj_get(js, t, nt, 0, "keep") : -1;
+    if (i >= 0) { int b = 1; int64_t n = 1;
+        if (!json_bool(js, &t[i], &b)) k = b; else if (!json_get_int(js, t, nt, 0, "keep", &n)) k = n != 0; }
+    free(js);
+    return k;
 }
 
 static int id_ok(const char *id)
@@ -1041,13 +1120,45 @@ static struct {
     // plan
     char id[80];
     long have, L, osv, os_have;
+    char have_name[48], os_name[48];   // semver names (when both sides have one, they order equal integers)
     int have_origin, kind;       // kind 0 none, 1 full, 2 delta
+    int os_deployed;             // os/current came from a PC (pinctl deploy-os)
+    int keep_dev;                // Settings > Developer: keep developer builds (default on)
     char lsha[72], os_sha[72];
     bf_t f[UPD_NFILES]; int nf, i;
     int nshell;                  // f[0..nshell) = shell files, then the OS file
     // writing
     FIL w; int wopen; size_t woff;
 } bu;
+
+// The transfer card (xfer.c): "Downloading system update", then "Downloaded"
+// with "Installs at the next restart" (or why it failed).
+#ifndef SYSUPDATE_HOST
+#include "xfer.h"
+static uint32_t bu_xid;
+static void bu_xfer(uint32_t state, const char *detail)
+{
+    if (bu.st != BU_GET && bu.st != BU_WRITE && !bu_xid) return;
+    uint64_t total = 0, done = 0;
+    for (int i = 0; i < bu.nf; i++) {
+        total += (uint64_t)bu.f[i].size;
+        if (bu.st == BU_WRITE || i < bu.i) done += (uint64_t)bu.f[i].size;
+    }
+    if (bu.st == BU_GET && bu.i < bu.nf) done += bu.len;
+    if (!bu_xid) {
+        if (state != PIN_XFER_RUNNING) return;
+        bu_xid = xfer_new_id();
+    }
+    const char *what = bu.kind && bu.osv >= 0 ? "system update" : bu.osv >= 0 ? "OS update" : "dashboard update";
+    xfer_report("", bu_xid, PIN_XFER_DOWNLOAD, state, 0, done, total, what, detail);
+    if (state != PIN_XFER_RUNNING) bu_xid = 0;
+}
+#else
+static void bu_xfer(uint32_t state, const char *detail) { (void)state; (void)detail; }
+#define PIN_XFER_RUNNING 0u
+#define PIN_XFER_DONE 1u
+#define PIN_XFER_FAILED 2u
+#endif
 
 static int bu_data(http_req *r, const void *d, size_t n)
 {
@@ -1079,6 +1190,7 @@ static int bu_get(const char *url, size_t cap)
 static void bu_stop(const char *why)
 {
     if (why) sysboot_log("update: %s", why);
+    if (why) bu_xfer(PIN_XFER_FAILED, "It tries again at the next start");
     for (int i = 0; i < bu.nf; i++) { free(bu.f[i].data); bu.f[i].data = 0; }
     free(bu.buf); bu.buf = 0;
     if (bu.wopen) { f_close(&bu.w); bu.wopen = 0; }
@@ -1158,6 +1270,81 @@ void sysupdate_os_trial_forget(void)
 // trial_failed: the last boot was a tryboot of os/next that did not get
 // promoted (sysboot's marker). 1 = os/next holds a staged update whose trial
 // never ran (power went between staging and the restart): tryboot into it.
+// For the dashboard (Settings > System version rows): which of the running
+// OS and dashboard are developer builds, and whether their updates are held.
+// system/config/dev_builds_state.json, written every ordinary boot.
+// The bottom-right version tag (dev_overlay.c) while the OS or the dashboard
+// is a developer build: "OS 7.0.0-dev.20261212+948f949  |  Dash 32.0.0-dev.11n+d6c49b8",
+// both parts whenever either is a dev build. Store builds: none.
+static void json_name(const char *path, char *out, size_t n)
+{
+    size_t len;
+    out[0] = 0;
+    char *js = st_read_file(path, 16384, &len);
+    if (!js) return;
+    json_tok_t *t = malloc(sizeof(json_tok_t) * 1024);   // a shell manifest is ~200 tokens
+    int nt = t ? json_parse(js, len, t, 1024) : -1;
+    if (nt > 0) json_get_str(js, t, nt, 0, "version_name", out, n);
+    free(t);
+    free(js);
+}
+// The semver names of the running OS and dashboard: a developer build's is
+// marked as a prerelease ("7.0.0-dev.20261212+948f949"; a dashboard whose
+// manifest has a plain "32.0.0" shows "32.0.0-dev").
+static void dev_names(int os_dev, int shell_dev, const char *id, long shell_v, char *osn, char *dn, size_t n)
+{
+    if (os_dev) dev_os_name(osn, n);
+    else json_name(dev_running_next ? SYSP("/os/next/os.json") : SYSP("/os/current/os.json"), osn, n);
+    if (!osn[0]) snprintf(osn, n, "%ld", os_version_num());
+    dn[0] = 0;
+    if (id && id[0] && shell_v > 0) {
+        char p[200];
+        snprintf(p, sizeof p, SHELLS_DIR "/%s/%ld/manifest.json", id, shell_v);
+        json_name(p, dn, n);
+        if (!dn[0]) snprintf(dn, n, "%ld", shell_v);
+        if (shell_dev && !strchr(dn, '-') && semver_is(dn)) { size_t l = strlen(dn); snprintf(dn + l, n - l, "-dev"); }
+    }
+}
+static void dev_tag_set(int os_dev, int shell_dev, const char *id, long shell_v, const char *osn, const char *dn)
+{
+#ifdef SYSUPDATE_HOST
+    (void)os_dev; (void)shell_dev; (void)id; (void)shell_v; (void)osn; (void)dn;
+#else
+    (void)id;
+    if (!os_dev && !shell_dev) { dev_overlay_set(""); return; }
+    char t[128];
+    int k = snprintf(t, sizeof t, "OS %s", osn[0] ? osn : "?");
+    if (shell_v > 0 && k > 0 && k < (int)sizeof t)
+        snprintf(t + k, sizeof t - (size_t)k, "  |  Dash %s", dn[0] ? dn : "?");
+    dev_overlay_set(t);
+#endif
+}
+
+static int shell_choice(char *id, size_t n, int *pinned);
+void sysupdate_dev_state(int tryboot)
+{
+    if (!sysdrive_mounted()) return;
+    dev_running_next = tryboot != 0;
+    char id[80], sha[72], js[320];
+    int pinned = 0, shell_dev = 0;
+    long shell_v = 0;
+    id[0] = 0;
+    if (shell_choice(id, sizeof id, &pinned) == 0) {
+        char store[200];
+        long v = installed_version(id);
+        sysupdate_store_url(store, sizeof store);
+        shell_dev = v > 0 && origin_get(id, v, store, sha) != 0;
+        shell_v = v;
+    }
+    int os_dev = os_deployed_from_pc();
+    char osn[48], dn[48];
+    dev_names(os_dev, shell_dev, shell_v > 0 ? id : 0, shell_v, osn, dn, sizeof osn);
+    int n = snprintf(js, sizeof js, "{\"os_dev\": %d, \"shell_dev\": %d, \"keep\": %d, \"os_name\": \"%s\", \"shell_name\": \"%s\"}\n",
+                     os_dev, shell_dev, keep_dev_builds(), osn, dn);
+    if (n > 0 && n < (int)sizeof js) st_write_atomic(DEV_STATE_JSON, js, (size_t)n);
+    dev_tag_set(os_dev, shell_dev, shell_v > 0 ? id : 0, shell_v, osn, dn);
+}
+
 int sysupdate_os_boot(int trial_failed)
 {
     long v, fv;
@@ -1260,13 +1447,17 @@ static int bu_plan(char *js, size_t len, int pinned)
             sysboot_log("update: %s: nothing on the store%s%s", bu.id, err[0] ? ": " : "", err);
         } else {
             bu.L = (long)L;
+            char lname[48] = "";
+            json_get_str(js, t, nt, lt, "version_name", lname, sizeof lname);
             json_get_str(js, t, nt, fu, "sha256", bu.lsha, sizeof bu.lsha);
             for (char *q = bu.lsha; *q; q++) if (*q >= 'A' && *q <= 'F') *q = (char)(*q - 'A' + 'a');
             int dl = json_obj_get(js, t, nt, sh, "deltas");
             int nd = dl >= 0 && t[dl].type == JSON_ARR ? t[dl].size : 0;
-            if (failed_has(bu.id, bu.L, bu.lsha)) {
+            if (bu.keep_dev && bu.have > 0 && !bu.have_origin) {
+                sysboot_logq("update: %s %ld is a developer build (no store record): updates held (Settings > Developer)", bu.id, bu.have);
+            } else if (failed_has(bu.id, bu.L, bu.lsha)) {
                 sysboot_log("update: %s %ld failed to start here before: not installing it again", bu.id, bu.L);
-            } else if (bu.L > bu.have) {
+            } else if (semver_newer(bu.L, lname, bu.have, bu.have_name)) {
                 if (nd > 0 && nd < UPD_NFILES && bu.have > 0 && !nodelta(bu.have, bu.L)) {
                     bu.kind = 2;
                     for (int i = 0; i < nd; i++) if (bf_add(js, t, nt, json_arr_get(t, nt, dl, i))) { bu.nf = 0; bu.kind = 0; break; }
@@ -1289,13 +1480,16 @@ static int bu_plan(char *js, size_t len, int pinned)
     }
     bu.nshell = bu.nf;
     int os = json_obj_get(js, t, nt, 0, "os");
-    if (os >= 0 && t[os].type == JSON_OBJ && !os_held) {
+    if (os >= 0 && t[os].type == JSON_OBJ && !os_held && bu.os_deployed && bu.keep_dev) {
+        sysboot_logq("update: os/current is a developer build (deployed from a PC): updates held (Settings > Developer)");
+    } else if (os >= 0 && t[os].type == JSON_OBJ && !os_held) {
         int up = json_obj_get(js, t, nt, os, "update"), b = 0;
         int lt = json_obj_get(js, t, nt, os, "latest");
         int fu = lt >= 0 && t[lt].type == JSON_OBJ ? json_obj_get(js, t, nt, lt, "full") : -1;
         int64_t v = -1;
-        if (lt >= 0 && t[lt].type == JSON_OBJ) json_get_int(js, t, nt, lt, "version", &v);
-        if (up >= 0 && !json_bool(js, &t[up], &b) && b && fu >= 0 && v > bu.os_have) {
+        char vname[48] = "";
+        if (lt >= 0 && t[lt].type == JSON_OBJ) { json_get_int(js, t, nt, lt, "version", &v); json_get_str(js, t, nt, lt, "version_name", vname, sizeof vname); }
+        if (up >= 0 && !json_bool(js, &t[up], &b) && b && fu >= 0 && semver_newer((long)v, vname, bu.os_have, bu.os_name)) {
             if (bf_add(js, t, nt, fu) == 0) {
                 bu.osv = (long)v;
                 snprintf(bu.os_sha, sizeof bu.os_sha, "%s", bu.f[bu.nf - 1].sha);
@@ -1330,13 +1524,28 @@ static int shell_choice(char *id, size_t n, int *pinned)
 }
 
 #ifdef SYSUPDATE_HOST
+// Host test: the semver names of what is installed, for the next test_plan.
+static char test_os_name[48], test_shell_name[48];
+void sysupdate_test_names(const char *os_name, const char *shell_name)
+{
+    snprintf(test_os_name, sizeof test_os_name, "%s", os_name ? os_name : "");
+    snprintf(test_shell_name, sizeof test_shell_name, "%s", shell_name ? shell_name : "");
+}
 // Host test: what the boot check would fetch for a store's answer.
 // bit 0 = a dashboard, bit 1 = an OS.
 int sysupdate_test_plan(const char *answer, long shell_have, long os_have)
 {
     snprintf(bu.id, sizeof bu.id, "org.pinstant.dashboard");
     snprintf(bu.store, sizeof bu.store, "http://store.test");
-    bu.have = shell_have; bu.have_origin = 1; bu.os_have = os_have;
+    // test codes: shell_have < 0 = that version with no store record (a
+    // developer build); os_have -2 = a PC-deployed kernel, -3 = the same with
+    // "Keep developer builds" off (it then counts as PIN_OS_BUILT_VERSION)
+    bu.have = shell_have < 0 ? -shell_have : shell_have; bu.have_origin = shell_have >= 0;
+    bu.os_have = os_have; bu.os_deployed = os_have == -2 || os_have == -3; bu.keep_dev = os_have != -3;
+    if (os_have == -2) bu.os_have = 0;
+    if (os_have == -3) bu.os_have = PIN_OS_BUILT_VERSION;
+    snprintf(bu.os_name, sizeof bu.os_name, "%s", test_os_name);
+    snprintf(bu.have_name, sizeof bu.have_name, "%s", test_shell_name);
     bu.L = -1; bu.kind = 0; bu.nf = 0; bu.osv = -1;
     size_t n = strlen(answer);
     char *js = malloc(n + 1);
@@ -1357,6 +1566,17 @@ static void bu_start(void)
     char sha[72];
     bu.have_origin = bu.have > 0 && origin_get(bu.id, bu.have, bu.store, sha) == 0;
     bu.os_have = os_version_num();
+    bu.os_deployed = os_deployed_from_pc();
+    bu.keep_dev = keep_dev_builds();
+    if (bu.os_deployed && bu.os_have < PIN_OS_BUILT_VERSION) bu.os_have = PIN_OS_BUILT_VERSION;   // never older than this kernel
+    if (bu.os_deployed) dev_os_name(bu.os_name, sizeof bu.os_name);
+    else json_name(SYSP("/os/current/os.json"), bu.os_name, sizeof bu.os_name);
+    bu.have_name[0] = 0;
+    if (bu.have > 0) {
+        char mp[200];
+        snprintf(mp, sizeof mp, SHELLS_DIR "/%s/%ld/manifest.json", bu.id, bu.have);
+        json_name(mp, bu.have_name, sizeof bu.have_name);
+    }
     snprintf(bu.hdr, sizeof bu.hdr, "X-Pinstant-ABI: %d.%d\r\n", PIN_ABI_MAJOR, PIN_ABI_MINOR);
     char url[640];
     if (bu.os_have >= 0)
@@ -1389,6 +1609,7 @@ static void bu_write_pending(void)
     for (int i = 0; i < bu.nf; i++) tot += (uint64_t)bu.f[i].size;
     if (bu.kind) sysboot_log("update: %s %ld downloaded (%llu bytes); installs at the next boot", bu.id, bu.L, (unsigned long long)tot);
     if (bu.osv >= 0) sysboot_log("update: OS %ld downloaded; installs (tryboot) at the next boot", bu.osv);
+    bu_xfer(PIN_XFER_DONE, "Installs at the next restart");
     bu_stop(0);
 }
 
@@ -1439,6 +1660,7 @@ void sysupdate_frame(void)
         return;
     }
     case BU_GET: {
+        bu_xfer(PIN_XFER_RUNNING, 0);
         if (!bu.done) return;
         bf_t *f = &bu.f[bu.i];
         if (bu.err || bu.r.status != 200) {
@@ -1467,6 +1689,7 @@ void sysupdate_frame(void)
         return;
     }
     case BU_WRITE: {                        // one chunk per frame
+        bu_xfer(PIN_XFER_RUNNING, "Saving...");
         if (sysdrive_write_pending()) return;   // the last chunk is still going to the key (FatFs may read)
         bf_t *f = &bu.f[bu.i];
         char p[120];
@@ -1492,13 +1715,35 @@ void sysupdate_frame(void)
 }
 
 // ---- next boot: install what is waiting ---------------------------------------
+// Put a staged folder in dest's place: dest -> dest.old, staged -> dest, then
+// drop .old; a failed rename puts dest back. A power cut leaves either the
+// old folder, or "<v>.old" with no <v>: sysboot lists integer names only, so
+// .old never runs (the previous version does) and the next swap clears it.
+static int swap_in(const char *staged, const char *dest)
+{
+    char old[220];
+    snprintf(old, sizeof old, "%s.old", dest);
+    st_rm_rf(old);
+    int had = st_exists(dest);
+    if (had && f_rename(dest, old) != FR_OK) return PIN_E_IO;
+    if (f_rename(staged, dest) != FR_OK) { if (had) f_rename(old, dest); return PIN_E_IO; }
+    if (had) st_rm_rf(old);
+    return 0;
+}
+// how "local": a package pinctl deploy-shell staged (store "pinctl"). It
+// always replaces the version folder (a local build of the same version
+// usually has a different manifest, but a damaged folder may not), has no
+// store origin (so it counts as a developer build), and clears that
+// version's failed mark and parked copy so it is tried again.
 static int place_version(const char *id, long v, const char *staged, const char *store, const char *sha, const char *how)
 {
     char parent[160], dest[200], a[240];
+    int local = !strcmp(how, "local");
     snprintf(parent, sizeof parent, SHELLS_DIR "/%s", id);
     snprintf(dest, sizeof dest, "%s/%ld", parent, v);
     if (st_mkdir_p(parent) != FR_OK) return PIN_E_IO;
-    if (st_exists(dest)) {
+    int had = st_exists(dest);
+    if (had && !local) {
         size_t n1 = 0, n2 = 0;
         snprintf(a, sizeof a, "%s/manifest.json", dest);
         char *m1 = st_read_file(a, 256 * 1024, &n1);
@@ -1513,10 +1758,16 @@ static int place_version(const char *id, long v, const char *staged, const char 
             return 0;
         }
         sysboot_log("update: %s %ld here differs from the store's %ld: replaced by the store's", id, v, v);
-        if (st_rm_rf(dest) != FR_OK) return PIN_E_IO;
     }
-    if (f_rename(staged, dest) != FR_OK) { st_rm_rf(staged); return PIN_E_IO; }
-    origin_put(id, v, store, sha, how);
+    if (swap_in(staged, dest)) { st_rm_rf(staged); return PIN_E_IO; }
+    if (!local) { origin_put(id, v, store, sha, how); return 0; }
+    origin_path(a, sizeof a, id, v, "origin");
+    f_unlink(a);
+    origin_path(a, sizeof a, id, v, "failed");
+    f_unlink(a);
+    snprintf(a, sizeof a, "%s.bad", dest);
+    st_rm_rf(a);
+    sysboot_log("update: %s %ld from pinctl %s (no store origin: a developer build)", id, v, had ? "replaced the one here" : "installed");
     return 0;
 }
 
@@ -1727,7 +1978,7 @@ int sysupdate_apply_pending(char *id_out, size_t idn, long *v_out)
                 snprintf(p, sizeof p, UPD_DIR "/%s", fn);
                 r = unpack_pkg(p, TMP_UNPACK, id, "shell", &got, 0, 0, why, sizeof why);
                 if (!r && got != v) { r = PIN_E_INVAL; snprintf(why, sizeof why, "package is version %ld, wanted %lld", got, (long long)v); }
-                if (!r) r = place_version(id, got, TMP_UNPACK, store, sha, "full");
+                if (!r) r = place_version(id, got, TMP_UNPACK, store, sha, !strcmp(kind, "local") ? "local" : "full");
                 st_rm_rf(TMP_UNPACK);
             }
             if (r) sysboot_log("update: %s %lld not installed: %s (%d)", id, (long long)v, why, r);

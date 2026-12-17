@@ -14,6 +14,7 @@
 #include <string.h>
 #include <stdarg.h>
 #include "scrsave.h"
+#include "pin_abi.h"
 #include "loader.h"
 #include "loader_int.h"
 #include "storage_int.h"
@@ -32,6 +33,22 @@ uint64_t host_us;                                   // read by the shim's read_c
 struct prog *cur;
 static struct prog shell_p, saver_p;
 static int quiet = 1;
+static const char *config;
+static int playing, exercise, commands;
+int media_get(const char *app, struct pin_media_status *out, uint64_t now)
+{
+    (void)app; (void)now;
+    out->state = playing ? PIN_MEDIA_PLAYING : PIN_MEDIA_STOPPED;
+    return playing ? 0 : -1;
+}
+int media_send(const char *app, int trusted, uint32_t source, uint32_t cmd, int64_t arg, const void *data, uint32_t len)
+{
+    (void)app; (void)arg; (void)data; (void)len;
+    CHECK(trusted && source == PIN_MEDIA_SRC_OS, "saver owns transport");
+    CHECK(cmd == ((commands & 1) ? PIN_MEDIA_CMD_NEXT : PIN_MEDIA_CMD_PREV), "track direction");
+    commands++;
+    return 0;
+}
 void st_log(const char *fmt, ...)
 {
     if (quiet) return;
@@ -43,20 +60,22 @@ void *st_read_file(const char *path, size_t max, size_t *n)
 {
     (void)path; (void)max;
     const char *js = "{\"timeout_min\": 1, \"choice\": \"random\"}";
+    if (config) js = config;
     char *b = malloc(strlen(js) + 1);
     strcpy(b, js);
     *n = strlen(js);
     return b;
 }
 int storage_mounted(void) { return 1; }
-int games_all_count(void) { return 1; }
-int games_find(const char *id) { return strcmp(id, "org.test.saver") ? -1 : 0; }
+static int music_installed;
+int games_all_count(void) { return 1 + music_installed; }
+int games_find(const char *id) { return !strcmp(id, "org.test.saver") ? 0 : music_installed && !strcmp(id, "org.test.music") ? 1 : -1; }
 int games_saver_engine(int i, const char **run_id, const char **entry) { (void)i; (void)run_id; (void)entry; return 0; }
 int games_internal(int i, game_info_t *info, const char **entry, int *type, uint64_t *perms)
 {
     (void)perms;
-    if (i != 0) return -1;
-    if (info) { memset(info, 0, sizeof *info); strcpy(info->id, "org.test.saver"); info->playable = 1; strcpy(info->category, "Screen savers"); }
+    if (i < 0 || i >= games_all_count()) return -1;
+    if (info) { memset(info, 0, sizeof *info); strcpy(info->id, i ? "org.test.music" : "org.test.saver"); info->music_viz = i; info->playable = 1; strcpy(info->category, "Screen savers"); }
     if (entry) *entry = "game.elf";
     if (type) *type = 3;
     return 0;
@@ -67,6 +86,9 @@ void wifi_kernel_frame(void) { }
 void net_status(struct net_status *s) { memset(s, 0, sizeof *s); }
 void audio_mute(int on) { (void)on; }
 
+static int tap_clears, revealed;
+void inputdev_clear_taps(void) { tap_clears++; }
+void abi_display_reveal(struct prog *p) { if (p == &shell_p) revealed++; }
 static int shown_shell;                              // abi_display_restore(shell) calls
 void abi_display_restore(struct prog *p) { if (p == &shell_p) shown_shell++; }
 
@@ -99,9 +121,32 @@ static void saver_pause(void)
 {
     host_us += 16000;
     saver_frames++;
+    if (exercise && saver_frames == 2) {
+        static const int nav[] = {0x52, PIN_PAD_DOWN, PIN_PAD_UP, 0x51};
+        static const int tracks[] = {0x50, 0x4f, PIN_PAD_LB, PIN_PAD_RB};
+        int i = exercise - 1;
+        CHECK(shown_shell == 0 && !ev_resumed, "no intermediate wake or flash");
+        CHECK(!strcmp(scrsave_running_id(), (i & 1) ? "org.test.music" : "org.test.saver"), "ordered member at step %d", i);
+        if (i < 4) {
+            int pad = i >= 2;
+            int type = pad ? PIN_EV_PAD_BUTTON : PIN_EV_KEY_DOWN;
+            int release = pad ? PIN_EV_PAD_BUTTON : PIN_EV_KEY_UP;
+            CHECK(scrsave_event(&saver_p, type, tracks[i], pad, 0), "transport consumed");
+            scrsave_event(&saver_p, type, tracks[i], pad, 0);
+            scrsave_event(&saver_p, release, tracks[i], 0, 0);
+            CHECK(!saver_p.kill_req && commands == i + 1, "track changed once without exit");
+            pad = i == 1 || i == 2;
+            CHECK(scrsave_event(&saver_p, pad ? PIN_EV_PAD_BUTTON : PIN_EV_KEY_DOWN, nav[i], pad, 0), "shader control consumed");
+            scrsave_event(&saver_p, pad ? PIN_EV_PAD_BUTTON : PIN_EV_KEY_UP, nav[i], 0, 0);
+            exercise++;
+        } else {
+            exercise = 0;
+            scrsave_event(&saver_p, PIN_EV_KEY_DOWN, 4, 0, 0);
+        }
+    }
     if (key_at_frame >= 0 && saver_frames >= key_at_frame) {   // poll_input: a key -> event_push -> scrsave_event
         key_at_frame = -1;
-        scrsave_event(&saver_p, 1 /* KEY_DOWN */, 0, 0);
+        scrsave_event(&saver_p, 1 /* KEY_DOWN */, 4, 0, 0);
     }
     if (remote_wake_at_frame >= 0 && saver_frames >= remote_wake_at_frame) {
         remote_wake_at_frame = -1;
@@ -146,7 +191,7 @@ int loader_run_saver(const char *id, const char *dir, const char *save_dir, cons
     (void)id; (void)dir; (void)save_dir; (void)entry; (void)args; (void)err; (void)es;
     memset(&saver_p, 0, sizeof saver_p);
     saver_p.slot = SLOT_SAVER;
-    strcpy(saver_p.id, "org.test.saver");
+    strcpy(saver_p.id, id);
     getcontext(&saver_ctx);
     saver_ctx.uc_stack.ss_sp = saver_stack;
     saver_ctx.uc_stack.ss_size = sizeof saver_stack;
@@ -182,7 +227,7 @@ static void reset(void)
     saver_teardowns = 0;
     key_at_frame = -1;
     remote_wake_at_frame = -1;
-    scrsave_event(&shell_p, 1, 0, 0);                // the user was just here
+    scrsave_event(&shell_p, 1, 4, 0, 0);                // the user was just here
 }
 
 // Run the shell until the screensaver starts (timeout 1 min).
@@ -298,6 +343,49 @@ int main(void)
     CHECK(code == -9, "preview woken by a key returns -9, got %d", code);
     CHECK(ev_tick == 0, "no ticks in a preview, got %d", ev_tick);
     CHECK(ev_resumed == 1 && !scrsave_running(), "preview ended");
+
+    reset();
+    CHECK(scrsave_visualiser(&shell_p) < 0 && !scrsave_running() && !saver_teardowns,
+          "without a visualiser, never substitute a regular screensaver");
+    music_installed = 1;
+    for (int game = 0; game <= 1; game++) {
+        reset();
+        if (game) shell_p.slot = SLOT_GAME;
+        key_at_frame = 200;
+        struct prog browser = {0};
+        browser.slot = SLOT_MICRO;
+        if (!game) cur = &browser;
+        revealed = tap_clears = 0;
+        CHECK(scrsave_visualiser(&shell_p) == 0 && !strcmp(saver_p.id, "org.test.music"),
+              "manual visualiser works independently of idle settings");
+        CHECK(!ev_tick && !ev_resumed && !shown_shell && revealed && !scrsave_running() &&
+              cur == (game ? &shell_p : &browser), "restore the panel caller without resuming the owner");
+        CHECK(tap_clears, "discard player snapshot presses before returning");
+        cur = &shell_p;
+    }
+
+    config = "{\"timeout_min\":1,\"rotation\":[\"missing\",\"org.test.saver\",\"org.test.music\"],\"audio_rotation\":[\"org.test.saver\",\"org.test.music\"]}";
+    reset();
+    exercise = 1;
+    scrsave_run(&shell_p, "org.test.saver", 1);
+    CHECK(saver_teardowns == 5 && commands == 4 && ev_resumed == 1 && !scrsave_running(),
+          "switching keeps the owner parked until normal wake");
+    reset();
+    playing = 1;
+    CHECK(idle_until_saver() && !strcmp(scrsave_running_id(), "org.test.music"), "audio rotation filters ordinary members");
+    scrsave_wake_any("back");
+    reset();
+    config = "{\"rotation\":[],\"audio_rotation\":[]}";
+    CHECK(scrsave_visualiser(&shell_p) < 0 && !saver_teardowns, "explicit empty audio list remains empty");
+    CHECK(scrsave_run(&shell_p, 0, 0) < 0 && !saver_teardowns, "no random fallback");
+    key_at_frame = 10;
+    scrsave_run(&shell_p, "org.test.music", 1);
+    CHECK(saver_teardowns == 1, "preview outside both lists");
+    reset();
+    playing = 0;
+    config = "{\"timeout_min\":1,\"rotation\":[\"org.test.music\"],\"audio_rotation\":[]}";
+    CHECK(idle_until_saver() && !strcmp(scrsave_running_id(), "org.test.music"), "silent reactive idle saver");
+    scrsave_wake_any("back");
 
     printf("scrsave bgtick: %d checks, %d failed\n", checks, fails);
     return fails ? 1 : 0;

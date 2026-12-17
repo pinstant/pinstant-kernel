@@ -327,12 +327,18 @@ void pin_shell_download_status(const char *id, struct pin_dl_status *o) { (void)
 // every installed app is native (format "").
 int pin_shell_format_count(void) { return 0; }
 int pin_shell_format_get(int i, struct pin_format_info *o) { (void)i; (void)o; return -1; }
+int pin_shell_game_set_engine(const char *id, const char *e) { (void)id; (void)e; return -1; }
 int pin_shell_format_set_default(const char *f, const char *e) { (void)f; (void)e; return -1; }
 int pin_shell_store_engine_for(const char *f, char *id, int n) { (void)f; if (id && n > 0) id[0] = 0; return -1; }
 // Systems and tags (6e, pin_shell.h 0.5): no engines yet, so no systems;
 // every installed game is native.
 int pin_shell_system_count(void) { return 0; }
 int pin_shell_system_get(int i, struct pin_system_info *o) { (void)i; (void)o; return -1; }
+struct pin_image pin_shell_provider_art(const char *format, const char *engine, int kind)
+{
+    (void)format; (void)engine; (void)kind;
+    return (struct pin_image){ 0, 0, 0 };
+}
 struct pin_image pin_shell_system_art(int i, int kind) { struct pin_image g = { 0, 0, 0 }; (void)i; (void)kind; return g; }
 int pin_shell_app_tags(int i, char (*t)[33], int max)
 {

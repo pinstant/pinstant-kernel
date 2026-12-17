@@ -415,6 +415,9 @@ static int dec_generic(struct pad *p, const uint8_t *d, unsigned n, struct pad_s
 }
 
 extern void input_note_pad(int pad_kind) __attribute__((weak));   // usbhid.c; a host test may provide its own
+extern uint32_t guide_ov_pad(int slot, uint32_t buttons) __attribute__((weak));   // guide_ov.c; host tests go without
+extern uint32_t osk_ov_pad(int slot, uint32_t buttons, int16_t *axes, int naxes) __attribute__((weak));   // osk_ov.c (the OS keyboard)
+extern void inputhint_note(int device, int pad_kind, int swapped) __attribute__((weak));   // HNT1 (inputhint.c)
 static uint32_t swap_face(uint32_t b)
 {
     uint32_t m = B(PAD_A) | B(PAD_B) | B(PAD_X) | B(PAD_Y);
@@ -458,6 +461,7 @@ void gamepad_report(int slot, const uint8_t *d, unsigned n)
     // exactly as a USB one does.
     if (used) last_swap = p->swap;
     if (used && input_note_pad) input_note_pad(p->kind);
+    if (used && inputhint_note) inputhint_note(2 /* PIN_HINT_DEV_PAD */, p->kind, p->swap);
     commit(slot, &s);
 #ifndef HOST
     // A single DS4 report can contain stick/button changes and mouse motion.
@@ -477,6 +481,10 @@ static void commit(int slot, struct pad_state *sp)
         if (s.axis[PAD_AX_LT] > 16384) s.buttons |= B(PAD_LT); else if (p->kind != PAD_KIND_GENERIC || p->analog_triggers) s.buttons &= ~B(PAD_LT);
         if (s.axis[PAD_AX_RT] > 16384) s.buttons |= B(PAD_RT); else if (p->kind != PAD_KIND_GENERIC || p->analog_triggers) s.buttons &= ~B(PAD_RT);
     }
+    // A pinned guide's Select combos (guide_ov.c) never reach apps.
+    if (guide_ov_pad) s.buttons = guide_ov_pad(slot, s.buttons);
+    // The on-screen keyboard, while it is up, takes every button but Guide and the sticks.
+    if (osk_ov_pad) s.buttons = osk_ov_pad(slot, s.buttons, s.axis, PAD_NAXES);
     uint32_t ch = s.buttons ^ p->st.buttons;
     for (int b = 0; b < PAD_NBUTTONS; b++) {
         if (!(ch & B(b))) continue;

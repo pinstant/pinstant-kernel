@@ -1,0 +1,5 @@
+{
+  "manifest": {"id":"org.pinstant.ps101","title":"Pinstant PS101","type":"firmware","version":1},
+  "build": {"lang":"c"},
+  "profiles": {"ps101": {}}
+}

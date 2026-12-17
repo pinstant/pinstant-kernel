@@ -1,6 +1,7 @@
 // The physical identity and the assigned player are deliberately independent.
 // All writers/readers inherit USB; callers must not acquire NET underneath it.
 // GPL-2.0-or-later.
+#include "oskeys.h"
 #include "inputdev.h"
 #include "gamepad.h"
 #include "subsystem_guard.h"
@@ -82,6 +83,14 @@ uint32_t inputdev_connect(const char *key, int kind, int source, int backend,
   e->d.pid = pid;
   snprintf(e->d.name, sizeof e->d.name, "%s", name ? name : "");
   return e->d.id;
+}
+void inputdev_set_name(uint32_t id, const char *name) {
+  USB_GUARD;
+  struct entry *e = find(id);
+  if (e && e->d.present && name && name[0] && strcmp(e->d.name, name)) {
+    snprintf(e->d.name, sizeof e->d.name, "%s", name);
+    generation++;
+  }
 }
 void inputdev_disconnect(uint32_t id) {
   USB_GUARD;
@@ -191,10 +200,7 @@ void inputdev_keys(uint32_t id, const uint8_t input[32]) {
     return;
   uint8_t keys[32];
   memcpy(keys, input, 32);
-  keys[0x4a / 8] &= ~(1u << (0x4a % 8));
-  // The OS's synthetic media usages and reserved byte range never reach games.
-  for (int u = 232; u < 256; u++)
-    keys[u / 8] &= ~(1u << (u % 8));
+  oskey_strip_map(keys);   // Home, volume, media: the OS's (oskeys.h)
   for (int i = 0; i < 32; i++)
     if (keys[i] & ~e->keys[i])
       last_keyboard = id; // text entry follows the keyboard typed on last
@@ -205,6 +211,7 @@ void inputdev_keys(uint32_t id, const uint8_t input[32]) {
     e->blocked_keys[i] &= keys[i];
   }
 }
+extern void inputhint_mouse(int64_t dx, int64_t dy, int64_t wheel, uint32_t pressed) __attribute__((weak));
 void inputdev_mouse(uint32_t id, int64_t dx, int64_t dy, int64_t wheel,
                     uint32_t buttons) {
   USB_GUARD;
@@ -214,6 +221,8 @@ void inputdev_mouse(uint32_t id, int64_t dx, int64_t dy, int64_t wheel,
   e->x += dx;
   e->y += dy;
   e->wheel += wheel;
+  if (inputhint_mouse)                     // HNT1: the mouse as the device used last
+    inputhint_mouse(dx, dy, wheel, buttons & ~e->mouse_buttons);
   e->mouse_tap |= buttons & ~e->mouse_buttons;
   e->legacy_mouse |= buttons & ~e->mouse_buttons;
   e->mouse_buttons = buttons;
@@ -272,7 +281,7 @@ void inputdev_pad(int slot, uint32_t buttons, const int16_t axis[6], int kind,
   }
   if (!e)
     return;
-  buttons &= ~(1u << 17);
+  buttons &= ~OSKEY_PAD_MASK;   // Guide: the OS's (oskeys.h)
   e->tap_buttons |= buttons & ~e->buttons;
   e->legacy_buttons |= buttons & ~e->buttons;
   e->buttons = buttons;

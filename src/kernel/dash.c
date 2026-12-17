@@ -17,17 +17,12 @@ void dash_render(long t)
 #define USE_UI2 0
 #endif
 #if USE_UI2
-#ifndef QUAKE
-#define QUAKE 1          // as kernel.c: build.sh passes -DQUAKE=0 without Quake
-#endif
+#include <string.h>
 #include "kernel.h"
 #include "kbd.h"
 #include "dbg.h"
 #include "hvs.h"
 #include "ui.h"
-#if QUAKE
-#include "quake_glue.h"
-#endif
 void libc_heap_init(void *base, unsigned long size);
 extern void (*pgl_present_override)(const void *buf, int w, int h, int pitch);
 
@@ -44,25 +39,12 @@ static uint64_t ui2_clock_us(void)
     return c / f * 1000000ULL + c % f * 1000000ULL / f;
 }
 
-#if QUAKE
-static void ui2_quake(void)
-{
-    dbg_log("Q pressed: starting Quake");
-    ui_suspend();                    // frees every pgl/GPU object
-    pgl_present_override = 0;
-    quake_start();                   // re-inits the heap + pgl; never returns
-}
-#endif
-
 int dash2_frame(long t, unsigned int keys)
 {
     if (!ui2_state) {
         libc_heap_init((void *)0x40000000UL, 0x40000000UL);
         pgl_present_override = ui2_present;
         ui_clock_us = ui2_clock_us;
-#if QUAKE
-        ui_quake_hook = ui2_quake;
-#endif
         if (ui_init(1920, 1080) == 0) {
             ui2_state = 1;
             dbg_use_overlay(1);      // log on an HVS overlay above GPU frames

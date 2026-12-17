@@ -58,6 +58,11 @@ void storage_poll(void);
 // (agent E) work an inbox install may do per storage_poll, in us (default
 // 8000). The frame pump sets it small while a game runs.
 void storage_set_slice_us(uint32_t us);
+// sd-stall: core 0's chore. Once it has run, the inbox install's card work
+// (its units: reads, decompression, FatFs writes) runs here in short slices
+// instead of inside storage_poll, so a frame never waits on the card for
+// it. storage_poll on the foreground still starts and finishes the job.
+void storage_chore(void);
 
 card_state_t storage_state(void);
 void storage_info(storage_info_t *out);
@@ -78,6 +83,9 @@ int storage_adopt_async(void);
 
 // Progress of the running job: 0..1000 (permille), -1 when no job runs.
 int storage_progress(void);
+// Inbox installs ended so far (*count, may be NULL) and the last one's result
+// (0 ok, else the error): a watcher sees an install end even if it was quick.
+int storage_install_last(uint32_t *count);
 
 // Optional: called every ~30 ms during long non-splittable work (and during
 // game installs) so the caller can draw a progress frame + feed the watchdog.

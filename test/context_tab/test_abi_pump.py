@@ -4,10 +4,11 @@ import os, subprocess, tempfile, shlex
 root=Path(__file__).resolve().parents[2]
 s=(root/'src/kernel/abi.c').read_text()
 helper=s[s.index('static struct prog *live_overlay_owner;'):s.index('static void pump(struct prog *p)')]
-start=s.index('    if (loader_overlay_active()) {\n        if(live_overlay_owner!=p)appthreads_pause(p);')
+start=s.index('    if (loader_overlay_active()) {\n        if(live_overlay_owner!=p && !loader_live_panel(p))appthreads_pause(p);')
 end=s.index('    scrsave_frame(p);',start)
 loop=s[start:end]
 abi=s[s.index('_Static_assert(sizeof(struct pin_context_row)'):s.index('const struct pin_abi *abi_get_abi(uint32_t major',s.index('_Static_assert(sizeof(struct pin_context_row)'))]
+if '// ------------------------------------------------------------- social (SOC1) ---' in abi: abi=abi[:abi.index('// ------------------------------------------------------------- social (SOC1) ---')]   # SOC1 follows PCT1: not this test's
 pre=r'''
 #include <assert.h>
 #include <stdint.h>
@@ -27,8 +28,13 @@ static struct prog *P(void){return caller;}
 static int native_ui_foreground(struct prog*p){return foreground&&p==caller;}
 static int prog_range_ok(struct prog*p,const void*m,uint64_t n){return p==caller&&m==owner_mem&&n<=(uint64_t)owner_bytes;}
 static int loader_overlay_active(void){return open;}
+static int game_live,neutral;
+static int loader_live_panel(struct prog *p){return p==&a && game_live;}
+#define legacy_input_neutral(r,k,p,f) ((void)(p),++neutral)
+static void guest_panel_yield(struct prog *p){(void)p;}
+static int safestop_due(struct prog *p){(void)p;return 0;}
+#define st_log(...) ((void)0)
 static int context_tab_live(struct prog*p){return live&&p==&a;}
-static int engset_live_owner(struct prog*p){(void)p;return 0;}
 static int context_tab_publish(struct prog*p,const struct pin_context_tab*q){assert(p==&a&&q!=owner_mem&&q->size==sizeof *q);publishes++;return 0;}
 static int context_tab_take(struct prog*p,struct pin_context_event*q){assert(p==&a&&q!=owner_mem&&q->size==sizeof *q);takes++;q->id=5;q->value=1;return 1;}
 static int context_tab_clear(struct prog*p){assert(p==&a);clears++;return 0;}
@@ -86,6 +92,13 @@ int main(void){
     open=1;close_after=0;run_overlay(&a);assert(mute&&live_overlay_owner==&a);
     live_overlay_end(&b);assert(mute);open=0;live_overlay_end(&a);assert(!mute&&!live_overlay_owner&&taps==2);
     open=1;a.quit_deadline=1;run_overlay(&a);assert(close_calls==1&&!open&&!mute&&!live_overlay_owner);
+    /* A foreground game needs no context tab opt-in or worker pause. */
+    live=0;game_live=1;open=1;steps=neutral=heartbeat=0;a.quit_deadline=0;
+    int before=pauses;
+    run_overlay(&a);run_overlay(&a);
+    assert(open && live_overlay_input_owned(&a) && steps==2 && heartbeat==2 && neutral && pauses==before);
+    a.susp_phase=1;run_overlay(&a);
+    assert(!open && !mute && !live_overlay_owner);
     puts("PCT1 ABI bounds, owner/core gate, deferred event, normal/live pump, input/mute/lifecycle PASS");
 }
 '''

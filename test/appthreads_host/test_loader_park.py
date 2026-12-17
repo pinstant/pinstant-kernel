@@ -11,6 +11,28 @@ source=r'''
 #include <stdio.h>
 #include <stdint.h>
 #include <string.h>
+// (agent D) a game running on under the dashboard (liverun.c) is not part of this test: never one
+#define liverun_is(p) 0
+#define liverun_can(p) 0
+#define liverun_wanted(p) 0
+#define liverun_game() 0
+#define liverun_poll(p) 0
+#define liverun_present(p, pl, n, nowait) 0
+#define liverun_quit(g, ms) 0
+#define liverun_to_front(p) (&(p)->ctx)
+#define liverun_request(p) ((void)(p))
+#define liverun_enter(p) ((void)(p))
+#define liverun_drop(p) ((void)(p))
+#define liverun_pump(p) ((void)(p))
+#define liverun_yield(p) ((void)(p))
+#define liverun_gpu_gate(p) ((void)(p))
+#define liverun_gpu_done(p) ((void)(p))
+#define liverun_wait_flip(p) ((void)(p))
+#define liverun_sleep_until(p, t) ((void)(p))
+#define liverun_front_built() ((void)0)
+#define liverun_front_wait() ((void)0)
+#define smp_fg_hop(c) ((void)(c))
+static unsigned spin_fg_core=1;
 enum { PROG_FREE,PROG_RUNNING,PROG_SUSPENDED,PROG_EXITED,PROG_HUNG,PROG_PARKED };
 enum { SLOT_GAME,SLOT_SHELL,SLOT_SAVER };
 #define LOADER_PARKED -10
@@ -18,7 +40,7 @@ enum { SLOT_GAME,SLOT_SHELL,SLOT_SAVER };
 #define LOADER_HUNG -12
 #define PIN_SUSPEND_NONE 0
 struct ctx { int unused; };
-struct prog { int state,slot,persisted,exit_code,susp_mode,susp_ram;struct ctx ctx,*ret;char id[8]; };
+struct prog { int kill_req,state,slot,persisted,exit_code,susp_mode,susp_ram;struct ctx ctx,*ret;char id[8]; };
 static struct prog p,shell,*cur;
 static unsigned paused,resumed,stopped,teardowns,mode,next_state,watched;
 static int tls;
@@ -27,6 +49,7 @@ static void appthreads_pause(struct prog *v){assert(v==&p && v->state==PROG_RUNN
 static void appthreads_resume(struct prog *v){assert(v==cur && v->state==PROG_RUNNING && main_tls==&tls);resumed++;}
 static void appthreads_stop(struct prog *v){assert(v==&p && cur==v);stopped++;main_tls=NULL;}
 static void st_log(const char *fmt,...){(void)fmt;}
+static uint64_t st_ms(void){return 0;}
 static void safestop_game_frozen(struct prog *v,int failed){(void)v;(void)failed;}
 static void safestop_game_exited(struct prog *v){(void)v;}
 static void watch_pause_point(struct prog *v){assert(v==cur && resumed);watched++;}
@@ -40,6 +63,9 @@ static void ctx_switch(struct ctx *save,const struct ctx *load){
 }
 static void scrsave_shell_gone(void){}
 static void vinput_owner_gone(struct prog *v){(void)v;}
+static void osk_ov_gone_(struct prog *v){(void)v;}
+static void (*const osk_ov_owner_gone)(struct prog *)=osk_ov_gone_;   // weak in the kernel
+static void artcache_game_quit(const char *key,int owned_){(void)key;(void)owned_;}
 static void pointer_owner_gone(struct prog *v){(void)v;}
 static unsigned captures,persists,released;
 static int owned=1;

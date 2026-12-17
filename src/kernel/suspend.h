@@ -32,6 +32,9 @@ const char *suspend_latest(void);
 // Restore the snapshot for `key` into p (the free game slot struct): memory,
 // GPU buffers, handles. On success p is PROG_SUSPENDED and resumes with
 // loader_run_prog(). < 0 with err filled otherwise (p is then free again).
+// SUSPEND_E_GPU_IN_USE: a GPU range the game had is taken by someone else (a
+// parked shell's buffers); freeing them and trying again can succeed.
+#define SUSPEND_E_GPU_IN_USE (-5)
 int suspend_restore(struct prog *p, const char *key, char *err, size_t es);
 
 // Remove the snapshot for `key` (the game ended, or the player quit it).
@@ -45,6 +48,11 @@ int suspend_room(const struct prog *p);
 // The card's snapshots for app_suspend_list (applife.h); -> count (<= max).
 struct applife_susp;
 int suspend_scan(struct applife_susp *out, int max);
+// app_suspend_list's entries from items (room for cap + 1): the ABI call,
+// and core 0 for a worker's PIN_REQ_SUSPEND_LIST (L_FS held). -> total.
+#define ABI_SUSP_CAP 48
+struct pin_suspend_entry;
+int abi_suspend_list_fill(struct applife_susp *items, int cap, struct pin_suspend_entry *o, uint32_t max, uint32_t first);
 
 // Cloud (docs/suspend-design.md 7): the shell downloads a snapshot to
 // SUSPEND_DIR/<key>/cloud.pss, then app_suspend_import -> suspend_import:

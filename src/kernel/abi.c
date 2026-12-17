@@ -1,3 +1,4 @@
+#include "clockgov.h"
 #include "chore.h"
 // abi.c - kernel side of the Pinstant ABI (pin_abi.h, major 1): the function
 // table a program gets from pin_boot.get_abi(), per-program resources (GPU
@@ -16,8 +17,10 @@
 #include "safestop.h"
 #include "loader_int.h"
 #include "appthreads.h"
+#include "fgrelay.h"
 #include "gpu_submit_check.h"
 #include "spin.h"
+#include "smp.h"
 #include "evq.h"
 #include "rng.h"
 #include "storage.h"
@@ -39,8 +42,12 @@
 #include "native_ui_render.h"
 #include "native_ui_text.h"
 #include "context_tab.h"
+#include "social.h"                    // SOC1 friends / playing line / invites (docs/social.md)
+#include "inputhint.h"                 // HNT1 control hints (docs/control-hints.md)
 #include "engset.h"                    // engine settings (PES1, docs/engine-settings.md)
 #include "pin_engine_settings.h"
+#include "pin_dynres_abi.h"                // dynamic resolution report (PDR1)
+#include "perf_overlay.h"
 #if USE_AUDIO
 #include "audio.h"             // agent F: kernel mixer -> HDMI audio
 #endif
@@ -57,6 +64,9 @@
 #include "bgsched.h"
 #include "watch.h"            // agent A: the app watcher
 #include "toast.h"            // rc8 toast / route_take (agent F)
+#include "xfer.h"             // the transfer card (PXF1, pin_transfer.h)
+#include "wreq.h"             // worker requests (WRQ1, pin_req.h)
+#include "volkeys.h"          // volume keys: master / the playing app's volume
 #include "launch_cover.h"
 #include "os_settings.h"
 #include "vinput.h"           // virtual input (agent F)
@@ -69,9 +79,16 @@
 #include "boot_motion.h"
 #include "appmgr.h"            // agent E: rc7 storage management (Settings > Storage)
 #include "suspend.h"
-#include "liveview.h"                    // agent D: PLV1
+#include "snapdel.h"                         // background removal of a quit game's snapshot
+#include "artcache.h"                        // a quit game's picture as card art, written in the background
+#include "liveview.h"
+#include "pin_live_surface.h"
+#include "mdg.h"
+#include "liverun.h"                     // agent D: a game running under the dashboard
 #include "hvsview.h"
 #include "sysui.h"                     // the mini-dash (system overlay); agent G
+#include "oskeys.h"                    // the OS keys: one list, never a program's
+#include "pin_input_abi.h"             // INP1: text events, pad deadzone (7.2)
 #include "homekey.h"                   // Home / Guide: short press vs hold; agent G
 #include "bt_chip.h"                   // Bluetooth bring-up; agent G
 #include "wifi.h"
@@ -82,9 +99,17 @@
 #include "../net/remote.h"             // agent E: rc5 remote_* over B's accessors
 #include "../ui/pin_shell.h"           // struct pin_remote_info / pin_remote_pc (remote_shell_*)
 #include "media.h"                   // the OS media session, entries 141..145 (agent H)
+#include "audio_viz.h"               // the music visualiser tap, entry 151 (MUSIC-VIZ-PLAN.md 2.2)
 #include "padmedia.h"                // its pad shortcut (agent H)
 #include "vdec/vdec_abi.h"             // HEVC decoder entries 116..119 (agent H, USE_VDEC)
 #include "vdec/hvs_yuv.h"
+static void abi_social_shell_frame(struct prog *shell);   // social: an accepted invite (below, SOC1)
+static int social_str(const struct prog *p, const char *s, char *out, size_t cap);
+#include "guide_ov.h"                 // GDO1: the guide overlay
+#include "osk_ov.h"                   // OSK1: the on-screen keyboard
+#include "sysui_int.h"               // su_title: the game under the mini-dash
+#include "duo.h"                      // Pinstant Duo: two copies of a game (duo.c)
+#include "fg.h"
 #endif
 
 #if USE_AUDIO
@@ -94,13 +119,9 @@ static void abi_audio_events(struct prog *p);   // agent H (rc11, below)
 // Media keys in the keyboard page as boot keyboards send them (Linux's
 // hid-input map: 0xE8 play/pause, 0xE9 stop, 0xEA previous, 0xEB next):
 // the OS media session's commands, never delivered (docs/media-session.md).
+// volkeys.c sends them (volkeys_kbd_report, with the consumer page's).
 #define HID_MEDIA_FIRST 0xE8
 #define HID_MEDIA_LAST  0xEB
-static void media_key(int hid)
-{
-    static const uint8_t cmd[] = { PIN_MEDIA_CMD_TOGGLE, PIN_MEDIA_CMD_STOP, PIN_MEDIA_CMD_PREV, PIN_MEDIA_CMD_NEXT };
-    media_send(0, 1, PIN_MEDIA_SRC_KEY, cmd[hid - HID_MEDIA_FIRST], 0, 0, 0);
-}
 
 static uint64_t vblanks;
 uint64_t abi_vblanks(void) { return vblanks; }
@@ -112,11 +133,24 @@ uint64_t abi_prog_time_us(struct prog *p)
     return p ? (uint64_t)((int64_t)t + p->t_off_us) : t;
 }
 
-static inline struct prog *P(void) { return cur; }
+// The calling program. On the foreground core it is cur; on the worker
+// cores (2, 3) it is the owner of the context running there: a worker or a
+// background program's loop (bgsched.c, appthreads_platform.c). Entries a
+// worker-core context may call (the background table) are owner-safe: they
+// take their subsystem's lock and act for P(), never for cur.
+static inline struct prog *P(void)
+{
+    struct prog *o = appthreads_context_owner();
+    if (o) return o;
+    o = duo_core_prog();                             // Duo copy 2 on core 3 (duo.c)
+    return o ? o : cur;
+}
 // Runtime-only input caches must never enter struct prog: PSS serializes it.
 // Loader-owned programs have a stable slot in [0,SLOT_COUNT).
 static struct legacy_input legacy_routes[SLOT_COUNT];
 static struct legacy_input *route(struct prog *p) { return &legacy_routes[p->slot]; }
+// A Duo copy sees one player, OS player (copy + 1) as its player 0; anything else all eight.
+static void route_sample(struct prog *p);
 // Only the program whose buffers actually replace the main plane may release it.
 // A guest owns a separate HVS window; resident/background teardown must not
 // reveal the kernel's boot framebuffer under the running dashboard/game.
@@ -127,10 +161,27 @@ static void release_main_display(struct prog *p)
     hvs_release_app();
     display_owner = 0;
 }
+// agent D: a shell that stays loaded, parked for a game already running under
+// it (shown in its view): its planes stay on screen until the game's first
+// frame, as its memory stays. No copy of the screen, which took 426 ms on the
+// Pi 400 at 1080p and was the gap after the opening morph. Until that frame,
+// parked_shown names it; if it is unloaded first, the copy is made then.
+static struct prog *parked_shown;
+static void parked_shown_gone(void) { parked_shown = 0; }
 int abi_display_owned(const struct prog *p) { return p && display_owner == p; }   // agent D: its planes are the main planes now
 static void event_push_dev(struct prog *p, int type, int code, int value, int device);
 #if USE_PADS
 // pad events after padmedia.c's filter (agent H)
+// INP1: an axis past the deadzone, rescaled so the full range remains
+// (sticks -32768..32767 around 0, triggers 0..32767).
+static int pad_deadzone(const struct prog *p, unsigned axis, int v)
+{
+    int dz = axis >= 4 ? p->dz_trig : p->dz_stick, a = v < 0 ? -v : v, top = v < 0 ? 32768 : 32767;
+    if (a <= dz) return 0;
+    if (dz >= top) return 0;
+    int r = (int)((int64_t)(a - dz) * top / (top - dz));
+    return v < 0 ? -r : r;
+}
 static void pad_emit(void *ctx, const struct pm_event *e)
 {
     struct prog *p = ctx;
@@ -138,13 +189,21 @@ static void pad_emit(void *ctx, const struct pm_event *e)
             e->type == PADEV_ADDED ? PIN_EV_DEVICE_ADDED : PIN_EV_DEVICE_REMOVED;
     if (loader_overlay_active() && (t == PIN_EV_PAD_BUTTON || t == PIN_EV_PAD_AXIS)) return;
     if (p->app_type != PIN_APP_SHELL) legacy_input_pad_emitted(route(p), e);
-    event_push_dev(p, t, e->code, e->value, e->slot + 1);
+    int v = e->value;
+    if (t == PIN_EV_PAD_AXIS && (p->input_flags & PIN_INPUT_F_PAD_DEADZONE) && e->code < 6) {
+        v = pad_deadzone(p, e->code, v);
+        if (e->slot < 4) {                           // a stick moving inside the deadzone says nothing new
+            if (p->dz_last[e->slot][e->code] == v) return;
+            p->dz_last[e->slot][e->code] = (int16_t)v;
+        }
+    }
+    event_push_dev(p, t, e->code, v, e->slot + 1);
 }
 static void pad_media_command(void *ctx, uint32_t cmd, int step)
 {
     (void)ctx;
     if (cmd == PIN_MEDIA_CMD_VOLUME) {
-        media_step_volume(step * PADMEDIA_VOL_STEP);
+        volkeys_media_step(step * PADMEDIA_VOL_STEP);   // and the volume card, as the keyboard's keys show
         return;
     }
     media_send(0, 1, PIN_MEDIA_SRC_KEY, cmd, 0, 0, 0);
@@ -159,6 +218,31 @@ static int prog_range_ok(const struct prog *p, const void *m, uint64_t n)
     return p && m && a >= p->base && n <= p->size && a - p->base <= p->size - n;
 }
 static uint64_t us_now(void) { return read_cntpct() * 1000000ULL / read_cntfrq(); }
+// agent D: how long a hand-over from the shell takes until the game's first
+// frame is on its way (the gap after the opening morph). 0 = none pending.
+static uint64_t handover_t0_us;
+extern uint64_t liverun_front_us;                 // liverun_to_front
+// Storage jobs (appmgr.c: uninstall, move) on the transfer card, as a task
+// with its own text ("Uninstalling Doom"); its end shows briefly.
+static void appmgr_xfer(void)
+{
+    static uint32_t id;
+    static int running;
+    struct pin_job_status j;
+    memset(&j, 0, sizeof j);
+    j.size = sizeof j;
+    if (appmgr_job(&j) < 0) return;
+    if (j.state == PIN_JOB_RUNNING) {
+        if (!running) { id = xfer_new_id(); running = 1; }
+        xfer_report("", id, PIN_XFER_TASK, PIN_XFER_RUNNING, PIN_XFER_F_STEPS, j.progress < 0 ? 0 : (uint64_t)j.progress,
+                    j.progress < 0 ? 0 : 1000, j.text, 0);
+    } else if (running) {
+        running = 0;
+        xfer_report("", id, PIN_XFER_TASK, j.state == PIN_JOB_FAILED ? PIN_XFER_FAILED : PIN_XFER_DONE, PIN_XFER_F_STEPS,
+                    1000, 1000, 0, j.error);
+    }
+}
+
 // Media arguments may be locals in a resident tick's kernel-allocated stack.
 // Other ABI callers keep the original program-region-only validation.
 static int media_range_ok(const struct prog *p, const void *m, uint64_t n)
@@ -171,9 +255,23 @@ static int a_media_session_update(const struct pin_media_info *in)
     if (!media_range_ok(p, in, sizeof *in)) return PIN_E_INVAL;
     if (in->art && in->art_w <= PIN_MEDIA_ART_MAX && in->art_h <= PIN_MEDIA_ART_MAX &&
         !media_range_ok(p, in->art, (uint64_t)in->art_w * in->art_h * 4)) return PIN_E_INVAL;
-    return media_update(p, p->id, in, us_now());
+    int rc = media_update(p, p->id, in, us_now());
+#if USE_AUDIO
+    // Never nest the session and mixer locks. All voices from this owner
+    // follow the shared bus, including ones opened after publication.
+    if (!rc) ax_media_owner(p, in->state != PIN_MEDIA_STOPPED);
+#endif
+    return rc;
 }
-static int a_media_session_end(void) { return media_end(P()); }
+static int a_media_session_end(void)
+{
+    struct prog *p = P();
+    int rc = media_end(p);
+#if USE_AUDIO
+    if (!rc) ax_media_owner(p, 0);
+#endif
+    return rc;
+}
 static int a_media_session_get(uint32_t which, struct pin_media_status *out)
 {
     if (!media_range_ok(P(), out, sizeof *out) || which > PIN_MEDIA_OWN_APP) return PIN_E_INVAL;
@@ -257,11 +355,22 @@ void abi_event_push_ex(struct prog *p, int type, int code, int value, int value2
     e.mods = (uint16_t)(((mods & 0x11) ? PIN_MOD_CTRL : 0) | ((mods & 0x22) ? PIN_MOD_SHIFT : 0) |
                         ((mods & 0x44) ? PIN_MOD_ALT : 0) | ((mods & 0x88) ? PIN_MOD_GUI : 0));
     e.time_us = abi_prog_time_us(p);
+    // The OS keys never reach a program, whichever path made the event (oskeys.h).
+    if ((type == PIN_EV_KEY_DOWN || type == PIN_EV_KEY_UP) && oskey_kbd((unsigned)code)) return;
+    if (type == PIN_EV_PAD_BUTTON && code == OSKEY_PAD_GUIDE_BIT) return;
     if ((type == PIN_EV_KEY_DOWN && value == 0) || (type == PIN_EV_PAD_BUTTON && value == 1))
         p->last_input_ms = st_ms();                  // the player acted (sys_request_suspend)
-    scrsave_event(p, type, value, value2);           // agent F: input resets idle; wakes a screensaver
+    if (scrsave_event(p, type, code, value, value2)) return;
     if(appthreads_loading_input(p,(uint32_t)type,(uint32_t)code,value))return;
     if (evq_push(p->evq, PROG_EVQ, &p->evh, &p->evt, &e, &evq_st, &p->susp_evidx)) evq_log();   // loader.c's SUSPENDING index follows its event
+    // INP1: the character this press types, under the keyboard's layout
+    if (type == PIN_EV_KEY_DOWN && (p->input_flags & PIN_INPUT_F_TEXT) && !(mods & 0x9D)) {   // no Ctrl / left Alt / GUI (AltGr 0x40 types)
+        int cp = keylayout_cp(inputdev_text_layout(), (unsigned)code, mods);
+        if (cp >= 0x20 && cp != 0x7F) {
+            e.type = PIN_EV_TEXT; e.value = cp; e.value2 = value;
+            if (evq_push(p->evq, PROG_EVQ, &p->evh, &p->evt, &e, &evq_st, &p->susp_evidx)) evq_log();
+        }
+    }
 }
 
 static void event_push_dev(struct prog *p, int type, int code, int value, int device) { abi_event_push_ex(p, type, code, value, 0, device); }
@@ -295,16 +404,69 @@ static void routed_pad(void *ctx,const struct pm_event *e)
 #endif
 }
 
+// The keyboard as the console last saw it, and whose diff it was. Each
+// program diffs reports against its own hid_prev, but only the program in
+// front sees them: a key pressed in one program and released in another
+// (Home held on a game: down in the game, up under the dashboard; Enter on
+// the dashboard's Back to game: down there, up in the game) left a stale key
+// in the first one's hid_prev. Back in front, the next press of that key
+// was no edge: the first Home hold after going back to a live-run game did
+// nothing (7.0.1 too), and a stale Enter could reach the dashboard as a
+// release later. So Home and the media keys are edges of the console's
+// keyboard, and a program coming back in front is brought up to date first.
+// Home is the OS's only (the project owner, 2026-12-12): no program sees it down, up or
+// held, in events or in the key state, on any path (inputdev.c strips it
+// from the game route, gamepad.c never emits Guide, the pad state ABI masks
+// it). The "editing Home key" setting only decides whether it acts as Home.
+static unsigned char kbd_last[8];
+static struct prog *kbd_last_owner;
+static int hid_in(const unsigned char *r, unsigned char k) { for (int j = 2; j < 8; j++) if (r[j] == k) return 1; return 0; }
+void abi_kbd_report_seen(const unsigned char *r)      // sysui.c: the mini-dash drained a report
+{
+    if (!r) return;
+    memcpy(kbd_last, r, 8);
+    kbd_last_owner = 0;
+}
+// Coming back in front: keys it saw down that are up now are released (it
+// gets the KEY_UP it missed); keys held now that it never saw go down are
+// not new presses (they belong to whatever had the keyboard).
+static void kbd_rebase(struct prog *p)
+{
+    for (int m = 0; m < 8; m++) {
+        int was = (p->hid_prev[0] >> m) & 1, is = (kbd_last[0] >> m) & 1;
+        if (was && !is && p->app_type == PIN_APP_SHELL) { set_key(p, 0xE0 + m, 0); abi_event_push(p, PIN_EV_KEY_UP, 0xE0 + m, 0); }
+    }
+    for (int i = 2; i < 8; i++) {
+        unsigned char k = p->hid_prev[i];
+        if (k < 4 || hid_in(kbd_last, k) || oskey_kbd(k)) continue;
+        if (p->app_type != PIN_APP_SHELL) continue;
+        set_key(p, k, 0);
+        abi_event_push(p, PIN_EV_KEY_UP, k, 0);
+    }
+    memcpy(p->hid_prev, kbd_last, 8);
+}
+
 // HID boot reports -> key events (modifiers as usages 0xE0..0xE7).
 static void poll_input(struct prog *p)
 {
+    // Duo copy 2 (core 3): no keyboard reports, no pad cursor, no media
+    // filter of its own; its player's state only. Copy 1's pump polls the devices.
+    if (duo_secondary(p)) {
+        if (loader_overlay_active()) legacy_input_neutral(route(p), p->keys, p, routed_emit);
+        else route_sample(p);
+        return;
+    }
     // Background event drains must not consume the foreground input stream.
     if (bgsched_is_bg(p) || loader_front(0)!=p->slot) return;
+    if (kbd_last_owner != p) { kbd_rebase(p); kbd_last_owner = p; }
     unsigned char r[8];
 #if USE_PADS
     if (pad_route_owner != p) { padmedia_reset(); pad_route_owner=p; }
 #endif
     for (int guard = 0; guard < 4 && usbhid_poll(r); guard++) {
+        volkeys_kbd_report(r);                      // Volume Up / Down / Mute (0x80 / 0x81 / 0x7F): the OS's
+        if (os_settings_home_key(OS_HOME_EDIT_HOME) && hid_in(kbd_last, HID_HOME) != hid_in(r, HID_HOME))
+            homekey_key(HOMEKEY_KBD, hid_in(r, HID_HOME));   // homekey.c: short / hold (the console's edge, see kbd_last)
         for (int m = 0; m < 8; m++) {
             int was = (p->hid_prev[0] >> m) & 1, is = (r[0] >> m) & 1;
             if (was != is) {
@@ -318,8 +480,7 @@ static void poll_input(struct prog *p)
             int still = 0;
             for (int j = 2; j < 8; j++) if (r[j] == p->hid_prev[i]) still = 1;
             if (still) continue;
-            if (p->hid_prev[i] == HID_HOME && os_settings_home_key(OS_HOME_EDIT_HOME)) { homekey_key(HOMEKEY_KBD, 0); continue; }   // homekey.c: short / hold
-            if (p->hid_prev[i] >= HID_MEDIA_FIRST && p->hid_prev[i] <= HID_MEDIA_LAST) continue;   // media keys: the OS's
+            if (oskey_kbd(p->hid_prev[i])) continue;   // Home, volume, media: the OS's, always (oskeys.h)
             if (p->app_type != PIN_APP_SHELL) continue;
             set_key(p, p->hid_prev[i], 0);
             abi_event_push(p, PIN_EV_KEY_UP, p->hid_prev[i], 0);
@@ -329,13 +490,13 @@ static void poll_input(struct prog *p)
             int was = 0;
             for (int j = 2; j < 8; j++) if (p->hid_prev[j] == r[i]) was = 1;
             if (was) continue;
-            if (r[i] == HID_HOME && os_settings_home_key(OS_HOME_EDIT_HOME)) { homekey_key(HOMEKEY_KBD, 1); continue; }   // never delivered (homekey.c)
-            if (r[i] >= HID_MEDIA_FIRST && r[i] <= HID_MEDIA_LAST) { media_key(r[i]); continue; }   // agent H: never delivered
+            if (oskey_kbd(r[i])) continue;             // never delivered (oskeys.h; handled above / volkeys.c)
             if (loader_overlay_active() || p->app_type != PIN_APP_SHELL) continue; // ordinary keys route below
             set_key(p, r[i], 1);
             abi_event_push(p, PIN_EV_KEY_DOWN, r[i], 0);
         }
         memcpy(p->hid_prev, r, 8);
+        memcpy(kbd_last, r, 8);
     }
 #if USE_PADS
     // Pads (test/audio/abi_proposal.md): PIN_EV_PAD_BUTTON / _AXIS with
@@ -360,14 +521,25 @@ static void poll_input(struct prog *p)
                 route(p)->media_active=active;
             }
             if (loader_overlay_active()) { legacy_input_neutral(route(p),p->keys,p,routed_emit); padmedia_reset(); }
-            else legacy_input_sample(route(p),p->keys,p,routed_emit,routed_pad);
+            else {
+                route_sample(p);
+            }
         }
         padmedia_tick(&io, now_ms, active);
     }
 #else
     if (p->app_type != PIN_APP_SHELL && !loader_overlay_active())
-        legacy_input_sample(route(p),p->keys,p,routed_emit,routed_pad);
+        route_sample(p);
 #endif
+}
+static void route_sample(struct prog *p)
+{
+    route(p)->steal = guest_tab_steal(p);
+    if (duo_is(p)) legacy_input_sample_ex(route(p), duo_player_base(p), 1, p->keys, p, routed_emit, routed_pad);
+    else legacy_input_sample(route(p), p->keys, p, routed_emit, routed_pad);
+    uint32_t took = route(p)->stolen;
+    route(p)->stolen = 0;
+    if (took) guest_tab_stolen(p, took);
 }
 
 // agent H: where the kernel's per-frame housekeeping spends time. The
@@ -402,16 +574,8 @@ static void ps_report(void)
 // presence, overlay pause, lifecycle requests.
 void view_foreground(void) __attribute__((weak));
 
-// A game whose engine settings page is open runs on like a live tab: the
-// player sees a change behind the panel (sysui_engset.c, overlay_live below).
-static int engset_live_owner(struct prog *p)
-{
-    return p && p->slot==SLOT_GAME && p->app_type==PIN_APP_ENGINE && sysui_engset_open();
-}
-
-/* A PCT1 LIVE owner can continue its own cooperative session while the OS
- * exclusively services the overlay. Other programs retain the blocking loop.
- * Keep the original mute/worker pause across pump returns until closure. */
+// Games, a shell scheduling a minimized game, and opt-in context tabs
+// get control back after one panel step. Other programs wait for closure.
 static struct prog *live_overlay_owner;
 static void live_overlay_end(struct prog *p)
 {
@@ -424,15 +588,34 @@ static void live_overlay_end(struct prog *p)
 }
 static int overlay_live(struct prog *p)
 {
-    return context_tab_live(p) || engset_live_owner(p);
+    return loader_live_panel(p) || context_tab_live(p);
 }
 static int live_overlay_input_owned(struct prog *p)
 {
-    return loader_overlay_active() && (live_overlay_owner==p || overlay_live(p));
+    // A parked Media browser still pumps discovery and draws. Keep *all*
+    // of its input paths (including event_poll) off the panel's HID stream.
+    return loader_overlay_active() && (live_overlay_owner==p || overlay_live(p) ||
+                                       guest_tab_browsing(p));
+}
+
+// Duo copy 2's pause point (core 3): its input, its sound events, its
+// lifecycle. Everything console-wide (devices, storage, network, the
+// mini-dash) is copy 1's pump. Both simulations keep presenting.
+static void duo_pump(struct prog *p)
+{
+    poll_input(p);
+#if USE_AUDIO
+    abi_audio_events(p);
+#endif
+    prog_pause_point(p);
 }
 
 static void pump(struct prog *p)
 {
+    if (duo_secondary(p)) { duo_pump(p); return; }
+    // agent D (liverun.c): a game running under the dashboard has no input,
+    // no Home key and no chores of its own: its pause point only
+    if (liverun_is(p)) { liverun_pump(p); return; }
     appthreads_dispatch(); // requests from workers execute only on owning main
     touchpad_foreground_frame();                   // no FS/USB/NET lock held here
     inputdev_settings_poll();                     // defer identity/assignment I/O to foreground
@@ -454,6 +637,7 @@ static void pump(struct prog *p)
         poll_input(p);
         if (!boot_motion_owns_display()) homekey_frame(); // Home / Guide: short = mini-dash, hold = dashboard
     }
+    if (!bgsched_is_bg(p)) volkeys_frame();          // volume keys (any keyboard): master, or the app playing
     ps_mark(PS_IN);
     storage_set_slice_us(p->app_type == PIN_APP_SHELL ? 8000 : 1500);   // agent E: install slice (a game's frame pays it)
     storage_poll();
@@ -465,7 +649,7 @@ static void pump(struct prog *p)
     ps_mark(PS_STOR);
     {   // move packets; tell net-permitted programs when link/address changes
         int nf = netabi_pump();
-        if (nf >= 0 && (p->perms & PIN_PERM_NET)) abi_event_push(p, PIN_EV_NET_CHANGED, 0, nf);
+        if (nf >= 0 && (p->perms & (PIN_PERM_NET | PIN_PERM_MULTIPLAYER))) abi_event_push(p, PIN_EV_NET_CHANGED, 0, nf);
     }
     ps_mark(PS_NET);
     sysdrive_kernel_frame();                         // agent E: USB system drive
@@ -473,9 +657,12 @@ static void pump(struct prog *p)
     {   // agent E: storage-management jobs and size counting, a little per frame
         int jr = 0;
         if (appmgr_frame(&jr) && (p->perms & PIN_PERM_APPS_MANAGE)) abi_event_push(p, PIN_EV_JOB_DONE, 0, jr);
+        appmgr_xfer();                               // the transfer card: "Uninstalling Doom" and how far
     }
     ps_mark(PS_APP);
     sysboot_frame();                                 // tryboot health -> promote
+    snapdel_frame();                                 // a quit game's snapshot, removed bit by bit (no chore loop only)
+    artcache_frame();                                // a quit game's picture as card art (no chore loop only)
     rng_frame();                                     // agent C: RNG pool (never waits)
     ps_mark(PS_BOOT);
     if (p->app_type == PIN_APP_SHELL) wifi_kernel_frame();   // Wi-Fi bring-up/service: shells only, games pay nothing
@@ -501,12 +688,12 @@ static void pump(struct prog *p)
     toast_loading_frame(p);                       // long setup jobs also draw without application frames
     if (view_foreground && !bgsched_is_bg(p)) view_foreground();
     if (loader_overlay_active()) {
-        if(live_overlay_owner!=p)appthreads_pause(p);
-        if(overlay_live(p))live_overlay_owner=p;
-        // cooperative pause: the program's present/vsync/yield call doesn't
-        // return while the mini-dash (sysui.c) is open. It owns the keyboard
-        // meanwhile (poll_input would drain the same reports), draws its own
-        // plane and flips the display itself (hvs_refresh waits for vblank).
+        if(live_overlay_owner!=p && !loader_live_panel(p))appthreads_pause(p);
+        if(overlay_live(p)) {
+            live_overlay_owner=p;
+            legacy_input_neutral(route(p),p->keys,p,routed_emit);
+        }
+        // Live owners return after one panel step. Other apps wait here.
 #if USE_AUDIO
         audio_overlay_pause(p, live_overlay_owner==p);   // audio_mute(1), or a game is muffled (audio_filter_ctl.c)
 #endif
@@ -515,13 +702,22 @@ static void pump(struct prog *p)
             remote_foreground_poll(0);
 #endif
             feed();
+            if (safestop_due(p)) {                  // a restart / shut down waits for this program's pause point,
+                st_log("loader: a stop is due: the mini-dash closes so it can start");   // which a paused game never reaches
+                sysui_overlay_close();
+                break;
+            }
             sysui_overlay_frame();
+            // Keep the visible browser updating while the panel consumes
+            // input. The normal guest checkpoint below still yields to a game.
+            if (guest_tab_browsing(p)) break;
+            guest_panel_yield(p);
             if (view_foreground) view_foreground();
             bgsched_overlay_frame();                // agent H: music players keep their ticks (docs/media-session.md)
             sysboot_frame();                        // trial health/promotion/revert must progress with a panel open
             storage_poll();
             int nf = netabi_pump();                 // keep the link (and Wi-Fi's netif) serviced
-            if (nf >= 0 && (p->perms & PIN_PERM_NET)) abi_event_push(p, PIN_EV_NET_CHANGED, 0, nf);
+            if (nf >= 0 && (p->perms & (PIN_PERM_NET | PIN_PERM_MULTIPLAYER))) abi_event_push(p, PIN_EV_NET_CHANGED, 0, nf);
             wifi_kernel_frame();
 #if USE_AUDIO
             audio_pump();
@@ -532,9 +728,7 @@ static void pump(struct prog *p)
                 while (gamepad_events(&pad_cur, pe, 16) > 0) { }
             }
 #endif
-            /* Only the opted-in foreground owner gets one step back to its
-             * main loop. Keep worker pause, audio mute and input isolation.
-             * The parent must keep yielding/presenting; watchdog still runs. */
+            // Keep checking lifecycle requests even when only the panel has focus.
             if(loader_overlay_active() && overlay_live(p)) {
                 if(p->kill_req || p->suspend_req || p->susp_phase || p->quit_deadline){
                     sysui_overlay_close(); // lifecycle request takes priority
@@ -543,14 +737,22 @@ static void pump(struct prog *p)
                 prog_pause_point(p);
                 return;
             }
+            // A 1 ms breather between passes, counted idle: polling flat out
+            // here read the paused game's core 100 % busy (clock governor,
+            // 12-13). A timed wait, not WFE: this core may have no event stream.
+            { uint64_t t0 = read_cntpct(), end = t0 + read_cntfrq() / 1000; while (read_cntpct() < end) ; smp_idle_since(t0); }
         }
+        if (live_overlay_owner==p && loader_overlay_active() && (p->kill_req || p->suspend_req))
+            sysui_overlay_close();
         if(live_overlay_owner==p)live_overlay_end(p);
 #if USE_AUDIO
         else audio_overlay_resume(p);
 #endif
     }
     appthreads_resume(p);
+    guest_panel_yield(p);
     scrsave_frame(p);                                // agent F: idle -> screensaver over the shell
+    if (p->slot == SLOT_SHELL) abi_social_shell_frame(p);   // an accepted invite starts its game (may not return)
     prog_pause_point(p);
 }
 
@@ -573,6 +775,7 @@ static void a_sys_log(int level, const char *msg, size_t len)
     }
 }
 
+_Static_assert(sizeof(struct pin_sys_info) == PIN_SYS_INFO_PERF_SIZE, "pin_sys_info with the OS 7.2 perf fields");
 static void __attribute__((noreturn)) a_sys_exit(int code) { prog_exit(P(), code); }
 
 static int a_sys_info(struct pin_sys_info *o)
@@ -583,7 +786,7 @@ static int a_sys_info(struct pin_sys_info *o)
     memset(&t, 0, sizeof t);
     t.size = sizeof t;
     t.abi_major = 1; t.abi_minor = PIN_ABI_MINOR;
-    t.cpu_count = appthreads_available() ? 3 : 1;
+    t.cpu_count = appthreads_available() ? 1 + appthreads_worker_cores(P()) : 1;   // its main core + the worker cores it may use
     t.cpu_hz = (uint64_t)mbox_get_clock(MBOX_CLK_ARM);
     t.ram_bytes = 4ULL << 30;
     snprintf(t.board, sizeof t.board, "Raspberry Pi 400");
@@ -593,6 +796,17 @@ static int a_sys_info(struct pin_sys_info *o)
     t.flags |= PIN_SYS_DEV;
 #endif
     if (netabi_flags() & PIN_NET_CONFIGURED) t.flags |= PIN_SYS_ONLINE;
+    {   // OS 7.2: clocks, temperature, the governor (clockgov.c; docs/performance.md)
+        struct clockgov_status g;
+        clockgov_status(&g);
+        t.arm_mhz = g.arm_mhz; t.v3d_mhz = g.v3d_mhz; t.temp_mc = g.temp_mc; t.throttled = g.throttled;
+        t.gov_mode = (uint32_t)g.mode; t.gov_state = (uint32_t)g.state;
+        t.arm_target_mhz = (uint32_t)g.arm_target; t.v3d_target_mhz = (uint32_t)g.v3d_target;
+        t.arm_min_mhz = (uint32_t)g.arm_lo; t.arm_max_mhz = (uint32_t)g.arm_hi;
+        t.v3d_min_mhz = (uint32_t)g.v3d_lo; t.v3d_max_mhz = (uint32_t)g.v3d_hi;
+        t.arm_ceiling_mhz = (uint32_t)g.arm_ceil; t.v3d_ceiling_mhz = (uint32_t)g.v3d_ceil; t.over_voltage = (uint32_t)g.ov;
+        t.cpu_pct = g.cpu_pct; t.gpu_pct = g.gpu_pct; t.perf_flags = g.flags;
+    }
     if (want > sizeof t || want == 0) want = sizeof t;
     memcpy(o, &t, want);
     o->size = want;
@@ -672,6 +886,16 @@ static int a_gpu_bo_create(uint64_t size, uint32_t flags, struct pin_bo *o) {
     uint64_t irq=spin_lock_irqsave(L_GRES);
     int r=raw_gpu_bo_create(size,flags,o);
     spin_unlock_irqrestore(L_GRES,irq);
+    // agent D: GPU memory ran out for a game while the dashboard waits loaded
+    // behind it: the dashboard is unloaded (it starts afresh afterwards, the
+    // old path) and the game gets one more try. Only on the foreground core:
+    // a worker's allocation just fails as before.
+    if(r==PIN_E_NOMEM&&smp_on_fg_core()&&P()->slot==SLOT_GAME&&loader_shell_evict()){
+        st_log("abi: GPU memory short for %s: the parked dashboard was unloaded",P()->id);
+        irq=spin_lock_irqsave(L_GRES);
+        r=raw_gpu_bo_create(size,flags,o);
+        spin_unlock_irqrestore(L_GRES,irq);
+    }
     if(r==PIN_E_NOSPC)st_log("abi: GPU buffer handle limit %u reached",PROG_MAX_BOS);
     return r;
 }
@@ -692,6 +916,7 @@ static int raw_gpu_bo_free(uint32_t h)
     int shown = 0;                                   // still on screen: off it (latched) before the memory goes
     for (uint32_t i = 0; i < p->n_planes; i++)
         if (p->planes[i].bo_handle == h) { p->planes[i].bo_handle = 0; shown = 1; }
+    if (shown) liverun_forget_frame(p);
     if (shown && !scrsave_covers(p) && (display_owner == p || guest_owns_window(p))) {
         int left = 0;
         for (uint32_t i = 0; i < p->n_planes; i++) left |= p->planes[i].bo_handle != 0;
@@ -824,7 +1049,9 @@ static int64_t gpu_submit_for(struct prog *p,const struct pin_v3d_submit_cl *s,i
     spin_unlock_irqrestore(L_GRES,irq);return r;
 }
 static int64_t a_gpu_submit_cl(const struct pin_v3d_submit_cl *s) {
-    feed();return gpu_submit_for(P(),s,0);
+    feed();
+    if(liverun_is(P()))liverun_gpu_gate(P());        // agent D: its frame starts on the GPU when the front program is out of the way
+    return gpu_submit_for(P(),s,0);
 }
 int64_t abi_gpu_submit_worker(struct prog *p,const struct pin_v3d_submit_cl *s) {
     return gpu_submit_for(p,s,1);
@@ -870,7 +1097,29 @@ static int gpu_wait_for(struct prog *p,int64_t fence,uint64_t timeout_us) {
 }
 static int a_gpu_wait(int64_t fence,uint64_t timeout_us) {
     uint64_t start=v3d_clock_us();                   // diagnostic: main-thread time blocked on GPU fences
-    int r=gpu_wait_for(P(),fence,timeout_us);
+    int r;
+    if(liverun_is(P())) {
+        // agent D: a game under the dashboard never spins on the GPU with the
+        // core: it looks, and lets the front program on until its job is done
+        struct prog *p=P();
+        for(;;) {
+            r=gpu_wait_for(p,fence,0);
+            if(r!=PIN_E_TIMEDOUT || !liverun_is(p) || v3d_clock_us()-start>=timeout_us)break;
+            liverun_yield(p);
+        }
+        if(r==PIN_E_TIMEDOUT && v3d_clock_us()-start<timeout_us)r=gpu_wait_for(p,fence,timeout_us-(v3d_clock_us()-start));
+        if(!r)liverun_gpu_done(p);
+    }
+    else if(duo_is(P())) {
+        // Duo: never hold L_GRES / L_FG across the fence; the other copy submits meanwhile
+        struct prog *p=P();
+        for(;;) {
+            r=gpu_wait_for(p,fence,0);
+            if(r!=PIN_E_TIMEDOUT || v3d_clock_us()-start>=timeout_us)break;
+            duo_relax();
+        }
+    }
+    else r=gpu_wait_for(P(),fence,timeout_us);
     v3d_note_drain(2,v3d_clock_us()-start);
     return r;
 }
@@ -888,7 +1137,24 @@ static int a_gpu_wait_bo(uint32_t h, uint64_t timeout_us)
     if (!b) return PIN_E_BADF;
     if (!ticket) return 0;
     uint64_t start = v3d_clock_us();                 // diagnostic: main-thread time blocked on BO use
-    int r = v3d_wait_ticket(ticket, timeout_us);
+    int r;
+    if (liverun_is(P())) {                           // agent D: as a_gpu_wait
+        struct prog *p = P();
+        for (;;) {
+            r = v3d_wait_ticket(ticket, 0);
+            if (r != 1 || !liverun_is(p) || v3d_clock_us() - start >= timeout_us) break;
+            liverun_yield(p);
+        }
+        if (r == 1 && v3d_clock_us() - start < timeout_us) r = v3d_wait_ticket(ticket, timeout_us - (v3d_clock_us() - start));
+    }
+    else if (duo_is(P())) {                          // Duo: as a_gpu_wait
+        for (;;) {
+            r = v3d_wait_ticket(ticket, 0);
+            if (r != 1 || v3d_clock_us() - start >= timeout_us) break;
+            duo_relax();
+        }
+    }
+    else r = v3d_wait_ticket(ticket, timeout_us);
     v3d_note_drain(1, v3d_clock_us() - start);
     return r == 1 ? PIN_E_TIMEDOUT : r ? PIN_E_GPU_HUNG : 0;
 }
@@ -902,6 +1168,8 @@ static int a_display_info(struct pin_display_info *o)
     memset(&t, 0, sizeof t);
     t.size = sizeof t;
     t.width = width; t.height = height;
+    struct duo_rect dr;
+    if (duo_rect_of(P(), &dr)) { t.width = dr.w; t.height = dr.h; }   // a Duo copy: its half is its screen
     t.refresh_mhz = 60000;
     t.max_planes = (uint32_t)hvs_app_planes_max();   // agent A: 4 (1 on the firmware's framebuffer); the kernel's own planes not counted
     t.formats = (1u << PIN_FMT_XRGB8888) | (1u << PIN_FMT_ARGB8888);
@@ -976,7 +1244,60 @@ static int plane_set(struct prog *p, const struct pin_plane *pl, uint32_t n, str
         bo[i].size = b->bo.size;
         bo[i].ok = 1;
     }
+    struct duo_rect dr;
+    if (duo_rect_of(p, &dr)) {                       // a Duo copy: its half is its screen
+        int e = appplane_build(pl, n, bo, dr.w, dr.h, (uint32_t)hvs_app_planes_max(), USE_VDEC, s);
+        if (e) return e;
+        for (int i = 0; i < s->n; i++) { s->p[i].x += dr.x; s->p[i].y += dr.y; }
+        s->yuv_x += dr.x; s->yuv_y += dr.y;
+        return 0;
+    }
     return appplane_build(pl, n, bo, width, height, (uint32_t)hvs_app_planes_max(), USE_VDEC, s);
+}
+
+// ---- Pinstant Duo (duo.c): copy 2's picture is the HVS view set ----------
+// Copy 1 flips the display as any game; every list it builds carries copy
+// 2's newest planes. Copy 2 sets them and waits (without the foreground
+// lock) until a list built after that has latched, so it never draws into
+// a buffer still being scanned out. 100 ms at most (copy 1 loading).
+uint32_t abi_screen_w(void) { return width; }
+uint32_t abi_screen_h(void) { return height; }
+void abi_duo_view_off(void) { hvs_view_place(0, 0, 0); hvs_view_set(0, 0); }
+static void duo_wait_latch(uint64_t seq)
+{
+    // Polled without the foreground lock: holding it between polls starved
+    // copy 1 (2026-12-13 run: core 1 waited 1.9 s in every 5 s).
+    uint64_t end = read_cntpct() + read_cntfrq() / 10;
+    unsigned d = fg_wait_begin();
+    while (hvs_latched_seq() <= seq && read_cntpct() < end) __asm__ volatile("yield");
+    fg_wait_end(d);
+}
+static void duo_view(const struct app_plane_hw *pl, int n)
+{
+    hvs_view_set(pl, n);
+    if (n) {
+        struct hvs_view_rect full = { 0, 0, width, height };   // laid out in screen space already: no scaling
+        if (hvs_view_place(&full, 255, 0)) { static int warned; if (!warned++) st_log("duo: copy 2's planes don't fit the view set"); }
+    }
+}
+
+void abi_duo_relayout(struct prog *p)
+{
+    struct app_plane_set s;
+    if (p->state != PROG_RUNNING || !p->n_planes ||
+        plane_set(p, p->planes, p->n_planes, &s) || s.yuv >= 0 || !s.n)
+        abi_duo_view_off();
+    else
+        duo_view(s.p, s.n);
+}
+
+static int duo_present2(struct prog *p, const struct app_plane_hw *pl, int n, int nowait)
+{
+    duo_view(pl, n);
+    uint64_t seq = hvs_build_seq();
+    duo_note_frame(p);
+    if (!nowait) duo_wait_latch(seq);
+    return 0;
 }
 
 static void boot_display_service(void *ctx)
@@ -997,6 +1318,7 @@ static void boot_display_service(void *ctx)
 #endif
 }
 
+void remote_burst_flip(void) __attribute__((weak));
 // Put p's plane set on screen (no frame counting); 0 on success.
 static int show_set(struct prog *p, int nowait)
 {
@@ -1029,16 +1351,25 @@ static int show_set(struct prog *p, int nowait)
         show_yuv(bo_get(p, pl->bo_handle), pl, &s);
         launch_cover_presented(p,before_latch);
         display_owner = p;
+        parked_shown_gone();
         return 0;
     }
 #endif
     uint64_t before_latch=hvs_last_latch_us();
     // Queue only an ordinary fullscreen frame; the launch cover's hand-over
     // needs to see its first frame latch.
+    liverun_front_built();                           // agent D: this list shows the newest frame of a game under the dashboard
     if (nowait && !launch_cover_pending(p)) hvs_present_app_queue(s.p, s.n);
+    else if (liverun_game() && !launch_cover_pending(p)) {
+        // ... which runs in the time this flip waits for its vblank (liverun.c)
+        hvs_present_app_queue(s.p, s.n);
+        liverun_front_wait();
+    }
     else hvs_present_app(s.p, s.n, 0);
     launch_cover_presented(p,before_latch);
     display_owner = p;
+    parked_shown_gone();                             // its planes are not shown any more
+    if (remote_burst_flip) remote_burst_flip();      // agent D: a frame sequence asked for by the remote tools (remote.c)
     return 0;
 }
 
@@ -1057,9 +1388,11 @@ static int a_display_commit(const struct pin_plane *planes, uint32_t count, uint
     // Without PIN_COMMIT_NOWAIT this always waits for the latch, as v1 did
     // whatever the flags. See pin_abi.h for NOWAIT / POLL.
     struct prog *p = P();
-    if (flags & PIN_COMMIT_POLL) return hvs_flip_queued() ? PIN_E_AGAIN : 0;
+    uint64_t t_in = handover_t0_us ? us_now() : 0;   // agent D: hand-over timing
+    int live = liverun_is(p);                        // agent D: under the dashboard its frames go to the view planes
+    if (flags & PIN_COMMIT_POLL) return live ? liverun_poll(p) : hvs_flip_queued() ? PIN_E_AGAIN : 0;
     int nowait = (flags & (PIN_COMMIT_NOWAIT | PIN_COMMIT_WAIT)) == PIN_COMMIT_NOWAIT && count;
-    if (nowait && hvs_flip_queued()) return PIN_E_AGAIN;   // before anything changes
+    if (nowait && (live ? liverun_poll(p) == PIN_E_AGAIN : hvs_flip_queued())) return PIN_E_AGAIN;   // before anything changes
     if (count > APP_PLANES_MAX || (count && !planes)) return PIN_E_INVAL;
     struct app_plane_set s;                          // agent A: every plane, BO, range and size (appplane.c)
     int e = plane_set(p, planes, count, &s);
@@ -1074,8 +1407,21 @@ static int a_display_commit(const struct pin_plane *planes, uint32_t count, uint
         if (shown) shown->scanned = 1;
     }
     int r = 0;
-    if (scrsave_covers(p)) scrsave_slice_done(p);    // agent D: kept, shown when the screensaver ends; the slice ends here
-    else r = show_planes_mode(p, nowait);
+    if (live && liverun_is(p)) {                     // (it may have come back to the front inside the poll above)
+        r = liverun_present(p, s.p, s.yuv >= 0 ? 0 : s.n, nowait);   // a decoded video frame has no view: the shell shows the still
+        vblanks++;
+    }
+    else if (scrsave_covers(p)) scrsave_slice_done(p);    // agent D: kept, shown when the screensaver ends; the slice ends here
+    else if (duo_secondary(p)) { r = duo_present2(p, s.p, s.yuv >= 0 ? 0 : s.n, nowait); vblanks++; }
+    else { r = show_planes_mode(p, nowait); if (duo_is(p)) duo_note_frame(p); }
+    if (handover_t0_us && p->slot == SLOT_GAME && count) {
+        uint64_t t = us_now();
+        st_log("hand-over: in %llu out %llu front %llu ms", // (log lines are cut at 64)
+               (unsigned long long)(t_in > handover_t0_us ? (t_in - handover_t0_us) / 1000 : 0),
+               (unsigned long long)((t - handover_t0_us) / 1000),
+               (unsigned long long)(liverun_front_us > handover_t0_us ? (liverun_front_us - handover_t0_us) / 1000 : 0));
+        handover_t0_us = 0;
+    }
     if (!r && count && display_owner == p) sysboot_shell_frame(); // actual main frame: boot timeline/painter gate
     // A dispatched callback must return before lifecycle work can join workers.
     if (!appthreads_main_call_active(p)) pump(p);      // outer checkpoint pumps callbacks
@@ -1085,11 +1431,14 @@ static int a_display_commit(const struct pin_plane *planes, uint32_t count, uint
 static int a_display_wait_vsync(uint64_t *count)
 {
     struct prog *p = P();
-    if (scrsave_covers(p)) scrsave_slice_done(p);    // agent D: background slice: ends here, no wait
+    if (liverun_is(p)) { liverun_wait_flip(p); vblanks++; }   // agent D: under the dashboard: the front program's next flip
+    else if (scrsave_covers(p)) scrsave_slice_done(p);    // agent D: background slice: ends here, no wait
+    else if (duo_secondary(p)) duo_wait_latch(hvs_latched_seq());   // Duo copy 2: copy 1's next flip
     else if (p->n_planes) show_planes(p);             // re-latch = one vblank
     else {
-        uint64_t end = read_cntpct() + read_cntfrq() / 60;
+        uint64_t t0 = read_cntpct(), end = t0 + read_cntfrq() / 60;
         while (read_cntpct() < end) ;
+        smp_idle_since(t0);                            // a timed wait, not work (clock governor)
         vblanks++;
     }
     pump(p);
@@ -1097,14 +1446,61 @@ static int a_display_wait_vsync(uint64_t *count)
     return 0;
 }
 
+// agent D (liverun.c): a game going under the dashboard and coming back.
+void abi_liverun_background(struct prog *p)
+{
+    legacy_input_neutral(route(p), p->keys, p, routed_emit);   // every key and button it holds is let go
+}
+void abi_liverun_foreground(struct prog *p)
+{
+    legacy_input_reset(route(p));
+    inputdev_clear_taps();
+    legacy_input_neutral(route(p), p->keys, p, routed_emit);
+#if USE_PADS
+    padmedia_reset(); pad_route_owner = p;
+#endif
+    p->last_input_ms = 0;
+    show_planes(p);                                  // its newest frame, full screen
+}
+int abi_liverun_planes(struct prog *p, struct app_plane_hw *out)
+{
+    struct app_plane_set s;
+    if (!p->n_planes || plane_set(p, p->planes, p->n_planes, &s) || s.yuv >= 0) return 0;
+    for (int i = 0; i < s.n; i++) out[i] = s.p[i];
+    return s.n;
+}
+void abi_liverun_events(struct prog *p)
+{
+#if USE_AUDIO
+    abi_audio_events(p);                             // PIN_EV_AUDIO_NEED / _DRAINED: its sound goes on
+#endif
+}
+void abi_liverun_feed(void) { feed(); }
+
 void abi_display_save_and_release(struct prog *p)
 {
     release_main_display(p);                         // retain a safe frame; p->planes still saved
 }
+void abi_display_park(struct prog *p)
+{
+    if (display_owner != p) return;
+    if (!liverun_game()) { release_main_display(p); return; }   // anything else may draw first: the copy
+    display_owner = 0;
+    parked_shown = p;
+}
+void abi_display_unpark(struct prog *p)              // before a parked shell's memory goes
+{
+    if (parked_shown != p) return;
+    parked_shown = 0;
+    hvs_release_app();
+}
+void abi_display_reveal(struct prog *p) { show_planes(p); }
+
 void abi_display_restore(struct prog *p)
 {
     if (p->app_type != PIN_APP_SHELL) {
-        legacy_input_reset(route(p));
+        if (p->slot == SLOT_GAME) social_game_started(p->id);   // a new run: the last one's "playing" line is gone
+    legacy_input_reset(route(p));
         inputdev_clear_taps();
         // Old static libpin data restored from RAM/PSS may still contain
         // physical slot axes/connection bits. Neutralize before RESUMED.
@@ -1134,9 +1530,11 @@ static int a_input_keys(uint8_t state[32])
 {
     if (!state) return PIN_E_INVAL;
     struct prog *p=P();
-    if (!p || bgsched_is_bg(p) || loader_front(0)!=p->slot || loader_overlay_active()) return PIN_E_ACCES;
+    if (p && live_overlay_input_owned(p)) { memset(state, 0, 32); return 0; }
+    if (!p || bgsched_is_bg(p) || (loader_front(0)!=p->slot && !duo_is(p)) || loader_overlay_active()) return PIN_E_ACCES;
     poll_input(p);
     memcpy(state, p->keys, 32);
+    oskey_strip_map(state);                          // oskeys.h: whatever the route
     return 0;
 }
 
@@ -1167,7 +1565,7 @@ static int mkpath(struct prog *p, uint32_t root, const char *path, char *out, si
     if (root == PIN_ROOT_SYSTEM) {      // (agent E) rc5: the system drive's /system/ folder
         // without "system": stores.json for store clients, certs/cacert.pem
         // read-only for "net" (syspolicy.h; agent C)
-        if (!syspolicy_allowed(p->perms, path, write)) return PIN_E_ACCES;
+        if (!syspolicy_allowed(p->perms, path, write, loader_first_party(p))) return PIN_E_ACCES;
     } else if (root >= PIN_ROOT_ENGINE) { if (p->app_type != PIN_APP_ENGINE) return PIN_E_ACCES; }
     else if ((p->perms & need[root]) != need[root]) return PIN_E_ACCES;
     if (root == PIN_ROOT_SYSTEM || root == PIN_ROOT_LOCAL) {
@@ -1467,10 +1865,15 @@ static int a_time_utc(int64_t *us)
 static void a_time_sleep_us(uint64_t us)
 {
     uint64_t start = read_cntpct(), end = start + us * read_cntfrq() / 1000000;
+    if (liverun_is(P())) { liverun_sleep_until(P(), end); pump(P()); }   // agent D: the front program runs meanwhile
     while (read_cntpct() < end) {
         if (read_cntpct() < start) break;           // restored from a snapshot on a newer boot
         uint64_t step = read_cntpct() + read_cntfrq() / 100;
+        uint64_t w0 = read_cntpct();
+        unsigned d = fg_wait_begin();
         while (read_cntpct() < step && read_cntpct() < end) ;
+        fg_wait_end(d);
+        smp_idle_since(w0);                          // the sleep itself is idle (clock governor)
         pump(P());
     }
 }
@@ -1555,6 +1958,7 @@ static int a_card_info(struct pin_card_info *o)
     t.size_bytes = si.size_bytes;
     t.free_bytes = si.free_bytes;
     t.generation = storage_generation();
+    t.apps_revision = games_apps_revision();
     t.progress = storage_progress();
     t.format = si.format;
     memcpy(t.label, si.label, sizeof t.label);
@@ -1588,7 +1992,7 @@ static int a_app_scan(struct pin_app_entry *out, uint32_t max, uint32_t first)
 {
     NEED(PIN_PERM_APPS_MANAGE);
     if (max && !out) return PIN_E_INVAL;
-    if (first == 0) games_rescan();                   // fresh list each time the shell starts a listing
+    if (first == 0) games_refresh();
     uint32_t n = 0;
     for (int i = (int)first; i < games_all_count() && n < max; i++) {
         game_info_t gi;
@@ -1600,11 +2004,24 @@ static int a_app_scan(struct pin_app_entry *out, uint32_t max, uint32_t first)
         snprintf(e->id, sizeof e->id, "%s", gi.id);
         e->type = (uint8_t)(type == 1 ? PIN_APP_SHELL : type == 2 ? PIN_APP_ENGINE : type == 3 || type == 4 /* a store bridge: not a game, never playable; the shell reads its manifest */ ? PIN_APP_APP : PIN_APP_GAME);
         e->playable = (uint8_t)gi.playable;
+#if USE_SMP >= 2 && (!defined(USE_APP_THREADS) || USE_APP_THREADS)
+        e->duo = gi.duo && gi.playable;
+#endif
         e->version = (uint32_t)gi.version;
         e->sdk_api = (uint32_t)gi.sdk_api;
         e->permissions = perms;
     }
     return (int)n;
+}
+
+// agent D: the shell hands over to what it asked for. Unloaded (and started
+// again with the result) as always, unless it asked to stay: then it is
+// parked inside this call, which returns 1 when the game is done.
+static int shell_handover(struct prog *p)
+{
+    handover_t0_us = us_now(); liverun_front_us = 0;
+    if (!loader_shell_stays(p)) prog_exit(p, 0);
+    return loader_shell_park(p);
 }
 
 static int a_app_launch(const char *id, const char *args, uint32_t flags)
@@ -1613,12 +2030,24 @@ static int a_app_launch(const char *id, const char *args, uint32_t flags)
     struct prog *p = P();
     NEED(PIN_PERM_APPS_MANAGE);
     if (p->slot != SLOT_SHELL) return PIN_E_ACCES;   // only a running shell can hand over
+    if (!id && (flags & 4u /* PIN_LAUNCH_F_STAY */))  // app_launch(NULL, "" | "off", STAY): stay loaded behind what I launch
+        return loader_shell_stay(p, !(args && !strcmp(args, "off")));
     if (!id) return (flags & 2u) ? 0 : PIN_E_INVAL;   // app_launch(NULL, "", CHECK): the probe for the check (0 = supported)
     int gi = games_find(id);
     if (gi < 0) return PIN_E_NOENT;
     game_info_t g;
-    games_internal(gi, &g, 0, 0, 0);
+    int app_type;
+    games_internal(gi, &g, 0, &app_type, 0);
     if (!g.playable) return PIN_E_NOSYS;
+    int duo = (flags & PIN_LAUNCH_F_DUO) != 0;
+    if (!duo && (flags & PIN_LAUNCH_F_DUO_ALT)) return PIN_E_INVAL;
+    if (duo) {
+#if USE_SMP < 2 || (defined(USE_APP_THREADS) && !USE_APP_THREADS)
+        return PIN_E_NOSYS;
+#endif
+        if (app_type != 0 /* game */ || !g.duo) return PIN_E_NOSYS;
+        if (duo_active() || loader_suspended_id() || suspend_exists(id)) return PIN_E_BUSY;
+    }
     if (flags & 2u /* PIN_LAUNCH_F_CHECK (rc9) */) {     // every check, nothing launched (the store's remote launch)
         if (guest_is_modal(gi)) return 0;
         if (loader_request_pending()) return PIN_E_BUSY;
@@ -1637,8 +2066,9 @@ static int a_app_launch(const char *id, const char *args, uint32_t flags)
         show_planes(p);                               // the shell's display back after the progress card / quit
         if (sw < 0) return sw;
     }
-    if (loader_request_launch(id, args)) return PIN_E_BUSY;
-    prog_exit(p, 0);                                  // shell unloaded; relaunched with the result
+    if (duo ? loader_request_pair(id, (flags & PIN_LAUNCH_F_DUO_ALT) ? 2 : 1)
+             : loader_request_launch(id, args)) return PIN_E_BUSY;
+    return shell_handover(p);                         // shell unloaded and relaunched with the result, or parked (resident)
 }
 
 static int a_app_suspended(char id[65])
@@ -1658,7 +2088,7 @@ static int a_app_resume(void)
     if (!loader_suspended_id()) return PIN_E_NOENT;
     scrsave_wake_for_shell(p);                        // agent D
     if (loader_request_resume()) return PIN_E_NOENT;
-    prog_exit(p, 0);
+    return shell_handover(p);
 }
 
 static int a_app_quit_suspended(uint32_t grace_ms)
@@ -1673,29 +2103,78 @@ static int a_app_quit_suspended(uint32_t grace_ms)
 }
 
 // net: src/net/net_abi.c (agent B); handles belong to the calling program
-static int a_net_info(struct pin_net_info *o) { NEED(PIN_PERM_NET); return netabi_info(o); }
-static int a_net_resolve_start(const char *n) { NEED(PIN_PERM_NET); return netabi_resolve_start(P(), n); }
-static int a_net_resolve_result(int h, uint32_t *ip) { NEED(PIN_PERM_NET); return netabi_resolve_result(P(), h, ip); }
-static void a_net_resolve_cancel(int h) { if (P()->perms & PIN_PERM_NET) netabi_resolve_cancel(P(), h); }
-static int a_net_tcp_connect(uint32_t ip, uint16_t port) { NEED(PIN_PERM_NET); return netabi_tcp_connect(P(), ip, port); }
-static int a_net_state(int h) { NEED(PIN_PERM_NET); return netabi_state(P(), h); }
-static int64_t a_net_send(int h, const void *b, uint64_t n) { NEED(PIN_PERM_NET); return netabi_send(P(), h, b, n); }
-static int64_t a_net_send_space(int h) { NEED(PIN_PERM_NET); return netabi_send_space(P(), h); }
-static int64_t a_net_recv(int h, void *b, uint64_t n) { NEED(PIN_PERM_NET); return netabi_recv(P(), h, b, n); }
-static int64_t a_net_recv_avail(int h) { NEED(PIN_PERM_NET); return netabi_recv_avail(P(), h); }
-static int a_net_close(int h) { NEED(PIN_PERM_NET); return netabi_close(P(), h); }
-static int a_net_abort(int h) { NEED(PIN_PERM_NET); return netabi_abort(P(), h); }
-static int a_net_udp_open(uint16_t port) { NEED(PIN_PERM_NET); return netabi_udp_open(P(), port); }
+// "multiplayer" games (no "net"): UDP anywhere; names and TCP only for the
+// store their matchmaking token is from (social_mm_host), port 443. Kept per
+// slot here, not in struct prog (suspend snapshots keep their layout).
+#define NET_ANY (PIN_PERM_NET | PIN_PERM_MULTIPLAYER)
+static struct { char id[72]; int res[4]; uint32_t ip[8]; unsigned nres, nip; } mpn[SLOT_COUNT];
+static int mp_only(const struct prog *p) { return !(p->perms & PIN_PERM_NET) && (p->perms & PIN_PERM_MULTIPLAYER); }
+static __typeof__(mpn[0]) *mp_state(const struct prog *p)
+{
+    if (p->slot < 0 || p->slot >= SLOT_COUNT) return 0;
+    __typeof__(mpn[0]) *m = &mpn[p->slot];
+    if (strcmp(m->id, p->id)) { memset(m, 0, sizeof *m); snprintf(m->id, sizeof m->id, "%s", p->id); }
+    return m;
+}
+static int a_net_info(struct pin_net_info *o) { NEED(NET_ANY); return netabi_info(o); }
+static int a_net_resolve_start(const char *n)
+{
+    struct prog *p = P();
+    NEED(NET_ANY);
+    if (!mp_only(p)) return netabi_resolve_start(p, n);
+    char name[96], host[96];
+    if (social_str(p, n, name, sizeof name)) return PIN_E_INVAL;
+    for (char *c = name; *c; c++) if (*c >= 'A' && *c <= 'Z') *c = (char)(*c + 32);
+    social_mm_host(p->id, host);
+    if (!host[0] || strcmp(name, host)) return PIN_E_ACCES;     // only its store
+    int h = netabi_resolve_start(p, name);
+    __typeof__(mpn[0]) *m = mp_state(p);
+    if (h >= 0 && m) m->res[m->nres++ % 4] = h + 1;
+    return h;
+}
+static int a_net_resolve_result(int h, uint32_t *ip)
+{
+    struct prog *p = P();
+    NEED(NET_ANY);
+    int r = netabi_resolve_result(p, h, ip);
+    __typeof__(mpn[0]) *m = mp_only(p) ? mp_state(p) : 0;
+    if (m && r == 1 && ip)
+        for (int i = 0; i < 4; i++) if (m->res[i] == h + 1) { m->ip[m->nip++ % 8] = *ip; m->res[i] = 0; }   // the store's address
+    return r;
+}
+static void a_net_resolve_cancel(int h) { if (P()->perms & NET_ANY) netabi_resolve_cancel(P(), h); }
+static int a_net_tcp_connect(uint32_t ip, uint16_t port)
+{
+    struct prog *p = P();
+    NEED(NET_ANY);
+    if (mp_only(p)) {
+        __typeof__(mpn[0]) *m = mp_state(p);
+        int ok = 0;
+        char host[96];
+        social_mm_host(p->id, host);
+        for (unsigned i = 0; m && host[0] && i < 8 && i < m->nip; i++) if (m->ip[i] == ip) ok = 1;
+        if (!ok || port != 443) return PIN_E_ACCES;
+    }
+    return netabi_tcp_connect(p, ip, port);
+}
+static int a_net_state(int h) { NEED(NET_ANY); return netabi_state(P(), h); }
+static int64_t a_net_send(int h, const void *b, uint64_t n) { NEED(NET_ANY); return netabi_send(P(), h, b, n); }
+static int64_t a_net_send_space(int h) { NEED(NET_ANY); return netabi_send_space(P(), h); }
+static int64_t a_net_recv(int h, void *b, uint64_t n) { NEED(NET_ANY); return netabi_recv(P(), h, b, n); }
+static int64_t a_net_recv_avail(int h) { NEED(NET_ANY); return netabi_recv_avail(P(), h); }
+static int a_net_close(int h) { NEED(NET_ANY); return netabi_close(P(), h); }
+static int a_net_abort(int h) { NEED(NET_ANY); return netabi_abort(P(), h); }
+static int a_net_udp_open(uint16_t port) { NEED(NET_ANY); return netabi_udp_open(P(), port); }
 static int64_t a_net_udp_sendto(int h, uint32_t ip, uint16_t port, const void *b, uint64_t n)
-{ NEED(PIN_PERM_NET); return netabi_udp_sendto(P(), h, ip, port, b, n); }
+{ NEED(NET_ANY); return netabi_udp_sendto(P(), h, ip, port, b, n); }
 static int64_t a_net_udp_recvfrom(int h, void *b, uint64_t n, uint32_t *ip, uint16_t *port)
-{ NEED(PIN_PERM_NET); return netabi_udp_recvfrom(P(), h, b, n, ip, port); }
+{ NEED(NET_ANY); return netabi_udp_recvfrom(P(), h, b, n, ip, port); }
 // rc9 UDP deep queues (entries 120..122; agent B's net_abi.c). struct pin_udp_msg
 // = struct nsock_udp_msg, struct pin_udp_stats = struct netabi_udp_stats (both checked there).
-static int64_t a_net_udp_set_queue(int h, uint32_t d) { NEED(PIN_PERM_NET); return netabi_udp_set_queue(P(), h, d); }
+static int64_t a_net_udp_set_queue(int h, uint32_t d) { NEED(NET_ANY); return netabi_udp_set_queue(P(), h, d); }
 static int64_t a_net_udp_recv_batch(int h, void *m, uint32_t n)
-{ NEED(PIN_PERM_NET); return netabi_udp_recv_batch(P(), h, (struct nsock_udp_msg *)m, n); }
-static int a_net_udp_stats(int h, void *o) { NEED(PIN_PERM_NET); return netabi_udp_stats(P(), h, (struct netabi_udp_stats *)o); }
+{ NEED(NET_ANY); return netabi_udp_recv_batch(P(), h, (struct nsock_udp_msg *)m, n); }
+static int a_net_udp_stats(int h, void *o) { NEED(NET_ANY); return netabi_udp_stats(P(), h, (struct netabi_udp_stats *)o); }
 
 // settings: /pinstant/settings.json, a flat object of strings
 #define SETTINGS_PATH PIN_DIR "/settings.json"
@@ -1859,11 +2338,13 @@ static int a_input_pad(uint32_t slot, struct pin_pad_state *o)
     if (slot >= PIN_INPUT_PLAYERS || !o) return PIN_E_INVAL;
     memset(o, 0, sizeof *o);
     struct prog *p=P();
-    if (!p || bgsched_is_bg(p) || loader_front(0)!=p->slot || loader_overlay_active()) return PIN_E_ACCES;
+    if (p && live_overlay_input_owned(p)) return 0;
+    if (!p || bgsched_is_bg(p) || (loader_front(0)!=p->slot && !duo_is(p)) || loader_overlay_active()) return PIN_E_ACCES;
     if (p->app_type != PIN_APP_SHELL) {
         poll_input(p);
-        o->buttons=route(p)->buttons[slot];
+        o->buttons=route(p)->buttons[slot] & ~OSKEY_PAD_MASK;
         memcpy(o->axis,route(p)->axis[slot],sizeof o->axis);
+        if (p->input_flags & PIN_INPUT_F_PAD_DEADZONE) for (int i = 0; i < PIN_PAD_AXES; i++) o->axis[i] = (int16_t)pad_deadzone(p, (unsigned)i, o->axis[i]);
         o->kind=route(p)->kind[slot]; o->source=route(p)->source[slot];
         o->_pad[0]=(uint16_t)(slot+1); // logical player; no physical identity in game ABI
         return 0;
@@ -1871,8 +2352,9 @@ static int a_input_pad(uint32_t slot, struct pin_pad_state *o)
 #if USE_PADS
     struct pad_state ps;
     if (gamepad_state((int)slot, &ps) == 0) {
-        o->buttons = ps.buttons & ~(1u << PIN_PAD_GUIDE);
-        for (int i = 0; i < PIN_PAD_AXES; i++) o->axis[i] = ps.axis[i];
+        o->buttons = ps.buttons & ~OSKEY_PAD_MASK;
+        for (int i = 0; i < PIN_PAD_AXES; i++)
+            o->axis[i] = (p->input_flags & PIN_INPUT_F_PAD_DEADZONE) ? (int16_t)pad_deadzone(p, (unsigned)i, ps.axis[i]) : ps.axis[i];
         o->kind = ps.kind; o->vid = ps.vid; o->pid = ps.pid;
         int src = gamepad_source((int)slot);              // PAD_SRC_* = PIN_DEV_SOURCE_*
         o->source = (uint16_t)(src < 0 ? 0 : src);
@@ -1883,20 +2365,69 @@ static int a_input_pad(uint32_t slot, struct pin_pad_state *o)
     return 0;
 }
 
+// ---------------------------------------- music visualisers (rc18) ---
+// Any program, any core: the analysis runs here, on the caller's core, from
+// the tap's ring (audio_viz.c); the mixer is never waited for.
+static int a_audio_viz_read(struct pin_audio_viz *out)
+{
+    struct prog *p = P();
+    if (!p || !media_range_ok(p, out, sizeof *out) || out->size != sizeof *out) return PIN_E_INVAL;
+    static uint64_t last_us;
+    static struct audio_viz_result r;
+    uint64_t now = us_now();
+    double dt = last_us && now > last_us ? (double)(now - last_us) / 1e6 : 0;
+    last_us = now;
+    audio_viz_analyse(&r, dt);
+    static uint64_t said_us;                         // a line every 10 s while read: what the tap sees
+    if (now - said_us >= 10000000ULL) {
+        said_us = now;
+        st_log("audio_viz: %s read, tap %s, %llu frames stored, level %u/10000%s%s, master %d%s", p->id,
+               audio_viz_active() ? "copying" : "idle", (unsigned long long)audio_viz_frames(), (unsigned)(r.level * 10000.0f),
+               r.flags & AUDIO_VIZ_SILENT ? " silent" : "", r.flags & AUDIO_VIZ_STALE ? " stale" : "",
+               audio_master(), audio_muted() ? " muted" : "");
+    }
+    struct pin_media_status st;
+    memset(&st, 0, sizeof st);
+    st.size = sizeof st;
+    int have = media_get(0, &st, now) == 0 && media_active_app();
+    out->seq = r.seq;
+    out->flags = r.flags | (have && st.state == PIN_MEDIA_PLAYING ? PIN_AUDIO_VIZ_PLAYING : 0);
+    out->media_state = have ? st.state : 0;
+    out->position_ms = have ? st.position_ms : 0;
+    out->rate = VIZ_RATE;
+    out->level = r.level;
+    memcpy(out->fft, r.fft, sizeof out->fft);
+    memcpy(out->wave, r.wave, sizeof out->wave);
+    memset(out->_reserved, 0, sizeof out->_reserved);
+    return 0;
+}
+
 // --------------------------------------------- remote tools (rc5) ---
 static int a_input_player(uint32_t player, struct pin_player_state *out)
 {
     struct prog *p = P();
     if (!p || bgsched_is_bg(p) || p->state != PROG_RUNNING ||
-        loader_front(0) != p->slot || loader_overlay_active()) return PIN_E_ACCES;
+        (loader_front(0) != p->slot && !duo_is(p)) || (loader_overlay_active() && !live_overlay_input_owned(p))) return PIN_E_ACCES;
     if (player >= PIN_INPUT_PLAYERS || !prog_range_ok(p, out, sizeof *out) ||
         out->size < sizeof *out) return PIN_E_INVAL;
+    if (live_overlay_input_owned(p)) {
+        memset(out, 0, sizeof *out);
+        out->size = sizeof *out;
+        return 0;
+    }
     if (p->app_type != PIN_APP_SHELL) poll_input(p);
     struct input_player_state snapshot;
     _Static_assert(sizeof snapshot == sizeof *out, "player backend wire size");
-    int r = inputdev_player(player, &snapshot);
+    int r;
+    if (duo_is(p)) {                                 // a Duo copy: its player 0 is OS player (copy + 1); no others
+        int os = duo_os_player(duo_player_base(p), player);
+        if (os < 0) { memset(&snapshot, 0, sizeof snapshot); snapshot.size = sizeof snapshot; r = 0; }
+        else r = inputdev_player((uint32_t)os, &snapshot);
+    } else r = inputdev_player(player, &snapshot);
     if (!r) {
         if (p->app_type != PIN_APP_SHELL) legacy_input_visible(route(p),player,&snapshot,media_serial()!=0);
+        oskey_strip_map(snapshot.keys);              // oskeys.h
+        snapshot.buttons &= ~OSKEY_PAD_MASK;
         memcpy(out, &snapshot, sizeof *out);
     }
     return r;
@@ -1988,13 +2519,10 @@ static int a_suspend_info(struct pin_suspend_info *o) { (void)o; return PIN_E_NO
 extern struct prog progs[SLOT_COUNT];
 // Every suspended game: the one held in RAM first, then the card's newest
 // first (applife_suspend_list). -> total count; out may be 0 to count.
-static int a_app_suspend_list(struct pin_suspend_entry *o, uint32_t max, uint32_t first)
+// (also core 0's, for a worker request: wreq_sys.c, with its own items and L_FS held)
+int abi_suspend_list_fill(struct applife_susp *items, int cap, struct pin_suspend_entry *o, uint32_t max, uint32_t first)
 {
-    NEED(PIN_PERM_APPS_MANAGE);
-    if (max && !o) return PIN_E_INVAL;
-    enum { CAP = 48 };
-    static struct applife_susp items[CAP + 1];       // + 1: the game held in RAM only
-    int n = suspend_scan(items, CAP);
+    int n = suspend_scan(items, cap);
     const struct prog *g = &progs[SLOT_GAME];
     const char *ram = g->state == PROG_SUSPENDED ? suspend_key(g) : 0;
     int total = applife_suspend_list(items, n, ram, 0, 0, 0);   // merged and sorted in place
@@ -2014,6 +2542,13 @@ static int a_app_suspend_list(struct pin_suspend_entry *o, uint32_t max, uint32_
     }
     return total;
 }
+static int a_app_suspend_list(struct pin_suspend_entry *o, uint32_t max, uint32_t first)
+{
+    NEED(PIN_PERM_APPS_MANAGE);
+    if (max && !o) return PIN_E_INVAL;
+    static struct applife_susp items[ABI_SUSP_CAP + 1];   // + 1: the game held in RAM only
+    return abi_suspend_list_fill(items, ABI_SUSP_CAP, o, max, first);
+}
 extern struct prog progs[SLOT_COUNT];
 static int a_app_resume_id(const char *id)          // from RAM or the card; a game in the way goes to the card first
 {
@@ -2027,7 +2562,7 @@ static int a_app_resume_id(const char *id)          // from RAM or the card; a g
     scrsave_wake_for_shell(p);                        // agent D
     if (in_ram) {
         if (loader_request_resume()) return PIN_E_BUSY;
-        prog_exit(p, 0);
+        return shell_handover(p);
     }
     int sw = loader_make_room(id, 0);
     if (sw) {
@@ -2035,7 +2570,7 @@ static int a_app_resume_id(const char *id)          // from RAM or the card; a g
         if (sw < 0) return sw;
     }
     if (loader_request_launch(id, 0)) return PIN_E_BUSY;   // loader_run restores it from the card
-    prog_exit(p, 0);
+    return shell_handover(p);
 }
 // The shell downloaded a cloud snapshot to <card>/pinstant/suspend/<id>/cloud.pss
 // (PIN_ROOT_CARD, sha256 checked against the store): make it the game's card
@@ -2153,14 +2688,15 @@ static int a_app_suspend_to_card(void)                 // the dashboard's "Suspe
 
 // sys_open_page (rc6, any app): open agent G's mini-dash (sysui) on a page.
 // Weak: a kernel without the mini-dash answers PIN_E_NOSYS. The program is
-// paused (PIN_EV_PAUSED / RESUMED) by the overlay loop from its next pump.
-void sysui_overlay_open(int page) __attribute__((weak));
+// told about the focus change. Blocking programs also pause.
+// Wi-Fi opens as the panel's only page: Back returns to the program.
+void sysui_overlay_open_page(int page) __attribute__((weak));
 
 static int a_sys_open_page(uint32_t page)
 {
     if (page != PIN_SYSPAGE_HOME && page != PIN_SYSPAGE_WIFI) return PIN_E_INVAL;
-    if (!sysui_overlay_open) return PIN_E_NOSYS;
-    sysui_overlay_open((int)page);
+    if (!sysui_overlay_open_page) return PIN_E_NOSYS;
+    sysui_overlay_open_page((int)page);
     return 0;
 }
 static int a_remote_revoke(const char *id)
@@ -2285,7 +2821,7 @@ static void abi_audio_events(struct prog *p)
 #else
 #define AX_ENTRY(f) (void *)a_ext_nosys
 #endif
-#define ABI_V1_EXT 53                       // 98..150, frozen base98 plus appended entries
+#define ABI_V1_EXT 54                       // 98..151, frozen base98 plus appended entries
 _Static_assert(PIN_ABI_SIZE_1_0 == 16 + 8 * 98, "kernel pin_abi.h: the rc7 layout + ext[] (see its KERNEL COPY note)");
 
 // -------------------------------------------------------------- table ---
@@ -2395,13 +2931,34 @@ static const struct { struct pin_abi t; void *ext[ABI_V1_EXT]; } abi_v1x = { .t 
     (void *)a_storage_migration_status,
     AX_ENTRY(a_ax_group_set),               // 149 per-program audio groups (rc14)
     (void *)a_input_player,                 // 150 foreground assigned-player input (rc15)
+    (void *)a_audio_viz_read,               // 151 music visualiser spectrum + waveform (rc18)
 } };
 #define abi_v1 abi_v1x.t
 
 // Every released major stays here forever (PLATFORM_PLAN.md 6a).
+// ---- the same table through the foreground-lock stubs (agent D, fg.h) ----
+// For programs once two cores run foreground code: identical layout, every
+// slot a stub (abi_stubs.S, generated) that holds L_FG around the real
+// function. Built on first use. Not handed to any program yet.
+#include "abi_stubs.h"
+_Static_assert(ABI_FG_SLOTS == 98 + ABI_V1_EXT, "abi_stubs.h is out of date: run tools/gen_abi_stubs.py");
+_Static_assert(ABI_FG_HEAD_BYTES == 16, "the table's first slot is at byte 16");
+void *abi_fg_real[ABI_FG_SLOTS];
+static struct { struct pin_abi t; void *ext[ABI_V1_EXT]; } abi_v1x_fg;
+const struct pin_abi *abi_fg_table(void)
+{
+    if (!abi_fg_real[0]) {
+        void *const *real = (void *const *)((const char *)&abi_v1x + ABI_FG_HEAD_BYTES);
+        void **stub = (void **)((char *)&abi_v1x_fg + ABI_FG_HEAD_BYTES);
+        memcpy(&abi_v1x_fg, &abi_v1x, ABI_FG_HEAD_BYTES);
+        for (int i = 0; i < ABI_FG_SLOTS; i++) { abi_fg_real[i] = real[i]; stub[i] = abi_fg_stubs[i]; }
+    }
+    return &abi_v1x_fg.t;
+}
+
 const struct pin_abi *abi_get_table(uint32_t major, uint32_t min_size)
 {
-    if (major == 1 && min_size <= sizeof abi_v1x) return &abi_v1;
+    if (major == 1 && min_size <= sizeof abi_v1x) return duo_tables() ? abi_fg_table() : &abi_v1;   // Duo: every call under L_FG
     return 0;
 }
 static int debug_nav_shell(void)
@@ -2525,10 +3082,14 @@ static int a_live_info(struct pin_live_info *o)
     const struct prog *g = live_game();
     if (g) {
         const char *key = suspend_key(g);
-        t.state = PIN_LIVE_FROZEN;
+        t.state = liverun_is(g) ? PIN_LIVE_RUNNING : PIN_LIVE_FROZEN;
         snprintf(t.id, sizeof t.id, "%s", key);
         unsigned fw = 0, fh = 0;
-        if (hvs_view_available() && liveview_frame(key, &fw, &fh)) {
+        if (liverun_is(g)) {                         // running: its own planes are the view
+            if (hvs_view_available() && liverun_view_planes(0) > 0) { fw = LIVEVIEW_FRAME_W; fh = LIVEVIEW_FRAME_H; }
+        }
+        else if (!(hvs_view_available() && liveview_frame(key, &fw, &fh))) fw = fh = 0;
+        if (fw) {
             t.flags |= PIN_LIVE_F_VIEW;
             t.view_w = width; t.view_h = height;
             // one full-screen plane: it may shrink by HVSV_MAX_SHRINK; a margin for a scaled TV mode
@@ -2547,9 +3108,27 @@ static int a_live_place(const struct pin_live_place *pl)
     struct prog *p = P();
     if (!p || p->slot != SLOT_SHELL) return PIN_E_ACCES;
     if (!pl || pl->size < sizeof *pl) return PIN_E_INVAL;
-    if (pl->flags & ~PIN_LIVE_PLACE_UNDER) return PIN_E_INVAL;
-    if (!pl->w || !pl->h) { hvs_view_place(0, 0, 0); return 0; }
+    if (pl->flags & ~(PIN_LIVE_PLACE_UNDER | PIN_LIVE_PLACE_REST)) return PIN_E_INVAL;
+    if (!pl->w || !pl->h) { hvs_view_place(0, 0, 0); liverun_placed(0, 0, 0, 0); return 0; }
     const struct prog *g = live_game();
+    if (g && liverun_is(g)) {
+        // Running: its newest committed planes, laid out for the whole screen,
+        // go into the rectangle; every commit of the game replaces them.
+        const struct app_plane_hw *lp = 0;
+        int ln = hvs_view_available() ? liverun_view_planes(&lp) : 0;
+        if (ln <= 0) { hvs_view_place(0, 0, 0); liverun_placed(0, 0, 0, 0); return PIN_E_NOENT; }
+        struct pin_live_info li = { .size = sizeof li };
+        a_live_info(&li);
+        if (pl->w < li.min_w || pl->h < li.min_h) return PIN_E_INVAL;
+        hvs_view_set(lp, ln);
+        struct hvs_view_rect lr = { pl->x, pl->y, pl->w, pl->h };
+        if (hvs_view_place(&lr, pl->alpha > 255 ? 255 : pl->alpha, (pl->flags & PIN_LIVE_PLACE_UNDER) != 0)) {
+            liverun_placed(0, 0, 0, 0);
+            return PIN_E_INVAL;
+        }
+        liverun_placed(pl->w, pl->h, 1, (pl->flags & PIN_LIVE_PLACE_REST) != 0);
+        return 0;
+    }
     unsigned fw = 0, fh = 0;
     const void *frame = g && hvs_view_available() ? liveview_frame(suspend_key(g), &fw, &fh) : 0;
     if (!frame) { hvs_view_place(0, 0, 0); return PIN_E_NOENT; }
@@ -2587,20 +3166,79 @@ static int a_live_still_read(const char *id, void *xrgb, uint32_t cap, struct pi
     return liveview_still_read(id, xrgb, xrgb ? cap : 0, out);
 }
 static int a_live_still_info(const char *id, struct pin_live_still *out) { return a_live_still_read(id, 0, 0, out); }
+static int a_live_art_read(const char *id, void *xrgb, uint32_t cap, struct pin_live_still *out)
+{
+    struct prog *p = P();
+    if (!p || p->slot != SLOT_SHELL) return PIN_E_ACCES;
+    if (!live_id_ok(id) || (!xrgb && cap)) return PIN_E_INVAL;
+    return liveview_art_read(id, xrgb, xrgb ? cap : 0, out);
+}
+static int a_surface_uif(uint32_t handle, uint32_t offset, uint32_t w, uint32_t h, uint32_t radius, uint64_t *serial)
+{
+    struct prog *p = P();
+    if (!p || p!=cur || appthreads_context_owner() || p->slot!=SLOT_SHELL || p->state!=PROG_RUNNING)
+        return PIN_E_ACCES;
+    if (!serial || ((uintptr_t)serial&7) || !prog_range_ok(p,serial,sizeof *serial) ||
+        w<32 || h<8 || w>960 || h>540 || radius>w/2 || radius>h/2 || (offset&4095)) return PIN_E_INVAL;
+    // Only the main thread can free BOs. The producer cannot advance until
+    // the next front wait. GPU submissions are ordered through the same FIFO.
+    struct prog_bo *b = bo_get(p,handle);
+    if (!b || b->scanned || offset>=b->bo.size || (uint64_t)w*h*4 > b->bo.size-offset)
+        return PIN_E_INVAL;
+    const struct app_plane_hw *q;
+    int n = liverun_view_planes(&q);
+    if (!n) return PIN_E_NOENT;
+    uint64_t current = liverun_serial();
+    int same = *serial == current;
+    if (!same) {
+        if (!mdgb_preview || !mdg_available || !mdg_available() ||
+            mdgb_preview(q,n,width,height,b->bo.offset+offset,b->bo.size-offset,w,h,radius))
+            return PIN_E_NOSYS;
+        static int logged;
+        if (!logged) { dbg_log("live: V3D direct preview"); logged = 1; }
+        sysui_surface_updated();
+    }
+    *serial = current;
+    hvs_view_place(0,0,0);
+    liverun_placed(w,h,1,1);
+    liverun_texture_ready();
+    return same;
+}
+
+static const struct pin_live_surface_api surface_api = {
+    PIN_LIVE_SURFACE_ABI, 0, sizeof surface_api, 0, a_surface_uif
+};
+
 static const struct pin_live_view_api live_view_api = {
     PIN_LIVE_VIEW_ABI, 1, sizeof live_view_api, 0,
     a_live_info, a_live_place, a_live_audio, a_live_focus, a_live_checkpoint, a_live_still_info, a_live_still_read,
+    a_live_art_read,
 };
 
 // ------------------------------------------- engine settings (PES1) ---
+// The game slot's main thread on the foreground core (file I/O): an engine
+// (its manifest's "settings" and "dynamic_resolution"), or a game (only the
+// standard settings its "dynamic_resolution" adds). Also an engine running a
+// screensaver: read-only (it cannot open the mini-dash), read at each start.
+static uint32_t engset_saver_starts,engset_saver_seen;
 static struct prog *engset_caller(void)
 {
-    struct prog *p=P();                              // the game slot's main thread on the foreground core (file I/O)
-    if(!native_ui_foreground(p)||p->slot!=SLOT_GAME||p->app_type!=PIN_APP_ENGINE)return 0;
-    engset_load(p->id,p->engine_dir);                // once per engine; also after a resume from the card
+    struct prog *p=P();
+    // Duo players share the console's engine preferences. The secondary
+    // has its own save roots and no native UI privileges on core 3.
+    if (duo_secondary(p) && p->state == PROG_RUNNING && p == duo_core_prog()) {
+        if (p->app_type == PIN_APP_ENGINE) engset_load(p->id, p->engine_dir);
+        else engset_load_ex(p->id, p->game_dir, ENGSET_GAME);
+        return p;
+    }
+    if(!native_ui_foreground(p))return 0;
+    if(p->slot==SLOT_SAVER&&p->app_type==PIN_APP_ENGINE)return p;
+    if(p->slot!=SLOT_GAME)return 0;
+    if(p->app_type==PIN_APP_ENGINE)engset_load(p->id,p->engine_dir);   // once per engine; also after a resume from the card
+    else engset_load_ex(p->id,p->game_dir,ENGSET_GAME);
     return p;
 }
-static int a_engset_get(const char *id,char *buf,uint32_t len)
+static int engset_read_value(const char *id,char *buf,uint32_t len)
 {
     struct prog *p=engset_caller();if(!p)return PIN_E_ACCES;
     if(!prog_range_ok(p,id,1)||(len&&!prog_range_ok(p,buf,len)))return PIN_E_INVAL;
@@ -2609,13 +3247,65 @@ static int a_engset_get(const char *id,char *buf,uint32_t len)
     if(n==0||n>=sizeof k||!prog_range_ok(p,id+n,1))return PIN_E_NOENT;
     memcpy(k,id,n);k[n]=0;
     char v[ENGSET_ID_MAX];
-    int r=engset_get(p->id,k,v,sizeof v);
+    int r;
+    if(p->slot==SLOT_SAVER){
+        r=engset_get_ro(p->id,p->engine_dir,engset_saver_seen!=engset_saver_starts,k,v,sizeof v);
+        engset_saver_seen=engset_saver_starts;
+    }else r=engset_get(p->id,k,v,sizeof v);
     if(r<0)return r;
     if(len){size_t c=(size_t)r<len?(size_t)r:len-1;memcpy(buf,v,c);buf[c]=0;}
     return r;
 }
-static uint32_t a_engset_generation(void){return engset_caller()?engset_generation():0;}
+// Extension tables bypass the base ABI stubs. Protect the shared
+// engine settings cache just as those stubs protect the app table.
+static int a_engset_get(const char *id,char *buf,uint32_t len)
+{
+    fg_enter();
+    int r = engset_read_value(id,buf,len);
+    fg_leave();
+    return r;
+}
+static uint32_t a_engset_generation(void)
+{
+    fg_enter();
+    struct prog *p = engset_caller();
+    uint32_t r = p && (p->slot == SLOT_GAME || duo_secondary(p)) ? engset_generation() : 0;
+    fg_leave();
+    return r;
+}
 static const struct pin_engine_settings_api engset_api={PIN_ENGINE_SETTINGS_ABI,0,sizeof engset_api,0,a_engset_get,a_engset_generation};
+
+// ----------------------------------- dynamic resolution report (PDR1) ---
+// The game or screensaver on screen, from its foreground thread. Not native_ui_foreground:
+// that one wants core 0 or 1, and a screensaver runs on core 3 (the system side), so a
+// saver's reports and GPU time were refused.
+static int dynres_caller(struct prog *p)
+{
+    return p&&p->state==PROG_RUNNING&&!bgsched_is_bg(p)&&loader_front(0)==p->slot&&
+           (p->slot==SLOT_GAME||p->slot==SLOT_SAVER)&&appthreads_context()==0;
+}
+// The game or screensaver on screen tells the performance overlay its scale.
+static int a_dynres_report3(uint32_t scale_x10,uint32_t w,uint32_t h,uint32_t min_x10,uint32_t gpu_x10,uint32_t flags)
+{
+    struct prog *p=P();
+    if(!dynres_caller(p))return PIN_E_ACCES;
+    if(scale_x10>1000||min_x10>1000||w>8192||h>8192||flags>PIN_DYNRES_F_CPU_BOUND)return PIN_E_INVAL;
+    perf_overlay_dynres2(scale_x10,w,h,min_x10,gpu_x10>9999?9999:gpu_x10,flags);
+    return 0;
+}
+static int a_dynres_report2(uint32_t scale_x10,uint32_t w,uint32_t h,uint32_t min_x10){return a_dynres_report3(scale_x10,w,h,min_x10,0,0);}
+static int a_dynres_report(uint32_t scale_x10,uint32_t w,uint32_t h){return a_dynres_report3(scale_x10,w,h,0,0,0);}
+static int a_dynres_gpu_us(uint64_t *us)
+{
+    struct prog *p=P();
+    if(!dynres_caller(p))return PIN_E_ACCES;
+    if(!media_range_ok(p,us,sizeof *us))return PIN_E_INVAL;
+    uint64_t t[4],jobs;uint32_t used,size;
+    if(!v3d_perf_counters(t,&jobs,&used,&size))return 0;
+    *us=t[0]+t[1]+t[2]+t[3];
+    return 1;
+}
+static const struct pin_dynres_api dynres_api={PIN_DYNRES_ABI,2,sizeof dynres_api,0,a_dynres_report,a_dynres_report2,a_dynres_report3,a_dynres_gpu_us};
 _Static_assert(sizeof(struct pin_context_row)==140,"PCT1 row layout");
 _Static_assert(sizeof(struct pin_context_tab)==2276,"PCT1 tab layout");
 _Static_assert(sizeof(struct pin_context_event)==12,"PCT1 event layout");
@@ -2651,10 +3341,376 @@ static int a_context_tab_is_open(void)
     return loader_overlay_active();
 }
 static const struct pin_context_tab_api context_tab_api={PIN_CONTEXT_TAB_ABI,1,sizeof context_tab_api,0,a_context_tab_publish,a_context_tab_take,a_context_tab_clear,a_context_tab_is_open};
+// ------------------------------------------------------------- social (SOC1) ---
+// Games read friends and queue invites; only the Social microapp (either of its
+// instances) fills the table. Nothing here touches the network or the account.
+static int social_app(const struct prog *p)
+{
+    return p && loader_first_party(p) && (p->slot == SLOT_MICRO || (p->slot >= SLOT_BG0 && p->slot < SLOT_COUNT)) &&
+           !strcmp(p->id, SOCIAL_APP_ID);           // first-party only (appident.h): a sideload can't claim the id
+}
+static int social_game(const struct prog *p) { return p && p->slot == SLOT_GAME && !bgsched_is_bg(p); }
+static int social_str(const struct prog *p, const char *s, char *out, size_t cap)   // copy a caller string, bounded
+{
+    size_t n = 0;
+    if (!s) { out[0] = 0; return 0; }
+    while (n + 1 < cap && media_range_ok(p, s + n, 1) && s[n]) { out[n] = s[n]; n++; }
+    if (!media_range_ok(p, s + n, 1)) return PIN_E_INVAL;
+    out[n] = 0;
+    return 0;
+}
+static int a_social_status(uint32_t *gen)
+{
+    struct prog *p = P();
+    if (gen && !media_range_ok(p, gen, sizeof *gen)) return PIN_E_INVAL;
+    return social_status(gen);
+}
+static int a_social_friends(struct pin_social_friend *out, uint32_t max)
+{
+    struct prog *p = P();
+    if (max > PIN_SOCIAL_FRIENDS_MAX) max = PIN_SOCIAL_FRIENDS_MAX;
+    if (max && !media_range_ok(p, out, (uint64_t)max * sizeof *out)) return PIN_E_INVAL;
+    return social_friends(out, max);
+}
+static int a_social_set_detail(const char *text)
+{
+    struct prog *p = P(); if (!social_game(p)) return PIN_E_ACCES;
+    char t[PIN_SOCIAL_TITLE];
+    if (social_str(p, text, t, sizeof t)) return PIN_E_INVAL;
+    return social_set_detail(p->id, t);
+}
+static int a_social_invite(const char *name, const void *data, uint32_t len)
+{
+    struct prog *p = P(); if (!social_game(p)) return PIN_E_ACCES;
+    char n[PIN_SOCIAL_NAME];
+    if (!name || social_str(p, name, n, sizeof n)) return PIN_E_INVAL;
+    if (len > PIN_SOCIAL_DATA || (len && !prog_range_ok(p, data, len))) return PIN_E_INVAL;
+    return social_invite(p->id, n, data, len);
+}
+static int a_social_invite_take(struct pin_social_invite *out)
+{
+    struct prog *p = P(); if (!social_game(p)) return PIN_E_ACCES;
+    if (!prog_range_ok(p, out, sizeof *out)) return PIN_E_INVAL;
+    return social_invite_take(p->id, out, us_now());
+}
+static int a_social_publish(uint32_t status, const struct pin_social_friend *list, uint32_t n)
+{
+    struct prog *p = P(); if (!social_app(p)) return PIN_E_ACCES;
+    if (n > PIN_SOCIAL_FRIENDS_MAX) n = PIN_SOCIAL_FRIENDS_MAX;
+    if (n && !media_range_ok(p, list, (uint64_t)n * sizeof *list)) return PIN_E_INVAL;
+    return social_publish(status, list, n);
+}
+static int a_social_outgoing_take(struct pin_social_outgoing *out)
+{
+    struct prog *p = P(); if (!social_app(p)) return PIN_E_ACCES;
+    if (!media_range_ok(p, out, sizeof *out)) return PIN_E_INVAL;
+    return social_outgoing_take(out);
+}
+static int a_social_deliver(const struct pin_social_invite *in)
+{
+    struct prog *p = P(); if (!social_app(p)) return PIN_E_ACCES;
+    if (!media_range_ok(p, in, sizeof *in)) return PIN_E_INVAL;
+    return social_deliver(in, us_now());
+}
+static int a_social_taken_take(char id[32])
+{
+    struct prog *p = P(); if (!social_app(p)) return PIN_E_ACCES;
+    if (!media_range_ok(p, id, 32)) return PIN_E_INVAL;
+    return social_taken_take(id);
+}
+static int a_social_playing(char game[PIN_SOCIAL_GAME], char detail[PIN_SOCIAL_TITLE]);
+// It reads the loader's programs: from a loop on a worker core, on the foreground thread (fgrelay.c).
+static int64_t r_social_playing(uint64_t a, uint64_t b, uint64_t c, uint64_t d) { (void)a; (void)b; (void)c; (void)d; return a_social_playing((char *)(uintptr_t)a, (char *)(uintptr_t)b); }
+static int a_social_playing(char game[PIN_SOCIAL_GAME], char detail[PIN_SOCIAL_TITLE])
+{
+    if (appthreads_context_owner()) return (int)fgrelay_call(appthreads_context_owner(), r_social_playing, (uint64_t)(uintptr_t)game, (uint64_t)(uintptr_t)detail, 0, 0);
+    struct prog *p = P(); if (!social_app(p)) return PIN_E_ACCES;
+    if (!media_range_ok(p, game, PIN_SOCIAL_GAME) || !media_range_ok(p, detail, PIN_SOCIAL_TITLE)) return PIN_E_INVAL;
+    const struct prog *g = &progs[SLOT_GAME];
+    if (g->state != PROG_RUNNING && g->state != PROG_PARKED) { game[0] = detail[0] = 0; return 0; }
+    size_t n = strnlen(g->id, PIN_SOCIAL_GAME - 1);
+    memcpy(game, g->id, n); game[n] = 0;
+    social_detail(g->id, detail);
+    return 1;
+}
+// Launch from an invite (docs/social.md, "Accepting an invite"). The Social app's
+// UI accepts; the mini-dash closes when the app does (abi_social_after_micro);
+// a game in front goes to the dashboard as on holding Home; the dashboard's
+// next pause point makes room and starts the game (abi_social_shell_frame).
+// Nothing is ever quit for an invite: if room can't be made a toast says so.
+static struct { int pending, close; char game[PIN_SOCIAL_GAME]; uint64_t at; } SL;
+#define SOCIAL_LAUNCH_ARGS "--social-join"
+#define SOCIAL_LAUNCH_TTL_US (60ull * 1000000ull)        // the dashboard never came back: drop it
+static int a_social_launch(const char *invite_id);
+// It reads the loader's programs: from a loop on a worker core, on the foreground thread (fgrelay.c).
+static int64_t r_social_launch(uint64_t a, uint64_t b, uint64_t c, uint64_t d) { (void)a; (void)b; (void)c; (void)d; return a_social_launch((const char *)(uintptr_t)a); }
+static int a_social_launch(const char *invite_id)
+{
+    if (appthreads_context_owner()) return (int)fgrelay_call(appthreads_context_owner(), r_social_launch, (uint64_t)(uintptr_t)invite_id, 0, 0, 0);
+    struct prog *p = P();
+    if (!social_app(p) || p->slot != SLOT_MICRO) return PIN_E_ACCES;   // the player's choice: the UI only
+    char id[32];
+    if (social_str(p, invite_id, id, sizeof id)) return PIN_E_INVAL;
+    if (SL.pending || loader_request_pending()) return PIN_E_BUSY;
+    const struct prog *g = &progs[SLOT_GAME];
+    int front = g->state == PROG_RUNNING || g->state == PROG_PARKED;   // paused under the mini-dash
+    char game[PIN_SOCIAL_GAME];
+    int r = social_accept(id, game, us_now());
+    if (r) return r;
+    if (front && !strcmp(g->id, game)) { SL.close = 1; return 1; }      // it is running: it takes the invite
+    int gi = games_find(game);
+    if (gi < 0) return PIN_E_NOENT;
+    game_info_t gi_;
+    int type = 0;
+    games_internal(gi, &gi_, 0, &type, 0);
+    if (!gi_.playable || (type != PIN_APP_GAME && type != PIN_APP_APP)) return PIN_E_NOSYS;
+    int c = games_launch_check(game);
+    if (c) { st_log("social: can't start %s for an invite: %s", game, games_last_error()); return c == -4 ? PIN_E_NOSYS : PIN_E_BUSY; }
+    if (front && (g->susp_mode == PIN_SUSPEND_NONE || !appthreads_suspendable(g))) return PIN_E_NOSUSPEND;
+    snprintf(SL.game, sizeof SL.game, "%s", game);
+    SL.at = us_now();
+    SL.pending = SL.close = 1;
+    st_log("social: invite accepted: starting %s%s", game, front ? " (the game in front goes to the dashboard first)" : "");
+    return 0;
+}
+// sysui.c / guest.c, when a microapp opened from the mini-dash (or a toast) returns.
+void abi_social_after_micro(void)
+{
+    if (!SL.close) return;
+    SL.close = 0;
+    if (sysui_active()) sysui_overlay_close();
+    if (SL.pending && cur && cur->slot == SLOT_GAME) loader_home_hold();   // frozen in RAM; the shell makes room
+}
+// The dashboard's pause point (prog_frame): start the invited game.
+static void abi_social_shell_frame(struct prog *shell)
+{
+    if (!SL.pending || shell->slot != SLOT_SHELL || bgsched_is_bg(shell)) return;
+    if (us_now() - SL.at > SOCIAL_LAUNCH_TTL_US) { SL.pending = 0; st_log("social: launch of %s dropped (timed out)", SL.game); return; }
+    if (sysui_active() || scrsave_running() || loader_request_pending() || storage_installing()) return;
+    SL.pending = 0;
+    int sw = loader_make_room(SL.game, 0);           // a game frozen in RAM goes to the card (progress card)
+    if (sw) show_planes(shell);
+    if (sw < 0) {
+        st_log("social: can't start %s: the suspended game can't go to the card", SL.game);
+        toast_post(SOCIAL_APP_ID, "Couldn't join", "The game you were playing can't be suspended. Quit it first, then accept again.",
+                   0, TT_NONE, "");
+        return;
+    }
+    if (loader_request_launch(SL.game, SOCIAL_LAUNCH_ARGS)) return;
+    prog_exit(shell, 0);                             // as app_launch: the shell goes, the game starts, the shell comes back after
+}
+// Matchmaking tokens: the "multiplayer" game in front asks, the Social app fetches.
+static int a_social_mm_token(struct pin_social_mm *out)
+{
+    struct prog *p = P();
+    if (!social_game(p) || !(p->perms & PIN_PERM_MULTIPLAYER)) return PIN_E_ACCES;
+    if (!media_range_ok(p, out, sizeof *out)) return PIN_E_INVAL;
+    return social_mm_get(p->id, out, us_now());
+}
+static int a_social_mm_wanted(char game[PIN_SOCIAL_GAME]);
+// It reads the loader's programs: from a loop on a worker core, on the foreground thread (fgrelay.c).
+static int64_t r_social_mm_wanted(uint64_t a, uint64_t b, uint64_t c, uint64_t d) { (void)a; (void)b; (void)c; (void)d; return a_social_mm_wanted((char *)(uintptr_t)a); }
+static int a_social_mm_wanted(char game[PIN_SOCIAL_GAME])
+{
+    if (appthreads_context_owner()) return (int)fgrelay_call(appthreads_context_owner(), r_social_mm_wanted, (uint64_t)(uintptr_t)game, 0, 0, 0);
+    struct prog *p = P(); if (!social_app(p)) return PIN_E_ACCES;
+    if (!media_range_ok(p, game, PIN_SOCIAL_GAME)) return PIN_E_INVAL;
+    char g[PIN_SOCIAL_GAME];
+    const struct prog *f = &progs[SLOT_GAME];
+    while (social_mm_wanted(g))                       // only the game still in front, with the permission
+        if (!strcmp(g, f->id) && (f->state == PROG_RUNNING || f->state == PROG_PARKED) && (f->perms & PIN_PERM_MULTIPLAYER)) {
+            memcpy(game, g, PIN_SOCIAL_GAME);
+            return 1;
+        }
+    return 0;
+}
+static int a_social_mm_put(const char *game, const struct pin_social_mm *in, uint32_t ttl_s)
+{
+    struct prog *p = P(); if (!social_app(p)) return PIN_E_ACCES;
+    char g[PIN_SOCIAL_GAME];
+    if (social_str(p, game, g, sizeof g) || !media_range_ok(p, in, sizeof *in)) return PIN_E_INVAL;
+    if (strcmp(g, progs[SLOT_GAME].id) || !(progs[SLOT_GAME].perms & PIN_PERM_MULTIPLAYER)) return PIN_E_NOENT;
+    return social_mm_put(g, in, ttl_s, us_now());
+}
+static const struct pin_social_api social_api = {PIN_SOCIAL_ABI, 0, sizeof social_api, 0,
+    a_social_status, a_social_friends, a_social_set_detail, a_social_invite, a_social_invite_take,
+    a_social_publish, a_social_outgoing_take, a_social_deliver, a_social_taken_take, a_social_playing,
+    a_social_launch, a_social_mm_token, a_social_mm_wanted, a_social_mm_put};
+const void *social_abi_table(uint32_t min_size) { return min_size <= sizeof social_api ? &social_api : 0; }
+_Static_assert(sizeof(struct pin_social_friend) == 288, "SOC1 friend layout");
+_Static_assert(sizeof(struct pin_social_invite) == 448, "SOC1 invite layout");
+_Static_assert(sizeof(struct pin_social_outgoing) == 368, "SOC1 outgoing layout");
+_Static_assert(sizeof(struct pin_social_mm) == 256, "SOC1 mm layout");
+_Static_assert(sizeof(struct pin_social_api) == 16 + 8 * 14, "SOC1 table: 14 entries");
+// ---- INP1: per-program input options (pin_input_abi.h, 7.2) ----------------
+static int a_input_set_flags(uint32_t flags)
+{
+    struct prog *p = P(); if (!p) return PIN_E_ACCES;
+    p->input_flags = flags & (PIN_INPUT_F_TEXT | PIN_INPUT_F_PAD_DEADZONE);
+    memset(p->dz_last, 0, sizeof p->dz_last);
+    return 0;
+}
+static int a_input_pad_deadzone(uint32_t stick, uint32_t trigger)
+{
+    struct prog *p = P(); if (!p) return PIN_E_ACCES;
+    if (stick > 30000 || trigger > 30000) return PIN_E_INVAL;
+    p->dz_stick = (uint16_t)(stick ? stick : PIN_INPUT_DEADZONE_STICK);
+    p->dz_trig = (uint16_t)(trigger ? trigger : PIN_INPUT_DEADZONE_TRIGGER);
+    return 0;
+}
+static const struct pin_input_api input_api = { PIN_INPUT_ABI, 0, sizeof input_api, 0, a_input_set_flags, a_input_pad_deadzone };
+
+// ---- GDO1: the guide overlay (guide_ov.c, docs/guide-overlay.md) -----------
+// Microapps pin a guide to the game under the mini-dash; games don't get it.
+static int guide_caller(const struct prog *p) { return p && p->slot == SLOT_MICRO; }
+static int guide_str(const struct prog *p, const char *s, char *out, size_t cap)   // copy a caller string, bounded
+{
+    size_t n = 0;
+    if (!s) { out[0] = 0; return 0; }
+    while (n + 1 < cap && media_range_ok(p, s + n, 1) && s[n]) { out[n] = s[n]; n++; }
+    if (!media_range_ok(p, s + n, 1)) return PIN_E_INVAL;
+    out[n] = 0;
+    return 0;
+}
+static int a_guide_game(struct pin_guide_game *out)
+{
+    struct prog *p = P(); if (!guide_caller(p)) return PIN_E_ACCES;
+    if (!media_range_ok(p, out, sizeof *out)) return PIN_E_INVAL;
+    const struct prog *g = &progs[SLOT_GAME];
+    memset(out, 0, sizeof *out);
+    if (g->state != PROG_RUNNING && g->state != PROG_PARKED) return 0;
+    snprintf(out->id, sizeof out->id, "%s", g->id);
+    snprintf(out->title, sizeof out->title, "%s", su_title());
+    return 1;
+}
+static int a_guide_pin(const struct pin_guide_doc *d)
+{
+    struct prog *p = P(); if (!guide_caller(p)) return PIN_E_ACCES;
+    static char game[PIN_GUIDE_ID], title[PIN_GUIDE_TITLE], credit[PIN_GUIDE_CREDIT];
+    if (!media_range_ok(p, d, sizeof *d) || d->size < sizeof *d || d->len > PIN_GUIDE_TEXT_MAX) return PIN_E_INVAL;
+    if (guide_str(p, d->game, game, sizeof game) || guide_str(p, d->title, title, sizeof title) ||
+        guide_str(p, d->credit, credit, sizeof credit) || !game[0]) return PIN_E_INVAL;
+    if (d->len && !media_range_ok(p, d->text, d->len)) return PIN_E_INVAL;
+    if (guide_ov_pin(game, title, credit, d->text, d->len, d->line, d->flags)) return PIN_E_INVAL;
+    st_log("guide: %s pinned \"%s\" (%u bytes) to %s", p->id, title, d->len, game);
+    return 0;
+}
+static int a_guide_unpin(void) { struct prog *p = P(); if (!guide_caller(p)) return PIN_E_ACCES; return guide_ov_unpin(); }
+static int a_guide_where(struct pin_guide_where *out)
+{
+    struct prog *p = P(); if (!guide_caller(p)) return PIN_E_ACCES;
+    if (!media_range_ok(p, out, sizeof *out)) return PIN_E_INVAL;
+    return guide_ov_where(out);
+}
+static const struct pin_guide_api guide_api = { PIN_GUIDE_ABI, 0, sizeof guide_api, 0,
+    a_guide_game, a_guide_pin, a_guide_unpin, a_guide_where };
+const void *guide_abi_table(uint32_t min_size) { return min_size <= sizeof guide_api ? &guide_api : 0; }
+_Static_assert(sizeof(struct pin_guide_doc) == 48, "GDO1 doc layout");
+_Static_assert(sizeof(struct pin_guide_api) == 16 + 8 * 4, "GDO1 table: 4 entries");
+// ---- OSK1: the on-screen keyboard (osk_ov.c, docs/on-screen-keyboard.md) ------
+// Any program; the keyboard belongs to the one that opened it.
+static int a_osk_open(const struct pin_osk_params *q)
+{
+    struct prog *p = P();
+    if (!p || !q || !media_range_ok(p, q, sizeof q->size) || q->size < sizeof *q || !media_range_ok(p, q, sizeof *q))
+        return PIN_E_INVAL;
+    struct pin_osk_params c = *q;                   // the caller may change it under us
+    static char title[PIN_OSK_TITLE_MAX], text[PIN_OSK_TEXT_MAX];
+    if (guide_str(p, c.title, title, sizeof title) || guide_str(p, c.text, text, sizeof text)) return PIN_E_INVAL;
+    int r = osk_ov_open(p, c.kind, c.flags, c.max_len, title, text, c.cursor);
+    volatile char *z = text; for (size_t i = 0; i < sizeof text; i++) z[i] = 0;
+    if (!r) st_log("osk: %s opened the keyboard (kind %u)", p->id, (unsigned)c.kind);   // (never the text)
+    return r;
+}
+static int a_osk_poll(struct pin_osk_event *ev)
+{
+    struct prog *p = P();
+    if (!p || !ev || !media_range_ok(p, ev, sizeof ev->size) || ev->size < sizeof *ev || !media_range_ok(p, ev, sizeof *ev))
+        return PIN_E_INVAL;
+    return osk_ov_poll(p, ev);
+}
+static int a_osk_close(void) { return osk_ov_close(P()); }
+static int a_osk_set_text(const char *t, int32_t cursor)
+{
+    struct prog *p = P();
+    static char text[PIN_OSK_TEXT_MAX];
+    if (!p || guide_str(p, t, text, sizeof text)) return PIN_E_INVAL;
+    int r = osk_ov_set_text(p, text, cursor);
+    volatile char *z = text; for (size_t i = 0; i < sizeof text; i++) z[i] = 0;
+    return r;
+}
+static const struct pin_osk_api osk_api = { PIN_OSK_ABI, 0, sizeof osk_api, 0,
+    a_osk_open, a_osk_poll, a_osk_close, a_osk_set_text };
+const void *osk_abi_table(uint32_t min_size) { return min_size <= sizeof osk_api ? &osk_api : 0; }
+_Static_assert(sizeof(struct pin_osk_params) == 48, "OSK1 params layout");
+_Static_assert(sizeof(struct pin_osk_event) == 32 + PIN_OSK_TEXT_MAX, "OSK1 event layout");
+_Static_assert(sizeof(struct pin_osk_api) == 16 + 8 * 4, "OSK1 table: 4 entries");
+
+// ------------------------------------------------------------- control hints (HNT1) ---
+// The controller used last (inputhint.c), for any program's button hints.
+static int a_input_hint(struct pin_input_hint *out)
+{
+    if (!out || !media_range_ok(P(), out, sizeof *out)) return PIN_E_INVAL;
+    return inputhint_get(out);
+}
+static const struct pin_hints_api hints_api = {PIN_HINTS_ABI, 0, sizeof hints_api, 0, a_input_hint};
+const void *inputhint_abi_table(uint32_t min_size) { return min_size <= sizeof hints_api ? &hints_api : 0; }
+// ------------------------------------------------------------- transfers (PXF1) ---
+// pin_transfer.h: any program reports its downloads / installs for the
+// transfer card (xfer.c). Keyed by the program's id and its own number.
+static int a_xfer_report(uint32_t id, const struct pin_xfer *x)
+{
+    struct prog *p = P();
+    if (!p) return PIN_E_ACCES;
+    if (!x || !media_range_ok(p, x, sizeof *x) || x->size < sizeof *x) return PIN_E_INVAL;
+    struct pin_xfer c = *x;                          // one copy: the program may change it meanwhile
+    c.title[sizeof c.title - 1] = 0;
+    c.detail[sizeof c.detail - 1] = 0;
+    if (c.kind > PIN_XFER_TASK || c.state > PIN_XFER_GONE) return PIN_E_INVAL;
+    return xfer_report(p->id, id, c.kind, c.state, c.flags, c.done, c.total, c.title, c.detail) == XFER_E_FULL ? PIN_E_NOSPC : 0;
+}
+static const struct pin_transfer_api xfer_api = { PIN_TRANSFER_ABI, 0, sizeof xfer_api, 0, a_xfer_report };
+_Static_assert(sizeof(struct pin_xfer) == 144, "PXF1 pin_xfer layout");
+_Static_assert(sizeof(struct pin_transfer_api) == 16 + 8 * 1, "PXF1 table: 1 entry");
+// ------------------------------------------------------ worker requests (WRQ1) ---
+// wreq_sys.c carries a worker's file ops out on core 0 for the owner: the
+// same sandbox paths, errors and times as the fs_* calls above.
+int abi_req_path(struct prog *p, uint32_t root, const char *path, char *out, size_t outsz, int write)
+{ return mkpath(p, root, path, out, outsz, write); }
+int abi_req_fr(int fr) { return map_fr((FRESULT)fr); }
+int64_t abi_req_fat_time(uint16_t d, uint16_t t) { return fat_time_us(d, t); }
+static int duo_call(unsigned op, void *buf, unsigned size)
+{
+    fg_enter();
+    struct prog *p = P();
+    int r = PIN_E_ACCES;
+    if (duo_is(p)) {
+        int data = op == PIN_DUO_SEND || op == PIN_DUO_FAST || op == PIN_DUO_RECV;
+        if (!data || (size && size <= PIN_DUO_MAX && prog_range_ok(p, buf, size)))
+            r = duo_link_call(duo_player_base(p), op, buf, size);
+        else r = PIN_E_INVAL;
+    }
+    fg_leave();
+    return r;
+}
+static const struct pin_duo_link duo_link = { PIN_DUO_LINK_ABI, 0, sizeof duo_link, 0, duo_call };
+
 const struct pin_abi *abi_get_abi(uint32_t major, uint32_t min_size)
 {
+    if (major == PIN_DUO_LINK_ABI)
+        return duo_is(P()) && min_size <= sizeof duo_link ? (const struct pin_abi *)&duo_link : 0;
+    if (major == PIN_REQ_ABI) return (const struct pin_abi *)wreq_table(min_size);
+    if (major == PIN_TRANSFER_ABI) return min_size <= sizeof xfer_api ? (const struct pin_abi *)&xfer_api : 0;
+    if (major == PIN_SOCIAL_ABI) return min_size <= sizeof social_api ? (const struct pin_abi *)&social_api : 0;
+    if (major == PIN_GUIDE_ABI) return (const struct pin_abi *)guide_abi_table(min_size);
+    if (major == PIN_HINTS_ABI) return (const struct pin_abi *)inputhint_abi_table(min_size);
+    if (major == PIN_INPUT_ABI) return min_size <= sizeof input_api ? (const struct pin_abi *)&input_api : 0;
+    if (major == PIN_OSK_ABI) return (const struct pin_abi *)osk_abi_table(min_size);
     if(major==PIN_ENGINE_SETTINGS_ABI)return min_size<=sizeof engset_api?(const struct pin_abi *)&engset_api:0;
+    if(major==PIN_DYNRES_ABI)return min_size<=sizeof dynres_api?(const struct pin_abi *)&dynres_api:0;
     if(major==PIN_CONTEXT_TAB_ABI)return min_size<=sizeof context_tab_api?(const struct pin_abi *)&context_tab_api:0;
+    if (major == PIN_LIVE_SURFACE_ABI)
+        return P() && P()->slot == SLOT_SHELL && min_size <= sizeof surface_api ? (const struct pin_abi *)&surface_api : 0;
     if (major == PIN_LIVE_VIEW_ABI)                  // agent D: shells only; anything else is told it does not exist
         return P() && P()->slot == SLOT_SHELL && min_size <= sizeof live_view_api ? (const struct pin_abi *)&live_view_api : 0;
     if(major==PIN_NATIVE_UI_ABI)return min_size<=sizeof native_ui_api?(const struct pin_abi *)&native_ui_api:0;
@@ -2671,6 +3727,8 @@ const struct pin_abi *abi_get_abi(uint32_t major, uint32_t min_size)
 // ------------------------------------------------- program setup/teardown ---
 void abi_prog_init(struct prog *p)
 {
+    if(p->slot==SLOT_SAVER)engset_saver_starts++;    // a screensaver's engine settings are read again
+    if(p->slot==SLOT_GAME||p->slot==SLOT_SAVER)perf_overlay_dynres(0,0,0,0);   // the last program's scale is gone
 #if USE_REMOTE
     if(p->slot==SLOT_SHELL)remote_debug_nav_reset();
 #endif
@@ -2685,7 +3743,9 @@ void abi_prog_init(struct prog *p)
     gamepad_guide_taken();
 #endif
     if (p->app_type == PIN_APP_SHELL)
-        for (int i = 2; i < 8; i++) if (p->hid_prev[i] >= 4 && p->hid_prev[i] != HID_HOME) set_key(p, p->hid_prev[i], 1);
+        for (int i = 2; i < 8; i++) if (p->hid_prev[i] >= 4 && !oskey_kbd(p->hid_prev[i])) set_key(p, p->hid_prev[i], 1);
+    p->input_flags = 0; p->dz_stick = PIN_INPUT_DEADZONE_STICK; p->dz_trig = PIN_INPUT_DEADZONE_TRIGGER;   // INP1: off until asked
+    memset(p->dz_last, 0, sizeof p->dz_last);
 }
 
 // ------------------------------------------ suspend to disk (suspend.c) ---
@@ -2845,6 +3905,7 @@ void abi_teardown(struct prog *p)
     gpu_drain_prog(p,UINT64_MAX);
     if(live_overlay_owner==p && sysui_active())sysui_overlay_close();
     context_tab_owner_gone(p);
+    xfer_owner_gone(p->id);                       // its running transfers leave the transfer card
     live_overlay_end(p);
     native_ui_text_owner_gone(p);
     legacy_input_reset(route(p));
@@ -2883,6 +3944,7 @@ void abi_teardown(struct prog *p)
     free(p->emanifest); p->emanifest = 0;
     if (p->slot == SLOT_GAME && p->app_type == PIN_APP_ENGINE) engset_unload();   // writes a change still pending
     if (p->ov) { for (int i = 0; i < PIN_OVERLAY_MAX_ITEMS * 16; i++) free(p->ov->thumb[i]); free(p->ov); p->ov = 0; }
+    wreq_owner_gone(p);                               // worker requests: cancelled, their files closed
     netabi_release(p);                                // sockets + lookups it left open
     aac_abi_release(p);                               // AAC decoders it left open (agent E)
 #if USE_VDEC

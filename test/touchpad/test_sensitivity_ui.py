@@ -27,7 +27,7 @@ int main(void){
  selected.bluetooth=selected.bt.paired=selected.bt.connected=selected.bt.supported=1;build_settings();
  assert(action_count()==5&&!strcmp(action_name(0),"Disconnect")&&!strcmp(action_name(1),"Forget device")&&!strcmp(action_name(2),"Player")&&
         !strcmp(action_name(3),"Button layout")&&!strcmp(action_name(4),"Touchpad sensitivity"));
- {char v[40];assert(!strcmp(setting_value(2,v,40),"Auto (Player 1)")&&!strcmp(setting_value(3,v,40),"Xbox (A bottom)")&&!strcmp(setting_value(4,v,40),"75%"));}
+ {char v[40];assert(!strcmp(setting_value(2,v,40),"Auto")&&!strcmp(setting_value(3,v,40),"Xbox (A bottom)")&&!strcmp(setting_value(4,v,40),"75%"));}
  for(int i=0;i<4;i++)opt_input(SU_DOWN,0);
  assert(opt_focus==4);
  opt_input(SU_LEFT,0);assert(selected.d.touch_speed==70);

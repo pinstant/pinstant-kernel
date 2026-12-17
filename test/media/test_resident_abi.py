@@ -5,11 +5,12 @@ r=Path(__file__).resolve().parents[2]
 bg=(r/'src/kernel/bgsched.c').read_text();abi=(r/'src/kernel/abi.c').read_text();guest=(r/'src/kernel/guest.c').read_text()
 def section(s,a,b):return s[s.index(a):s.index(b,s.index(a))]
 stack=section(bg,'int bgsched_stack_range_ok(', 'static void bg_yield(')
-lookup=section(bg,'static struct bgapp *bg_of(', '// Only the currently')
-register=section(bg,'static int bg_micro_background(', 'static int bg_toast(')
+lookup=section(bg,'static struct bgapp *bg_self(', 'static void bg_loop(')
+register=section(bg,'static int bg_micro_background(', '// Foreground-only entries')
 table=section(bg,'static void table_build(', 'const void *bgsched_get_abi(')
-guest_table=section(guest,'const void *guest_get_abi(', 'int guest_micro_running(')
-wrappers=section(abi,'static int media_trusted(', '// At p\'s pause points')
+guest_table=section(guest,'const void *guest_get_abi(', 'int guest_panel_pending(')
+wrappers=section(abi,'static int media_trusted(', 'static uint64_t handover_t0_us;')
+wrappers+=section(abi,'static int media_range_ok(', '// At p\'s pause points')
 pre=r'''
 #include <assert.h>
 #include <stdint.h>
@@ -18,10 +19,18 @@ pre=r'''
 #include <setjmp.h>
 #include "bgsched.h"
 #include "media.h"
-enum {PROG_RUNNING=1,PH_EMPTY=0,PH_INIT,PH_READY,PH_DEAD,BG_N=2,TICK_STACK=128*1024,OUT_REGISTERED=3};
+#include "pin_threads.h"
+#include "pin_social.h"
+#include "pin_guide.h"
+#include "pin_hints.h"
+#include "pin_osk.h"
+#include "pin_dynres_abi.h"
+#define SLOT_SAVER 2
+#define USE_AUDIO 1
+enum {PROG_RUNNING=1,PH_EMPTY=0,PH_INIT,PH_READY,PH_DEAD,BG_N=2,TICK_STACK=128*1024};
 struct prog {uint64_t base,size;int state,slot,app_type;char id[72];};
-struct bgapp {int phase;struct prog *p;int (*tick)(uint32_t);uint8_t *stack;int parked_main;unsigned init_us;};
-static struct {struct bgapp app[BG_N];struct bgapp *running;int sched;} B;
+struct bgapp {int phase;struct prog *p;int (*tick)(uint32_t);uint8_t *stack;unsigned init_us;};
+static struct {struct bgapp app[BG_N];struct bgapp *running;} B;
 static struct prog *cur;
 static struct prog *P(void){return cur;}
 static uint64_t read_cntpct(void){return 1000;}
@@ -55,11 +64,30 @@ static int vinput_abi_create(void){return 0;}
 static int vinput_abi_push(void){return 0;}
 static int vinput_abi_release(void){return 0;}
 static int vinput_abi_destroy(void){return 0;}
-static void irq_off(void){}
+// Isolate the base ABI from unrelated side tables and foreground relays.
+#define appthreads_foreground() NULL
+#define appthreads_table(n) NULL
+#define social_abi_table(n) NULL
+#define guide_abi_table(n) NULL
+#define inputhint_abi_table(n) NULL
+#define osk_abi_table(n) NULL
+#define abi_get_abi(m,n) NULL
+static int bg_sys_exit_(int code){return code;}
+static int (*full_ss_run)(const char *);
+static int (*full_ss_inhibit)(uint32_t);
+static int bg_ss_run(const char *id){return full_ss_run(id);}
+static int bg_ss_inhibit(uint32_t on){return full_ss_inhibit(on);}
+#define bg_vin_create vinput_abi_create
+#define bg_vin_push vinput_abi_push
+#define bg_vin_release vinput_abi_release
+#define bg_vin_destroy vinput_abi_destroy
+static const void *media_bus;
+static void ax_media_owner(const void *owner,int on){media_bus=on?owner:NULL;}
+static unsigned appthreads_bg_self(void){return 1;}
+static uint64_t appthreads_bg_cpu_us(unsigned slot){assert(!slot);return 42;}
 #define st_log(...) ((void)0)
 static jmp_buf registered;
-static int out_why;
-static void ctx_switch(void *a,void *b){(void)a;(void)b;longjmp(registered,1);}
+static _Noreturn void bg_loop(struct bgapp *b){assert(b==B.app);longjmp(registered,1);}
 '''
 post=r'''
 static int tick(uint32_t n){return (int)n;}
@@ -67,7 +95,7 @@ static unsigned char stack_mem[TICK_STACK],foreign_stack[TICK_STACK],app_mem[819
 int main(void){
  // Every slot has a distinct sentinel: relative/absolute confusion cannot hide.
  void **src=(void **)((char *)&full_table+16);
- for(unsigned i=0;i<151;i++)src[i]=(void *)(uintptr_t)(0x10000+16*i);
+ for(unsigned i=0;i<152;i++)src[i]=(void *)(uintptr_t)(0x10000+16*i);
  full_table.t.abi_major=1;full_table.t.size=sizeof full_table;
  table_build();
  for(unsigned i=0;i<3;i++)assert(bg_table.ext[EXT_UDP_QUEUE0+i]==src[120+i]);
@@ -77,12 +105,14 @@ int main(void){
  for(unsigned i=EXT_VDEC0;i<EXT_VDEC0+4;i++)assert(bg_table.ext[i]==(void *)denied);
  for(unsigned i=EXT_MIGRATE0;i<EXT_GROUP;i++)assert(bg_table.ext[i]==(void *)denied);
  assert(bg_table.ext[EXT_PLAYER]==(void *)denied);
+ assert(bg_table.ext[EXT_AUDIO_VIZ]==(void *)denied);
  // Exercise the actual modal table and its media command, not a direct call
  // that would miss absolute-vs-tail-index mistakes on the browser side.
  src[144]=(void *)a_media_command;
  assert(guest_get_abi(1,sizeof gtab)==&gtab);
  for(unsigned i=0;i<5;i++)assert(gtab.ext[EXT_MEDIA0+i]==src[141+i]);
  assert(gtab.ext[EXT_GROUP]==src[149] && gtab.ext[EXT_PLAYER]==src[150]);
+ assert(gtab.ext[EXT_AUDIO_VIZ]==src[151]);   // a shader screensaver reads the music (rc18)
  for(unsigned i=EXT_MIGRATE0;i<EXT_GROUP;i++)assert(gtab.ext[i]==(void *)g_denied);
  assert(!guest_get_abi(2,sizeof gtab));
  int (*guest_send)(uint32_t,int64_t,const void *,uint32_t)=gtab.ext[EXT_MEDIA0+3];
@@ -93,7 +123,7 @@ int main(void){
  assert(!bgsched_stack_range_ok(&resident,stack_mem,1));
  // Production registration must pin the inbox before publishing PH_READY.
  if(!setjmp(registered)) {bg_micro_background(tick);assert(0);}
- assert(B.app[0].phase==PH_READY && out_why==OUT_REGISTERED);
+ assert(B.app[0].phase==PH_READY && B.app[0].tick==tick && B.app[0].init_us==42);
  B.running=&B.app[0];
  assert(bgsched_stack_range_ok(&resident,stack_mem,TICK_STACK));
  assert(bgsched_stack_range_ok(&resident,stack_mem+TICK_STACK-1,1));
@@ -123,12 +153,12 @@ int main(void){
  assert(a_media_command_take(cmd,data,32)==0);
  struct pin_media_info *info=(void *)(stack_mem+8192);memset(info,0,sizeof *info);
  info->size=sizeof *info;info->state=PIN_MEDIA_BUFFERING;info->art=(void *)(stack_mem+16384);info->art_w=2;info->art_h=2;
- assert(a_media_session_update(info)==0 && media_app_buffering(resident.id));
+ assert(a_media_session_update(info)==0 && media_app_buffering(resident.id) && media_bus==&resident);
  info->art=(void *)foreign_stack;assert(a_media_session_update(info)==PIN_E_INVAL);
  struct pin_media_status *status=(void *)(stack_mem+24576);memset(status,0,sizeof *status);status->size=sizeof *status;
  assert(a_media_session_get(PIN_MEDIA_OWN_APP,status)==0 && status->state==PIN_MEDIA_BUFFERING);
  status->art_out=(void *)foreign_stack;status->art_cap=4;assert(a_media_session_get(PIN_MEDIA_OWN_APP,status)==PIN_E_INVAL);
- assert(a_media_session_end()==0);
+ assert(a_media_session_end()==0 && !media_bus);
  media_owner_gone(&resident);cur=&other;
  assert(a_media_command(PIN_MEDIA_CMD_CUSTOM,0,ui_mem,6)==PIN_E_NOENT);
  // No free inbox: registration must fail without reporting PH_READY.
@@ -141,6 +171,6 @@ int main(void){
 '''
 with tempfile.TemporaryDirectory(prefix='resident-abi-')as d:
  c=Path(d)/'test.c';exe=Path(d)/'test.exe';c.write_text(pre+lookup+stack+register+table+guest_table+wrappers+post)
- subprocess.run([os.environ.get('CC','clang')]+shlex.split(os.environ.get('RESIDENT_TEST_FLAGS',''))+['-std=c11','-D_GNU_SOURCE','-Wall','-Wextra','-Werror','-Wno-unused-function','-Isrc/kernel',str(c),'src/kernel/media.c','-o',str(exe)],cwd=r,check=True)
+ subprocess.run([os.environ.get('CC','clang')]+shlex.split(os.environ.get('RESIDENT_TEST_FLAGS',''))+['-std=c11','-D_GNU_SOURCE','-Wall','-Wextra','-Werror','-Wno-unused-function','-Isrc/kernel',str(c),'src/kernel/media.c','src/kernel/os_settings.c','src/lib/json.c','-o',str(exe)],cwd=r,check=True)
  subprocess.run([str(exe)],check=True)
 

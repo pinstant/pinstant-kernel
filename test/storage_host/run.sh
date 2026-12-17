@@ -6,7 +6,7 @@ set -euo pipefail
 SRC="${SRC:-$(cd "$(dirname "$0")/../.." && pwd)}"
 W="${W:-/tmp/pin_storage_test}"
 rm -rf "$W"; mkdir -p "$W/src/kernel" "$W/src/lib" "$W/src/fatfs" "$W/test/storage_host"
-cp "$SRC"/src/kernel/{blkq.c,blkq.h,storage.c,storage.h,storage_int.h,games.c,games.h,emmc2.h,loader.h,sdpart.c,sdpart.h,sdtest.c,sdtest.h} "$W/src/kernel/"
+cp "$SRC"/src/kernel/{blkq.c,blkq.h,storage.c,storage.h,storage_int.h,games.c,games.h,pin_engine_choice.h,emmc2.h,loader.h,sdpart.c,sdpart.h,sdtest.c,sdtest.h} "$W/src/kernel/"
 cp "$SRC"/src/lib/{json.c,json.h,sha256.c,sha256.h,tar.c,tar.h,zstddeclib.c,zstd.h,zstd_errors.h,stb_image.h,stb_image_impl.c} "$W/src/lib/"
 cp "$SRC"/src/fatfs/* "$W/src/fatfs/"
 cp "$SRC"/test/storage_host/{test_storage.c,mkpkg.py} "$W/test/storage_host/"

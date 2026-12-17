@@ -89,7 +89,13 @@ int  toast_post(const char *app_id, const char *title, const char *body, uint32_
                 int target, const char *arg);
 // ABI entry (proposed rc8 "toast"): p = the caller; t = struct pin_toast.
 int  toast_abi(struct prog *p, const void *t);
+// The volume card (volkeys.c): shown at once over any other toast (which
+// shows again after it), redrawn in place by the next call while it is up,
+// gone 2 s after the last. level 0..100 draws the bar; -1 = muted (empty).
+// app_id: whose icon ("" = the system). Not over the mini-dash.
+int  toast_volume(const char *app_id, const char *title, const char *body, int level);
 // Every pause point (guest_frame): release held, show the next, slide.
+void toast_prepare_frame(void);
 void toast_frame(struct prog *front);
 int toast_loading_frame(struct prog *front);
 // Home / Guide pressed: 1 if a toast took it (loader_overlay_toggle).
@@ -110,6 +116,10 @@ int  toast_take_micro(char id[65], char arg[64]);
 // accept = suspend the game, the dashboard opens on the route.
 int  toast_route_offer(char title[48], char route[32], char arg[64]);
 void toast_route_accept(void);
+// xfer.c (the transfer card): Settings > Notifications (dnd, muted, the
+// corner), and the height of the toast showing now (0 = none) to stack under.
+const struct toast_cfg *toast_config(void);
+int  toast_card_height(void);
 #endif
 
 #endif

@@ -109,7 +109,7 @@ static int foreground(void)
 #ifdef HOST
     return view_host_foreground;
 #else
-    return !spin_live || smp_core_id() == 1;
+    return !spin_live || smp_on_fg_core();
 #endif
 }
 static uint64_t tps(void) { return read_cntfrq(); }

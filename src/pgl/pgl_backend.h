@@ -1,7 +1,7 @@
 // pgl_backend.h - interface between the pgl GL front-end (pgl.c: state,
 // matrices, immediate mode, primitive assembly, texture objects) and a
 // rasteriser back-end: pgl_v3d.c (the V3D 4.2 GPU, on the Pi) or
-// test/quake_host/pgl_soft.c (a reference software rasteriser for host
+// src/pgl/pgl_soft.c (a reference software rasteriser for host
 // tests). GPL-2.0-or-later.
 #ifndef PGL_BACKEND_H
 #define PGL_BACKEND_H
@@ -68,7 +68,7 @@ void pgl_swap(void);                            // end of frame (GL_EndRendering
 // a game takes the GPU over; pgl_init() brings pgl back).
 void pgl_shutdown(void);
 // If set, pglb_end_frame() hands finished frames here instead of the default
-// platform present (quake_glue_present). Used by the dashboard UI.
+// platform present (hvs_present_scaled). Used by the dashboard UI.
 extern void (*pgl_present_override)(const void *buf, int w, int h, int pitch);
 int  pgl_width(void);
 int  pgl_height(void);

@@ -15,6 +15,7 @@
 #include "../../src/kernel/emmc2.h"
 #include "../../src/kernel/loader.h"
 #include "../../src/kernel/appmgr.h"
+#include "../../src/kernel/artcache.h"
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); fails++; } } while (0)
@@ -46,6 +47,7 @@ static void eject(void) { present = 0; for (int t = 0; t < 500 && storage_state(
 
 // ---- kernel stubs ----
 const struct loader_engine_req *engine_req;
+void artcache_remove(const char *key) { (void)key; }  // no screenshot cache on the fake card
 int loader_abi_supported(int major) { return major == 1; }
 int loader_check_elf(const char *path, char *err, size_t es) { (void)path; (void)err; (void)es; return 0; }   // games_launch_check (PIN_LAUNCH_F_CHECK)
 int loader_run(const char *id, const char *gd, const char *sd, const char *entry, int abi, char *err, size_t es)

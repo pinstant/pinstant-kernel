@@ -1,6 +1,7 @@
 """Two-arena GPU pool through the production allocator (v3d_pool.h) and the
 production BO create / create_at / free functions sliced from v3d.c, plus a
-check that the second arena's fixed range collides with nothing claimed."""
+check that the second arena's fixed range collides with nothing claimed
+(the background program pool included)."""
 from pathlib import Path
 import re,subprocess,tempfile
 root=Path(__file__).resolve().parents[2]
@@ -18,16 +19,31 @@ assert base+size<=arm_ram_end<0x40000000                         # ARM RAM below
 claims={'kernel image':(0x80000,num((root/'link.ld').read_text(),r'ASSERT\(_end <= (0x[0-9A-Fa-f]+)')),
  'write queue':(num((src/'sysdrive.c').read_text(),r'#define WQ_DATA_ADDR (0x[0-9A-Fa-f]+)'),0x12800000),
  'sector cache':(num((src/'sysdrive.c').read_text(),r'#define RC_DATA_ADDR (0x[0-9A-Fa-f]+)'),0x12C00000),
- 'pak':(num((src/'quake_glue.c').read_text(),r'#define QUAKE_PAK_ADDR (0x[0-9A-Fa-f]+)'),None),
  'persistent log':(num((src/'klog.c').read_text(),r'#define KLOG_PERSIST_ADDR (0x[0-9A-Fa-f]+)'),None),
- 'firmware device tree':(0x2E000000,0x30000000)}
-claims['pak']=(claims['pak'][0],claims['pak'][0]+(64<<20));claims['persistent log']=(claims['persistent log'][0],claims['persistent log'][0]+(2<<20))
-loader=(src/'loader.c').read_text();slots=re.findall(r'\{ (0x[0-9A-F]+)ULL, (0x[0-9A-F]+)ULL \}',loader[loader.index('slot_mem[SLOT_COUNT]'):])
-assert len(slots)==6
+ 'firmware device tree':(0x2E000000,0x30000000),
+ 'guest window glass':(num((src/'guest.c').read_text(),r'#define GUEST_GLASS_MEM_ADDR (0x[0-9A-Fa-f]+)'),
+                       num((src/'guest.c').read_text(),r'#define GUEST_GLASS_MEM_ADDR (0x[0-9A-Fa-f]+)')+num((src/'guest.c').read_text(),r'#define GUEST_GLASS_MEM_BYTES (0x[0-9A-Fa-f]+)'))}
+claims['persistent log']=(claims['persistent log'][0],claims['persistent log'][0]+(2<<20))
+loader=(src/'loader.c').read_text();slots=re.findall(r'\{ (0x[0-9A-F]+)ULL, (0x[0-9A-F]+)ULL \}',loader[loader.index('slot_mem[SLOT_BG0]'):loader.index('bg_mem[')])
+assert len(slots)==5   # game, shell, guest, micro, Duo
+second=tuple(int(x,0) for x in slots.pop())
+game=tuple(int(x,0) for x in slots[0])
+assert second==(game[0]+game[1]//2,game[1]//2)  # partitions the game slot
 for n,(b,s) in enumerate(slots):claims['slot %d'%n]=(int(b,0),int(b,0)+int(s,0))
+bgh=(src/'bgsched.h').read_text()
+pool_lo=(num(bgh,r'#define BGPOOL_LO_BASE\s+(0x[0-9A-Fa-f]+)'),num(bgh,r'#define BGPOOL_LO_END\s+(0x[0-9A-Fa-f]+)'))
+pool_hi=(num(bgh,r'#define BGPOOL_HI_BASE\s+(0x[0-9A-Fa-f]+)'),arm_ram_end)   # cut at the ARM RAM end the firmware reports
+assert num(bgh,r'#define BGPOOL_HI_CAP\s+(0x[0-9A-Fa-f]+)')<=0x3C000000
+claims['background pool (low)']=pool_lo;claims['background pool (high)']=pool_hi
+assert (pool_lo[1]-pool_lo[0]+pool_hi[1]-pool_hi[0])>>22==77   # 308 MB of 4 MB granules on a 4 GB Pi 400 (gpu_mem=64; the old pak range joined in OS 7.2)
+claims['second GPU arena']=(base,base+size)
+for x,(l1,h1) in claims.items():   # no two fixed claims overlap
+    for y,(l2,h2) in claims.items():
+        assert x==y or h1<=l2 or h2<=l1,x+' overlaps '+y
+del claims['second GPU arena']
 for name,(lo,hi) in claims.items():
     assert hi<=base or lo>=base+size,'second GPU arena overlaps '+name
-assert claims['pak'][1]==base and claims['persistent log'][0]==base+size   # exactly the gap between them
+assert pool_lo[1]==base and claims['persistent log'][0]==base+size   # exactly the gap between them (the old pak range is the pool's since OS 7.2)
 # the kernel maps it non-cacheable, the GPU page table maps every arena, and the totals cover both
 assert 'V3D_POOL2_BASE' in mmu and 'ATTR_NC' in mmu[mmu.index('V3D_POOL2_BASE'):mmu.index('V3D_POOL2_BASE')+200]
 assert 'for (int i = 0; i < V3D_POOL_ARENAS; i++)\n        map_pages(' in gpu.replace('\r\n','\n')

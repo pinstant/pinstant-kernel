@@ -191,6 +191,17 @@ int tar_feed(tar_reader *t, const void *data, size_t n)
     return t->state == T_END ? TAR_END : TAR_OK;
 }
 
+size_t tar_span(const tar_reader *t)
+{
+    switch (t->state) {
+    case T_HDR: return 512 - t->hlen;
+    case T_DATA: return t->remaining + t->pad > (uint64_t)SIZE_MAX ? SIZE_MAX : (size_t)(t->remaining + t->pad);
+    case T_PAD: case T_EXTPAD: return (size_t)t->pad;
+    case T_EXT: return t->ext_len - t->ext_have;
+    default: return 0;
+    }
+}
+
 int tar_finish(tar_reader *t)
 {
     if (t->state == T_END) return TAR_OK;

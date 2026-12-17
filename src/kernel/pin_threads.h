@@ -18,6 +18,21 @@
 /* Display main_call callbacks defer lifecycle pumping to the outer checkpoint. */
 #define PIN_THREAD_MAIN_CALL_DISPLAY 256u
 #define PIN_THREAD_GPU_CSD 512u
+/* The kernel understands the core request below (pin_threads_shared_core). */
+#define PIN_THREAD_CORE_REQUEST 1024u
+/* pin_thread_desc.flags of a core request: not a thread. The low bits are
+ * the number of cores this program's workers are spread over from now on:
+ * 1 = its own worker core (the default), 2 = also the core it shares with
+ * the dashboard. entry and stack are unused; *handle receives the number
+ * granted. Use pin_threads_shared_core(). */
+#define PIN_THREAD_DESC_CORES 0x80000000u
+/* The kernel quiesces a program's workers before a suspend when the program
+ * asked for it (pin_threads_quiesce): it waits for them to be joined
+ * instead of refusing. */
+#define PIN_THREAD_QUIESCE 2048u
+/* pin_thread_desc.flags of a quiesce opt-in: not a thread. Low bit: 1 = on,
+ * 0 = off. *handle receives 1 when on. Use pin_threads_quiesce(). */
+#define PIN_THREAD_DESC_QUIESCE 0x40000000u
 #define PIN_THREAD_MAX_WORKERS 16u
 struct pin_thread_caps {
     uint32_t size, flags, max_workers, stack_alignment;

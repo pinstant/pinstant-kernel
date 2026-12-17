@@ -167,6 +167,7 @@ int hidkeys_decode(const struct hidkeys *k, const uint8_t *rep, size_t len, uint
 static int held[HK_N];
 static uint32_t presses[HK_N];
 extern void homekey_usage(unsigned page, unsigned usage, int down) __attribute__((weak));   // homekey.c
+extern void volkeys_usage(int key, int down) __attribute__((weak));                           // volkeys.c
 
 void hidkeys_report(uint32_t *dev_down, uint32_t now)
 {
@@ -178,6 +179,7 @@ void hidkeys_report(uint32_t *dev_down, uint32_t now)
         __atomic_add_fetch(&held[key], on ? 1 : -1, __ATOMIC_RELEASE);
         if (on) __atomic_add_fetch(&presses[key], 1, __ATOMIC_RELEASE);
         if (key == HK_HOME && homekey_usage) homekey_usage(table[key].page, table[key].usage, on);
+        if ((key == HK_VOL_UP || key == HK_VOL_DOWN || key == HK_MUTE) && volkeys_usage) volkeys_usage(key, on);
     }
 }
 int hidkeys_down(int key) { return key >= 0 && key < HK_N && __atomic_load_n(&held[key], __ATOMIC_ACQUIRE) > 0; }

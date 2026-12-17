@@ -19,11 +19,13 @@
 #include <string.h>
 #include "sysui.h"
 #include "sysui_draw.h"
+#include "mdg.h"
 #include "sysui_int.h"
 #include "../ui/ui_atlas.h"
 #include "../ui/ui_tokens.h"
+#include "pin_hints.h"
 
-#define SU_GLYPH_MIRROR_SHA256 "add8fcc42e666a2f1cc2a7289d5660a0f85f0efbdebc2605261b40e3752d7f15"
+#define SU_GLYPH_MIRROR_SHA256 "c8c09633217510e71e305d3bb5581e0a10c5362c85885c925801ca93f6b52906"
 const char su_glyph_mirror_sha256[] = SU_GLYPH_MIRROR_SHA256;
 
 // ---- the atlas pieces: two text styles and the cross icon -------------------
@@ -131,8 +133,11 @@ static void g_shape(struct surf *s, float x, float y, float w, float h, float r,
     if (r * 2 > w) r = w / 2;
     if (r * 2 > h) r = h / 2;
     if (t > 0 && r < t) r = t;
-    for (int py = ifloor(y) - 1; py <= ifloor(y + h) + 1; py++)
-        for (int px = ifloor(x) - 1; px <= ifloor(x + w) + 1; px++) {
+    int bx = ifloor(x) - 1, by = ifloor(y) - 1;
+    struct su_cov k;
+    su_cov_begin(&k, s, bx, by, ifloor(x + w) + 2 - bx, ifloor(y + h) + 2 - by, c);
+    for (int py = by; py <= ifloor(y + h) + 1; py++)
+        for (int px = bx; px <= ifloor(x + w) + 1; px++) {
             float cov;
             if (r < 0.5f && t <= 0) {            // a plain box: area coverage on each axis
                 float x0 = px > x ? px : x, x1 = px + 1 < x + w ? px + 1 : x + w;
@@ -143,42 +148,13 @@ static void g_shape(struct surf *s, float x, float y, float w, float h, float r,
                 cov = clamp01(0.5f - d);
                 if (t > 0) cov -= clamp01(0.5f - (d + t));
             }
-            if (cov > 0) put(s, px, py, c, (unsigned)(cov * (float)ca + 0.5f));
+            if (cov > 0) su_cov_put(&k, px - bx, py - by, (unsigned)(cov * (float)ca + 0.5f));
         }
+    su_cov_end(&k);
 }
 #define g_rrect(s, x, y, w, h, r, c)         g_shape(s, x, y, w, h, r, 0, c)
 #define g_rect(s, x, y, w, h, c)             g_shape(s, x, y, w, h, 0, 0, c)
 #define g_rrect_line(s, x, y, w, h, r, t, c) g_shape(s, x, y, w, h, r, t, c)
-
-// The atlas cross, 24 px drawn at `size` (bilinear, as the GPU samples it).
-static void g_cross(struct surf *s, float x, float y, float size, uint32_t c)
-{
-    const struct cell *ce = &cells[NFACE * NG];
-    if (!atlas_ok() || !ce->w) {                 // no atlas: two strokes
-        for (int i = 0; i <= 28; i++) {
-            float t = i / 28.0f, d = 5 + (size - 10) * t;
-            g_rect(s, x + d - 1.25f, y + d - 1.25f, 2.5f, 2.5f, c);
-            g_rect(s, x + size - d - 1.25f, y + d - 1.25f, 2.5f, 2.5f, c);
-        }
-        return;
-    }
-    const unsigned char *a = pool + ce->off;
-    float k = CROSS_N / size;
-    for (int py = ifloor(y); py <= ifloor(y + size); py++)
-        for (int px = ifloor(x); px <= ifloor(x + size); px++) {
-            float u = (px + 0.5f - x) * k - 0.5f, v = (py + 0.5f - y) * k - 0.5f;
-            if (u < -1 || v < -1 || u > CROSS_N || v > CROSS_N) continue;
-            int u0 = ifloor(u), v0 = ifloor(v);
-            float fu = u - u0, fv = v - v0, acc = 0;
-            for (int j = 0; j < 2; j++)
-                for (int i = 0; i < 2; i++) {
-                    int uu = u0 + i, vv = v0 + j;
-                    if (uu < 0 || vv < 0 || uu >= CROSS_N || vv >= CROSS_N) continue;
-                    acc += a[vv * CROSS_N + uu] * (i ? fu : 1 - fu) * (j ? fv : 1 - fv);
-                }
-            put(s, px, py, c, (unsigned)(acc + 0.5f));
-        }
-}
 
 // ---- text: ugfx_text / ugfx_text_w on the atlas faces --------------------------
 static unsigned next_cp(const char **sp)
@@ -225,118 +201,56 @@ static float g_text(struct surf *s, int face, float x, float y, uint32_t c, cons
         if (ce->w) {
             int gx = ifloor(x + 0.5f) + g->ox, gy = base + g->oy;
             const unsigned char *a = pool + ce->off;
-            for (int j = 0; j < ce->h; j++)
+            if (SU_REC(s)) { mdg_clip(SU_REC(s), s->w, s->h); mdg_mask(SU_REC(s), gx, gy, ce->w, ce->h, a, ce->w, c & 0xFFFFFF, 0); }
+            else for (int j = 0; j < ce->h; j++)
                 for (int i = 0; i < ce->w; i++) put(s, gx + i, gy + j, c, a[j * ce->w + i]);
         }
         x += g->adv64 / 64.0f + (float)f->track * f->size / 1000.0f;
     }
     return x - x0;
 }
-static void g_text_c(struct surf *s, int face, float cx, float y, uint32_t c, const char *t)
-{
-    g_text(s, face, cx - g_text_w(face, t) / 2, y, c, t);
-}
 
 // ---- the dashboard's theme colours (ui.c theme_make) -----------------------------
-struct gcol { uint32_t slate, ink, muted, face[4], on_status; };
-static struct gcol gcols(void)
+// The glyphs themselves are the shared control-hint code (pin_hints.c, the
+// SDK's runtime/libpin/pin_hints.c verbatim), drawn here with the atlas text.
+static struct pin_hints_style gstyle(void)
 {
-    if (!su_pal.light)
-        return (struct gcol){ TK_SLATE, TK_INK, TK_INK_MUTED, { TK_SUCCESS, TK_ERROR, TK_INFO, TK_WARNING }, TK_ON_STATUS };
-    return (struct gcol){ TK_LIGHT_SLATE, TK_LIGHT_INK, TK_LIGHT_INK_MUTED,
-                          { TK_LIGHT_SUCCESS_TEXT, TK_LIGHT_ERROR_TEXT, TK_LIGHT_INFO_TEXT, TK_LIGHT_WARNING_TEXT }, 0xFFFFFFFFu };
+    struct pin_hints_style st;
+    pin_hints_style_default(&st, su_pal.light);
+    if (!su_pal.light) {
+        st.slate = TK_SLATE; st.ink = TK_INK; st.muted = TK_INK_MUTED;
+        st.face[0] = TK_SUCCESS; st.face[1] = TK_ERROR; st.face[2] = TK_INFO; st.face[3] = TK_WARNING; st.on_face = TK_ON_STATUS;
+    } else {
+        st.slate = TK_LIGHT_SLATE; st.ink = TK_LIGHT_INK; st.muted = TK_LIGHT_INK_MUTED;
+        st.face[0] = TK_LIGHT_SUCCESS_TEXT; st.face[1] = TK_LIGHT_ERROR_TEXT; st.face[2] = TK_LIGHT_INFO_TEXT; st.face[3] = TK_LIGHT_WARNING_TEXT;
+        st.on_face = 0xFFFFFFFFu;
+    }
+    return st;
+}
+static void cb_rrect(void *u, float x, float y, float w, float h, float r, uint32_t c) { g_shape(u, x, y, w, h, r, 0, c); }
+static void cb_ring(void *u, float x, float y, float w, float h, float r, float t, uint32_t c) { g_shape(u, x, y, w, h, r, t, c); }
+static float cb_text(void *u, int face, float x, float y, uint32_t c, const char *t) { return g_text(u, face == PIN_HINTS_FACE_KEY ? F_KEY : F_CAPTION, x, y, c, t); }
+static float cb_text_w(void *u, int face, const char *t) { (void)u; return g_text_w(face == PIN_HINTS_FACE_KEY ? F_KEY : F_CAPTION, t); }
+static float cb_line(void *u, int face) { (void)u; return g_line(face == PIN_HINTS_FACE_KEY ? F_KEY : F_CAPTION); }
+static void hints_setup(struct surf *s, struct pin_hints_draw *d, struct pin_hints_ctx *cx)
+{
+    d->user = s; d->rrect = cb_rrect; d->ring = cb_ring; d->text = cb_text; d->text_w = cb_text_w; d->line = cb_line;
+    memset(cx, 0, sizeof *cx);
+    cx->style = gstyle();
+    cx->pad = sysui_input_pad();
+    int sty = sysui_pad_style();
+    cx->family = sty == SYSUI_PAD_PLAYSTATION ? PIN_HINT_FAMILY_PLAYSTATION : sty == SYSUI_PAD_NINTENDO ? PIN_HINT_FAMILY_NINTENDO
+               : sty == SYSUI_PAD_GENERIC ? PIN_HINT_FAMILY_GENERIC : PIN_HINT_FAMILY_XBOX;
+    cx->swapped = sysui_pad_swapped && sysui_pad_swapped();
 }
 
-// ---- ui.c key_cap ------------------------------------------------------------------
-static float key_cap(struct surf *s, float x, float cy, const char *k, int draw)
-{
-    float kw = 16 + g_text_w(F_KEY, k);
-    if (kw < 34) kw = 34;
-    if (draw) {
-        struct gcol c = gcols();
-        g_rrect(s, x, cy - 17, kw, 34, 8, c.slate);
-        g_rect(s, x + 6, cy + 14, kw - 12, 3, 0x59000000u);       // inset 0 -3px shade
-        g_text_c(s, F_KEY, x + kw / 2, cy - g_line(F_KEY) / 2 - 1, c.ink, k);
-    }
-    return kw;
-}
-
-// ---- ui.c pad_glyph ----------------------------------------------------------------
-// PB_LB / PB_RB are one half of the dashboard's bumper pair, for the places
-// the mini-dash names a single bumper.
-enum { PB_SOUTH, PB_EAST, PB_WEST, PB_NORTH, PB_BUMPERS, PB_VIEW, PB_NONE, PB_LB, PB_RB };
-static float pad_glyph(struct surf *s, float x, float cy, int b, int sty, int draw)
-{
-    struct gcol c = gcols();
-    if (b == PB_BUMPERS || b == PB_LB || b == PB_RB) {
-        float w = 0;
-        static const char *xb[2] = { "LB", "RB" }, *nb[2] = { "L", "R" }, *pb[2] = { "L1", "R1" };
-        const char *const *bl = sty == SYSUI_PAD_NINTENDO ? nb : sty == SYSUI_PAD_PLAYSTATION ? pb : xb;
-        for (int i = b == PB_RB; i < (b == PB_LB ? 1 : 2); i++) {
-            float pw = 16 + g_text_w(F_KEY, bl[i]);
-            if (draw) {
-                g_rrect(s, x + w, cy - 14, pw, 28, 14, c.slate);
-                g_text_c(s, F_KEY, x + w + pw / 2, cy - g_line(F_KEY) / 2 - 1, c.ink, bl[i]);
-            }
-            w += pw + (i || b != PB_BUMPERS ? 0 : 6);
-        }
-        return w;
-    }
-    if (b == PB_VIEW) {
-        if (draw) {
-            g_rrect(s, x, cy - 13, 34, 26, 13, c.slate);
-            if (sty == SYSUI_PAD_NINTENDO) g_rrect(s, x + 10, cy - 1.5f, 14, 3, 1.5f, c.ink);           // minus
-            else if (sty == SYSUI_PAD_PLAYSTATION)
-                for (int i = 0; i < 3; i++) g_rrect(s, x + 10, cy - 6 + i * 5, 14, 2.5f, 1.25f, c.ink);   // options lines
-            else {
-                g_rrect_line(s, x + 10, cy - 6, 10, 8, 2, 2, c.ink);       // two small overlapping windows
-                g_rrect_line(s, x + 14, cy - 2, 10, 8, 2, 2, c.ink);
-            }
-        }
-        return 34;
-    }
-    if (b < PB_BUMPERS && sysui_pad_swapped && sysui_pad_swapped()) b ^= 1;   // Nintendo layout: A is the east button
-    if (sty == SYSUI_PAD_PLAYSTATION) {
-        if (draw) {
-            float cx = x + 17;
-            g_rrect(s, x, cy - 17, 34, 34, 17, c.slate);
-            g_rect(s, x + 9, cy + 14, 16, 3, 0x40000000u);
-            if (b == PB_SOUTH) g_cross(s, cx - 11, cy - 11, 22, c.ink);                          // cross
-            else if (b == PB_EAST) g_rrect_line(s, cx - 8, cy - 8, 16, 16, 8, 2.5f, c.ink);     // circle
-            else if (b == PB_WEST) g_rrect_line(s, cx - 7, cy - 7, 14, 14, 1.5f, 2.5f, c.ink);  // square
-            else {                                                                             // triangle, from short strokes
-                float top = cy - 8, bot = cy + 6, hw = 8.5f;
-                for (int i = 0; i <= 12; i++) {
-                    float t = i / 12.0f, yy = top + (bot - top) * t, dx = hw * t;
-                    g_rect(s, cx - dx - 1.25f, yy - 1.25f, 2.5f, 2.5f, c.ink);
-                    g_rect(s, cx + dx - 1.25f, yy - 1.25f, 2.5f, 2.5f, c.ink);
-                }
-                g_rect(s, cx - hw - 1.25f, bot - 1.25f, 2 * hw + 2.5f, 2.5f, c.ink);
-            }
-        }
-        return 34;
-    }
-    static const char *xl[4] = { "A", "B", "X", "Y" }, *nl[4] = { "B", "A", "Y", "X" };
-    if (draw) {
-        int nin = sty == SYSUI_PAD_NINTENDO;
-        g_rrect(s, x, cy - 17, 34, 34, 17, nin ? c.slate : c.face[b]);
-        g_rect(s, x + 9, cy + 14, 16, 3, 0x40000000u);
-        g_text_c(s, F_KEY, x + 17, cy - g_line(F_KEY) / 2 - 1, nin ? c.ink : c.on_status, (nin ? nl : xl)[b]);
-    }
-    return 34;
-}
-
-// ---- hint rows (ui.c draw_hints: glyph, 10 px, label, 36 px to the next) ------------
+// ---- hint rows (pin_hints_bar: glyph, 10 px, label, 36 px to the next) --------------
 // A row is written "[pad|keys] Label  [pad|keys] Label ...": `pad` is what a
 // pad shows (A B X Y for the south / east / west / north face button, LR the
-// bumper pair, LB, RB, VIEW; anything else is a key cap with that text, as
-// the dashboard keeps the arrows), `keys` what a keyboard shows (key caps,
-// separated by spaces). "<>" is the left-right arrows cap. An empty side
-// leaves the hint out for that device.
-#define HINT_GAP 10
-#define HINT_SEP 36
-#define HINT_SEP_MIN 14
-#define CAP_GAP 6
+// bumper pair, LB, RB, LT, RT, VIEW, START, "<>" the left-right arrows, Home),
+// `keys` what a keyboard shows (key caps, separated by spaces). "<>" is the
+// left-right arrows cap. An empty side (or an unknown pad name) leaves the
+// hint out for that device.
 struct hint { char pad[12], keys[20], label[32]; };
 
 static int hint_parse(const char *spec, struct hint *h, int max)
@@ -362,75 +276,39 @@ static int hint_parse(const char *spec, struct hint *h, int max)
     }
     return n;
 }
-static int pad_button(const char *t)
+static int pad_action(const char *t)
 {
-    static const struct { const char *n; int b; } m[] = {
-        { "A", PB_SOUTH }, { "B", PB_EAST }, { "X", PB_WEST }, { "Y", PB_NORTH },
-        { "LR", PB_BUMPERS }, { "LB", PB_LB }, { "RB", PB_RB }, { "VIEW", PB_VIEW } };
-    for (unsigned i = 0; i < sizeof m / sizeof m[0]; i++) if (!strcmp(t, m[i].n)) return m[i].b;
-    return -1;
-}
-static const char *cap_text(const char *k) { return !strcmp(k, "<>") ? "\xE2\x86\x90\xE2\x86\x92" : k; }
-// The caps of a space-separated list.
-static float caps(struct surf *s, float x, float cy, const char *keys, int draw)
-{
-    float w = 0;
-    char k[20];
-    while (*keys) {
-        size_t n = 0;
-        while (keys[n] && keys[n] != ' ') n++;
-        if (n) {
-            memcpy(k, keys, n < sizeof k ? n : sizeof k - 1); k[n < sizeof k ? n : sizeof k - 1] = 0;
-            if (w > 0) w += CAP_GAP;
-            w += key_cap(s, x + w, cy, cap_text(k), draw);
-        }
-        keys += n + (keys[n] == ' ');
-    }
-    return w;
-}
-static float hint_glyph(struct surf *s, float x, float cy, const struct hint *h, int pad, int sty, int draw)
-{
-    if (!pad) return caps(s, x, cy, h->keys, draw);
-    int b = pad_button(h->pad);
-    return b >= 0 ? pad_glyph(s, x, cy, b, sty, draw) : caps(s, x, cy, h->pad, draw);
+    static const struct { const char *n; int a; } m[] = {
+        { "A", PIN_HINT_CONFIRM }, { "B", PIN_HINT_BACK }, { "X", PIN_HINT_ALT }, { "Y", PIN_HINT_INFO },
+        { "LR", PIN_HINT_TABS }, { "LB", PIN_HINT_TAB_PREV }, { "RB", PIN_HINT_TAB_NEXT }, { "LT", PIN_HINT_LT }, { "RT", PIN_HINT_RT },
+        { "VIEW", PIN_HINT_OPTIONS }, { "START", PIN_HINT_MENU }, { "<>", PIN_HINT_LEFT_RIGHT }, { "^v", PIN_HINT_UP_DOWN }, { "Home", PIN_HINT_HOME } };
+    if (!t[0]) return PIN_HINT_KEYS_ONLY;
+    for (unsigned i = 0; i < sizeof m / sizeof m[0]; i++) if (!strcmp(t, m[i].n)) return m[i].a;
+    return PIN_HINT_KEYS_ONLY;
 }
 
 int su_hint_row(struct surf *s, int x0, int cy, int xmax, const char *spec)
 {
     struct hint h[6];
-    int n = hint_parse(spec, h, 6), pad = sysui_input_pad(), sty = sysui_pad_style(), shown = 0;
-    float gw[6], total = 0;
-    for (int i = 0; i < n; i++) {
-        gw[i] = (pad ? h[i].pad : h[i].keys)[0] ? hint_glyph(s, 0, (float)cy, &h[i], pad, sty, 0) : 0;
-        if (gw[i] <= 0) continue;
-        total += gw[i] + HINT_GAP + g_text_w(F_CAPTION, h[i].label);
-        shown++;
-    }
-    float sep = HINT_SEP;                        // the dashboard's spacing; closed up only if the panel is too narrow
-    if (shown > 1 && xmax > x0 && total + sep * (shown - 1) > xmax - x0) {
-        sep = ((float)(xmax - x0) - total) / (shown - 1);
-        if (sep < HINT_SEP_MIN) sep = HINT_SEP_MIN;
-    }
-    struct gcol c = gcols();
-    float x = (float)x0;
-    for (int i = 0; i < n; i++) {
-        if (gw[i] <= 0) continue;
-        hint_glyph(s, x, (float)cy, &h[i], pad, sty, 1);
-        x += gw[i] + HINT_GAP;
-        x += g_text(s, F_CAPTION, x, cy - g_line(F_CAPTION) / 2, c.muted, h[i].label);
-        x += sep;
-    }
-    return ifloor(x - sep + 0.5f);
+    struct pin_hint ph[6];
+    int n = hint_parse(spec, h, 6);
+    struct pin_hints_draw d;
+    struct pin_hints_ctx cx;
+    hints_setup(s, &d, &cx);
+    for (int i = 0; i < n; i++) { ph[i].action = pad_action(h[i].pad); ph[i].label = h[i].label; ph[i].keys = h[i].keys; }
+    return ifloor(pin_hints_bar(&d, &cx, (float)x0, (float)cy, ph, n, 0, xmax > x0 ? (float)(xmax - x0) : 0) + 0.5f);
 }
 
 // One bumper (the tab strip's ends): the pad's pill, or the keyboard's key.
 int su_hint_bumper(struct surf *s, int x, int cy, int right)
 {
-    int pad = sysui_input_pad(), sty = sysui_pad_style();
-    float w = pad ? pad_glyph(s, 0, (float)cy, right ? PB_RB : PB_LB, sty, 0) : key_cap(s, 0, (float)cy, right ? "E" : "Q", 0);
+    struct pin_hints_draw d;
+    struct pin_hints_ctx cx;
+    hints_setup(s, &d, &cx);
+    int a = right ? PIN_HINT_TAB_NEXT : PIN_HINT_TAB_PREV;
+    float w = pin_hints_glyph(&d, &cx, 0, (float)cy, a, 0, 0);
     if (right) x -= ifloor(w + 0.5f);
-    if (pad) pad_glyph(s, (float)x, (float)cy, right ? PB_RB : PB_LB, sty, 1);
-    else key_cap(s, (float)x, (float)cy, right ? "E" : "Q", 1);
+    pin_hints_glyph(&d, &cx, (float)x, (float)cy, a, 0, 1);
     return ifloor(w + 0.5f);
 }
 

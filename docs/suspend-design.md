@@ -366,6 +366,17 @@ format can grow.
 - Deleted when the game is resumed and later **quits** or is suspended
   again (replaced). It is kept while the game runs, as a crash fallback.
   Also deleted by the player (dashboard), and when the game is uninstalled.
+- Deleting doesn't wait for the card (`snapdel.c`): `suspend_delete` renames
+  the game's folder to a tombstone, `SUSPEND_DIR/.deleting-<key>-<n>`, one
+  directory-entry write, so the quit goes straight back to the dashboard.
+  Listings, `suspend_exists` and resumes never see a tombstone, and the game's
+  next suspend writes a fresh `<key>` folder. Core 0's chore loop (the frame
+  path without one) removes the tombstone's files a step at a time: small
+  files at once, a snapshot cut from its end in chunks (an eighth of it, at
+  least 8 MB), one step every 40 ms with the card lock held for that step
+  only. Tombstones left by a power cut are swept once the card mounts. The
+  space budget counts a tombstone's bytes as free. If the rename fails, the
+  snapshot is deleted as before. Host test: `test/snapdel_host/run.sh`.
 
 ### 4.4 Invalidation
 

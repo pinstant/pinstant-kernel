@@ -16,6 +16,7 @@ pre=r'''
 static struct {struct guest_theme theme;int theme_read;uint32_t theme_seen,theme_drive;}G;
 static uint32_t drive=1;static int reads;static const char*data="{\"mode\":\"dark\",\"accent\":\"#123456\"}";
 static uint32_t sysdrive_generation(void){return drive;}
+static uint32_t window_glass_flag(void){return 0;}
 static char*st_read_file(const char*path,size_t cap,size_t*n){assert(!strcmp(path,THEME_CFG)&&cap==8192);reads++;*n=strlen(data);char*b=malloc(*n+1);assert(b);memcpy(b,data,*n+1);return b;}
 '''
 post=r'''

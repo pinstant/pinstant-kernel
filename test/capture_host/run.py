@@ -16,10 +16,14 @@ preamble = r'''
 #include <assert.h>
 #define USE_VDEC 1
 #define FG_SHOT 12
-#define NOV 8
+#define NOV 12
+#define OV_XFER 11
+#define OV_OSK 9
+#define OV_DEVVER 10
 #define OV_POINTER 5
 #define OV_NOTICE 6
 #define OV_FPS 7
+#define OV_GUIDE 8
 #define P_SHOT 1
 #define C_SEND 1
 static unsigned scr_w=12,scr_h=6,scr_pitch=48,main_w=8,main_h=6,main_pitch=32;

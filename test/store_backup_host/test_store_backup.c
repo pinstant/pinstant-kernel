@@ -54,6 +54,6 @@ int main(void){
  const char *secret[]={"system/stores.json","system/STORES.JSON.PIN-TMP. ","system/remote.json.bak","pinstant/account.json","system/store-migration-backup/complete.bin","SYSTEM\\STORE-MIGRATION-BACKUP.PIN-TMP\\x"};
  for(unsigned i=0;i<sizeof secret/sizeof secret[0];i++)assert(remote_secret_path(secret[i]));
  assert(!remote_secret_path("games/store-example.json"));
- assert(!syspolicy_allowed(PIN_PERM_NET,"store-migration-backup/complete.bin",0));assert(!syspolicy_allowed(PIN_PERM_SAVES_ALL,"store-migration-backup/system-stores.bin",1));
+ assert(!syspolicy_allowed(PIN_PERM_NET,"store-migration-backup/complete.bin",0,1));assert(!syspolicy_allowed(PIN_PERM_SAVES_ALL,"store-migration-backup/system-stores.bin",1,1));
  puts("store snapshot: immutable opaque copies, CRC readback, absent/unavailable, fault refusal and secret policy passed");return 0;
 }

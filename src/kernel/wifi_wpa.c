@@ -7,9 +7,10 @@
 // Runs only from wifi.c's S_UP step (main loop / shell pump): EAPOL frames
 // from rx context are queued here and handled by wifi_wpa_poll().
 #include <string.h>
+#include "wifi_crypto.h"
+#ifndef PS101_WPA
 #include <stdio.h>
 #include "wifi.h"
-#include "wifi_crypto.h"
 #include "kernel.h"
 #include "io.h"
 #include "dbg.h"
@@ -52,6 +53,7 @@ static void random_bytes(uint8_t *out, size_t n)
     }
 }
 
+#endif
 // ---- state ----------------------------------------------------------------------------
 static struct {
     int armed;                 // a WPA2 join is under way / connected
@@ -71,6 +73,7 @@ static struct {
 static struct { uint16_t len; uint8_t f[512]; } q[QN];
 static int qh, qt;
 
+#ifndef PS101_WPA
 static void wlog(const char *a, const char *b)
 {
     char line[160];
@@ -78,6 +81,7 @@ static void wlog(const char *a, const char *b)
     dbg_log(line);
 }
 
+#endif
 static void eapol_rx(const uint8_t *frame, size_t len)   // rx context: copy only
 {
     if (!s.armed) return;
@@ -87,6 +91,7 @@ static void eapol_rx(const uint8_t *frame, size_t len)   // rx context: copy onl
     qt = (qt + 1) % QN;
 }
 
+#ifndef PS101_WPA
 // The RSN IE the firmware puts in its association request for wsec AES +
 // wpa_auth WPA2-PSK, used until wifi.c hands us the real one.
 static const uint8_t default_ie[] = { 0x30, 0x14, 0x01, 0x00, 0x00, 0x0F, 0xAC, 0x04, 0x01, 0x00,
@@ -138,6 +143,7 @@ int wifi_wpa_prepare(const char *ssid, const char *pass, int sec)
     return 0;
 }
 
+#endif
 void wifi_wpa_reset(void)
 {
     wc_wipe(&s, sizeof s);
@@ -240,6 +246,7 @@ static void derive_ptk(void)
     wc_wipe(data, sizeof data);
 }
 
+#ifndef PS101_WPA
 // brcmf_wsec_key_le (fwil_types.h), 164 bytes.
 static int install_key(const uint8_t *key, size_t len, int idx, int pairwise, const uint8_t *rsc)
 {
@@ -262,6 +269,7 @@ static int install_key(const uint8_t *key, size_t len, int idx, int pairwise, co
     return e;
 }
 
+#endif
 // GTK KDE from decrypted key data: dd len 00-0f-ac 01 | keyid/tx, rsvd | GTK
 static int find_gtk(const uint8_t *kd, size_t n, const uint8_t **gtk, size_t *glen, int *keyid)
 {
@@ -282,6 +290,7 @@ static int find_gtk(const uint8_t *kd, size_t n, const uint8_t **gtk, size_t *gl
 
 // A 4-way message 1 from another address: is that the AP the firmware is
 // associated with now? (WLC_GET_BSSID: S_UP context, one dcmd.)
+#ifndef PS101_WPA
 #define WLC_GET_BSSID 23
 static int roamed_to(const uint8_t *from, uint16_t info)
 {
@@ -291,6 +300,7 @@ static int roamed_to(const uint8_t *from, uint16_t info)
     return !memcmp(bssid, from, 6);
 }
 
+#endif
 static void handle(uint8_t *f, size_t len)
 {
     if (len < 14 + 4 + D_DATA) return;

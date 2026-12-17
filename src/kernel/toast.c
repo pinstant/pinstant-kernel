@@ -142,12 +142,15 @@ int toast_home_decide(const struct toast_item *t, int shown, int dash)
 #include "storage_int.h"
 #include "games.h"
 #include "hvs.h"
+#include "scene.h"
 #include "sysui.h"
 #include "sysui_draw.h"
+#include "sysui_int.h"
 #include "scrsave.h"
 #include "guest.h"
 #include "sysdrive.h"
 #include "appthreads.h"
+#include "xfer.h"
 #define NOTIF_CFG SYS_DRV "/system/config/notifications.json"
 void dcache_clean_range(const void *p, unsigned long n);
 
@@ -159,7 +162,9 @@ void dcache_clean_range(const void *p, unsigned long n);
 #define ICONS 8
 #define CFG_EVERY_US 10000000ULL
 
-static uint32_t __attribute__((aligned(64))) card[CW * CH];
+static uint32_t __attribute__((aligned(64))) cards[2][CW * CH];
+static int card_index, loading_shown;
+static struct guest_theme card_theme;
 static uint64_t us_now(void) { return read_cntpct() * 1000000ULL / read_cntfrq(); }
 
 static struct {
@@ -178,6 +183,9 @@ static struct {
     int micro_pending; char micro_id[65]; char micro_arg[64];
     int route_pending; char route[32]; char route_arg[64];
     int offer; char offer_title[48]; char offer_route[32]; char offer_arg[64];
+    // the volume card (toast_volume): replaces itself in place while keys are pressed
+    int vol_pending, vol_level, cur_vol, cur_level;
+    struct toast_item vol_item;
 } T;
 
 static void cfg_load(void)
@@ -304,18 +312,48 @@ static void finish_panel(uint32_t *pixels,int w,int h,uint32_t line)
         }
 }
 
-static void render(const struct toast_item *t)
+// The mini-dash is closed while a saver runs. Reuse its plane, keeping
+// the volume and notification planes independent. Repaint only on change.
+void su_saver_media(int active)
+{
+    enum { SWIDTH = 564, SHEIGHT = 144, PANEL = 3 };
+    static uint32_t __attribute__((aligned(64))) pixels[2][SWIDTH * SHEIGHT];
+    static int visible, index;
+    if (active && !T.fonts) { sysui_fonts_init(); T.fonts = 1; }
+    struct surf s = {pixels[index ^ 1], SWIDTH, SHEIGHT, SWIDTH};
+    int result = active ? su_saver_card(&s, (long)st_ms(), !visible) : 0;
+    if (result == 1) return;
+    if (result == 0) {
+        if (visible) {
+            hvs_set_overlay(PANEL, 0, 0, 0, 0, 0, 0);
+            hvs_set_overlay_argb(PANEL, 0);
+            visible = 0;
+            hvs_refresh();
+        }
+        return;
+    }
+    unsigned w = 1920, h = 1080;
+    hvs_screen_size(&w, &h);
+    finish_panel(s.px, SWIDTH, SHEIGHT, SU_SLATE);
+    dcache_clean_range(s.px, sizeof pixels[0]);
+    hvs_set_overlay_argb(PANEL, 1);
+    hvs_set_overlay(PANEL, s.px, SWIDTH, SHEIGHT, SWIDTH * 4, 36, (int)h - SHEIGHT - 36);
+    visible = 1;
+    index ^= 1;
+    hvs_refresh();
+}
+
+static void render(const struct toast_item *t, int x_pos)
 {
     uint64_t t0 = us_now();
     if (!T.fonts) { sysui_fonts_init(); T.fonts = 1; }
-    struct guest_theme th;
-    th.size = sizeof th;
-    guest_abi_theme_get(&th);
-    uint32_t bg = th.color[GTC_RAISED] & 0xFFFFFF, line = th.color[GTC_LINE] & 0xFFFFFF;
+    struct guest_theme th = card_theme;
+    uint32_t *card = cards[card_index ^= 1];
+    uint32_t line = th.color[GTC_LINE] & 0xFFFFFF;
     uint32_t text = th.color[GTC_TEXT] & 0xFFFFFF, dim = th.color[GTC_TEXT_DIM] & 0xFFFFFF;
     uint32_t accent = th.color[GTC_ACCENT] & 0xFFFFFF;
     struct surf s = { card, CW, CH, CW };
-    for (int i = 0; i < CW * CH; i++) card[i] = bg;
+    scene_card(&th, x_pos, T.y, CW, CH, card);
     if (t->flags & TOAST_HIGH) su_fill(&s, 0, 0, 6, CH, th.color[GTC_ACCENT_HI] & 0xFFFFFF);
     // icon (the app's, cached at the dashboard) or a lettered accent tile
     int ix = 22, iy = (CH - ICON) / 2;
@@ -338,14 +376,22 @@ static void render(const struct toast_item *t)
         su_text(&s, &sysui_f_title, ix + (ICON - su_text_w(&sysui_f_title, l)) / 2, iy + 44, l, 0xFFFFFF, 0);
     }
     int tx = ix + ICON + 18, tw = CW - tx - 20;
-    su_text(&s, &sysui_f_body, tx, 42, t->title, text, tx + tw);
+    int vol = T.cur_vol && t == &T.cur, np = vol && t->body[0];   // np: the volume card says what plays (volkeys.c)
+    su_text(&s, &sysui_f_body, tx, np ? 20 : 42, t->title, text, tx + tw);
+    if (vol) {                                                   // the volume card: a level bar under the title
+        int lv = T.cur_level < 0 ? 0 : T.cur_level > 100 ? 100 : T.cur_level, by = np ? 54 : 70;
+        su_rrect(&s, tx, by, tw, 10, 5, line);
+        if (lv) su_rrect(&s, tx, by, tw * lv / 100 < 10 ? 10 : tw * lv / 100, 10, 5, T.cur_level < 0 ? dim : accent);
+        if (np) su_text(&s, &sysui_f_small, tx, 76, t->body, dim, tx + tw);   // "Artist - Title", cut with "..."
+    } else
     su_para(&s, &sysui_f_small, tx, 70, tw, 22, t->body, dim);
     if (t->target != TT_NONE && !(t->flags & TOAST_NO_OPEN)) {
         const char *hint = "Home  Open";
         su_text(&s, &sysui_f_small, CW - 20 - su_text_w(&sysui_f_small, hint), CH - 12, hint, accent, 0);
     }
     finish_panel(card,CW,CH,line);
-    dcache_clean_range(card, sizeof card);
+    dcache_clean_range(card, sizeof cards[0]);
+    hvs_set_overlay(SLOT_TOAST, card, CW, CH, CW * 4, x_pos, T.y);
     T.render_us = us_now() - t0;
 }
 
@@ -367,7 +413,7 @@ int toast_loading_frame(struct prog *front)
     if(!active || sysui_active() || scrsave_running()) {
         if(shown) {
             hvs_set_overlay(SLOT_TOAST,0,0,0,0,0,0);shown=0;T.x_last=-1;
-            if(T.showing)render(&T.cur);
+            loading_shown = 0;
             hvs_refresh();
         }
         return active;
@@ -379,8 +425,9 @@ int toast_loading_frame(struct prog *front)
     if(!T.fonts){sysui_fonts_init();T.fonts=1;}
     struct guest_theme th={.size=sizeof(th)};guest_abi_theme_get(&th);
     struct surf s={loading_card,LW,LH,LW};
-    uint32_t bg=th.color[GTC_RAISED]&0xffffff,accent=th.color[GTC_ACCENT]&0xffffff;
-    su_fill(&s,0,0,LW,LH,bg);
+    uint32_t accent=th.color[GTC_ACCENT]&0xffffff;
+    unsigned sw=1920,sh=1080;hvs_screen_size(&sw,&sh);
+    scene_card(&th, (int)sw-MARGIN-LW, (int)sh-MARGIN-LH, LW, LH, loading_card);
     su_text(&s,&sysui_f_body,24,24,job.title,th.color[GTC_TEXT]&0xffffff,LW-24);
     su_para(&s,&sysui_f_small,24,72,LW-48,26,job.cancel_requested?"Finishing current stage...":job.stage,th.color[GTC_TEXT_DIM]&0xffffff);
     const char *hint=(job.flags&PIN_LOADING_CANCELABLE)?"B / Esc: cancel after this stage":"";
@@ -394,15 +441,23 @@ int toast_loading_frame(struct prog *front)
     }
     finish_panel(loading_card,LW,LH,th.color[GTC_LINE]&0xffffff);
     dcache_clean_range(loading_card,sizeof(loading_card));
-    unsigned sw=1920,sh=1080;hvs_screen_size(&sw,&sh);
+    loading_shown = 1;
     hvs_set_overlay_argb(SLOT_TOAST,1);
     hvs_set_overlay(SLOT_TOAST,loading_card,LW,LH,LW*4,(int)sw-MARGIN-LW,(int)sh-MARGIN-LH);
     if(!shown)st_log("loading: %s: %s",front->id,job.title);
     shown=1;hvs_refresh();return 1;
 }
 
+const struct toast_cfg *toast_config(void)
+{
+    if (!T.cfg_read) cfg_load();
+    return &T.cfg;
+}
+int toast_card_height(void) { return T.showing ? CH : 0; }
+
 void toast_frame(struct prog *front)
 {
+    xfer_frame(front);                                           // the transfer card (xfer.c), stacked with toasts
     if(toast_loading_frame(front))return;
     uint64_t now = us_now();
     if (front && front->slot == SLOT_SHELL && (!T.cfg_read || now - T.cfg_at > CFG_EVERY_US)) cfg_load();
@@ -412,13 +467,36 @@ void toast_frame(struct prog *front)
     }
     if (scrsave_running() || sysui_active()) {                   // never over a screensaver or the mini-dash
         if (T.showing) hide();
+        T.vol_pending = 0;                                       // (a volume card is only worth showing now)
+        if (T.cur_vol) T.cur_vol = 0;
         return;
     }
     T.offer = 0;                                                 // an "Open in dashboard" offer lives while the mini-dash is open
     toast_release(&T.st, now);
+    if (T.vol_pending) {                                         // the volume card: at once, over any other toast
+        T.vol_pending = 0;
+        int was = T.showing && T.cur_vol;
+        if (T.showing && !T.cur_vol && T.st.qn < TOAST_QMAX) {   // the toast it covers shows again after it
+            memmove(&T.st.q[1], &T.st.q[0], sizeof T.st.q[0] * (size_t)T.st.qn);
+            T.st.q[0] = T.cur; T.st.qn++;
+        }
+        T.cur = T.vol_item; T.cur_vol = 1; T.cur_level = T.vol_level;
+        if (!was) {
+            unsigned vw = 1920, vh = 1080;
+            hvs_screen_size(&vw, &vh);
+            int right = T.cfg.position == TOAST_TOP_RIGHT || T.cfg.position == TOAST_BOTTOM_RIGHT;
+            T.x_rest = right ? (int)vw - MARGIN - CW : MARGIN;
+            T.y = T.cfg.position <= TOAST_TOP_LEFT ? MARGIN : (int)vh - MARGIN - CH;
+            T.t0 = now;
+            hvs_set_overlay_argb(SLOT_TOAST, 1);
+        } else if (now - T.t0 > TOAST_SLIDE_US) T.t0 = now - TOAST_SLIDE_US;   // at rest (or back from sliding out)
+        T.dur = 2000000ULL;
+        T.x_last = -1;                                           // place the plane again: the card changed
+        T.showing = 1;
+    }
     if (!T.showing) {
         if (!toast_pop(&T.st, &T.cur)) return;
-        render(&T.cur);
+        T.cur_vol = 0;
         unsigned sw = 1920, sh = 1080;
         hvs_screen_size(&sw, &sh);
         int right = T.cfg.position == TOAST_TOP_RIGHT || T.cfg.position == TOAST_BOTTOM_RIGHT;
@@ -429,18 +507,41 @@ void toast_frame(struct prog *front)
         T.x_last = -1;
         T.showing = 1;
         hvs_set_overlay_argb(SLOT_TOAST, 1);
-        st_log("toast: %s \"%s\" (drawn in %llu us)", T.cur.app_id[0] ? T.cur.app_id : "system", T.cur.title,
-               (unsigned long long)T.render_us);
     }
     int x;
     unsigned sw = 1920, sh = 1080;
     hvs_screen_size(&sw, &sh);
     if (!toast_slide_x(now - T.t0, T.dur, T.x_rest, CW, (int)sw, &x)) { hide(); return; }
     if (T.x_rest == MARGIN) x = MARGIN;                          // left side: no slide (planes can't start off-screen)
-    if (x != T.x_last) {                                         // only while sliding: one plane move
-        hvs_set_overlay(SLOT_TOAST, card, CW, CH, CW * 4, x, T.y);
-        T.x_last = x;
+    if (T.x_last < 0) {
+        card_theme.size = sizeof card_theme;
+        guest_abi_theme_get(&card_theme);
+        render(&T.cur, x);
+    } else if (x != T.x_last) {
+        hvs_set_overlay(SLOT_TOAST, cards[card_index], CW, CH, CW * 4, x, T.y);
     }
+    T.x_last = x;
+}
+
+void toast_prepare_frame(void)
+{
+    if (!T.showing || loading_shown || T.x_last < 0 || sysui_active() || scrsave_running()) return;
+    if (card_theme.flags & GUEST_THEME_GLASS) render(&T.cur, T.x_last);
+}
+
+int toast_volume(const char *app_id, const char *title, const char *body, int level)
+{
+    if (!T.cfg_read) cfg_load();
+    memset(&T.vol_item, 0, sizeof T.vol_item);
+    snprintf(T.vol_item.app_id, sizeof T.vol_item.app_id, "%s", app_id ? app_id : "");
+    snprintf(T.vol_item.title, sizeof T.vol_item.title, "%s", title ? title : "");
+    snprintf(T.vol_item.body, sizeof T.vol_item.body, "%s", body ? body : "");
+    T.vol_item.flags = TOAST_NO_OPEN;
+    T.vol_item.target = TT_NONE;
+    T.vol_item.merged = 1;
+    T.vol_level = level;
+    T.vol_pending = 1;
+    return 0;
 }
 
 int toast_home(void)

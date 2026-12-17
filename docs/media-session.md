@@ -12,15 +12,15 @@ driving it."
 So music is not a private feature of one app. Any app that plays something (normally the
 **background instance** of a microapp, docs/modal-apps.md "Background ticks") registers a
 **media session**. The OS shows the active session as a **Now Playing card in the mini-dash**
-and sends the app **commands** (play, pause, next, previous, seek, stop, volume) from the card,
+and sends the app **commands** (play, pause, next, previous, seek, stop) from the card,
 from media keys, and from the app's own UI instance. This is the same idea as the system media
 controls on phones and PCs.
 
 ## The model
 
 - **A session belongs to a program.** It holds the title, artist and album, ARGB art (up to
-  128 x 128), duration, position, state (playing, paused, buffering), volume, queue position
-  and length, and capabilities (`CAN_PAUSE`, `CAN_NEXT`, `CAN_PREV`, `CAN_SEEK`, `CAN_VOLUME`).
+  128 x 128), duration, position, state (playing, paused, buffering), queue position
+  and length, and capabilities (`CAN_PAUSE`, `CAN_NEXT`, `CAN_PREV`, `CAN_SEEK`).
   The kernel copies all of it. The position is stored with the time of the update, and readers
   get it **extrapolated to now** while the state is PLAYING, so nobody needs to update it every
   frame. Once a second, or on any change, is plenty.
@@ -34,7 +34,7 @@ controls on phones and PCs.
   commands. An app's background instance has no event loop (`event_poll` returns 0 in ticks),
   so it **polls** `media_command_take` in its tick. A program with an event loop also gets
   `PIN_EV_MEDIA_COMMAND` (value = commands waiting) at its pause points.
-  - A newer SEEK or VOLUME replaces one that is still queued.
+  - A newer SEEK replaces one that is still queued.
   - A full inbox returns `PIN_E_AGAIN` to the sender, so nothing is lost silently.
 - **CUSTOM commands** are the only app-defined part. A program may send one only to its
   **own app**, with up to 1024 bytes of data. This is how a microapp's UI instance hands its
@@ -111,9 +111,18 @@ These are kernel changes made with this design (bgsched.c, guest.c, audio.c, abi
   - The kernel maps the usages that boot-protocol keyboards send in the keyboard page:
     0xE8 → TOGGLE, 0xE9 → STOP, 0xEA → PREV, 0xEB → NEXT. These are Linux's `hid-input`
     meanings.
-  - It sends them with source `KEY` and never delivers them to programs as key events.
-  - The Pi 400's own keyboard has no media keys. Consumer-page keys (a separate HID report)
-    aren't parsed yet.
+  - Consumer-page keys from any USB or Bluetooth keyboard or remote (a separate interface, or
+    another report ID; `hidkeys.c`): 0xCD → TOGGLE, 0xB7 → STOP, 0xB6 → PREV, 0xB5 → NEXT.
+  - Both go through `volkeys.c` (`media_keys`, every foreground frame, also with the mini-dash
+    open) to the active session, as the mini-dash's buttons do. Source `KEY`; never delivered
+    to programs as key events. No session: nothing happens.
+  - The Pi 400's own keyboard has no media keys.
+  - Remote testing: `pinctl key playpause|nexttrack|prevtrack|stop|mute|volumeup|volumedown`
+    presses the consumer-page key on a remote-owned device (`pinctl key 0xe8` the keyboard
+    page's).
+- **The volume card** (`toast_volume`): Volume keys and the pad shortcut's LT / RT show it.
+  While something plays, its second line says what: "Artist - Title", folded to the panel
+  fonts, a long artist cut so the title shows (`volkeys_np_line`).
 - **Pad shortcut** (the user's choice; `src/kernel/padmedia.c`, host test `test/padmedia/run.sh`).
   With **Start + Select held**: RB → NEXT, LB → PREV, A → TOGGLE, LT / RT → VOLUME down / up by
   1/16. The volume repeats while the trigger is held: after 400 ms, then every 150 ms. Source
@@ -135,10 +144,9 @@ Kernel API, no ABI needed: `media_get(0, &st, now_us)` with `st.size`, `st.art_o
 `st.art_cap` set, and `media_send(0, 1, PIN_MEDIA_SRC_OS, cmd, arg, 0, 0)`. `media_serial()`
 changes on any change; 0 means no session, so no card.
 - Show the card on the home page whenever `media_serial() != 0`.
-- Show: art (or a lettered tile from the app id), title, artist (and album, if it fits), a
-  position bar (`position_ms` / `duration_ms`, extrapolated), and the state.
-- Controls: previous, play/pause (TOGGLE), next. Grey out what `caps` lacks. If CAN_SEEK, left
-  and right on the bar seek by ±10 s (SEEK with an absolute ms).
+- Cover art, title, artist and album sit above the elapsed time, seek bar and duration. The bottom strip holds Previous, Media volume, Play/Pause, Visualiser and Next. The centre icon indicates playback state. On the seek bar, Left and Right seek by ten seconds if supported.
+- The speaker fills from the bottom with the Media level. Select it to show the white level line, then use Up and Down. Confirm or Back restores the speaker. The seek bar stays visible. Play/Pause uses the accent during playback. Next is disabled at the last position of a known queue. Streams without a known queue use the player’s Next capability. All media sessions share one mixer gain, stored in `audio.media_volume` from 0 to 65536 independently of the master volume. Mute is temporary. The OS handles `PIN_MEDIA_CMD_VOLUME` directly and returns the gain in status. A player publishes its session and plays at unity. No volume capability or handler is required.
+- The visualiser opens the preferred installed music visualiser or another installed visualiser if the preference is off or missing. Input restores the foreground program. The button sends no playback command. Control hints stay in the footer.
 - Redraw when the serial changes, and once a second for the position while PLAYING.
 
 ## The first user

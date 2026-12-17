@@ -42,6 +42,11 @@ def main():
         print('pad glyph mirror: no dashboard checkout (set PINSTANT_DASHBOARD_DIR), skipped')
         return 0
     want = reference_hash(dash)
+    for f in ('pin_hints.c', 'pin_hints.h'):     # the shared control-hint code: verbatim copies (SDK docs/control-hints.md)
+        mine, theirs = root / 'src/kernel' / f, Path(dash) / 'src/ui' / f
+        if theirs.is_file() and mine.read_bytes().replace(b'\r\n', b'\n') != theirs.read_bytes().replace(b'\r\n', b'\n'):
+            print('pad glyph mirror: FAIL - src/kernel/%s differs from the dashboard\'s src/ui/%s (copy the SDK\'s)' % (f, f))
+            return 1
     if '--update' in sys.argv:
         raw = GLYPH.read_bytes().decode('utf-8')
         GLYPH.write_bytes(re.sub(r'(#define SU_GLYPH_MIRROR_SHA256 ")[^"]*(")', r'\g<1>%s\g<2>' % want, raw).encode('utf-8'))

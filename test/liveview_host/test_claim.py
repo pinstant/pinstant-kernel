@@ -18,20 +18,21 @@ claims = {
     'kernel image': (0x80000, num((root / 'link.ld').read_text(), r'ASSERT\(_end <= (0x[0-9A-Fa-f]+)')),
     'write queue': (num((src / 'sysdrive.c').read_text(), r'#define WQ_DATA_ADDR (0x[0-9A-Fa-f]+)'), 0x12800000),
     'sector cache': (num((src / 'sysdrive.c').read_text(), r'#define RC_DATA_ADDR (0x[0-9A-Fa-f]+)'), 0x12C00000),
-    'pak': (num((src / 'quake_glue.c').read_text(), r'#define QUAKE_PAK_ADDR (0x[0-9A-Fa-f]+)'), None),
     'persistent log': (num((src / 'klog.c').read_text(), r'#define KLOG_PERSIST_ADDR (0x[0-9A-Fa-f]+)'), None),
     'second GPU arena': (num(pool, r'#define V3D_POOL2_BASE\s+(0x[0-9A-Fa-f]+)'), None),
     'firmware device tree': (0x2E000000, 0x30000000),
     'mini-dash panel': (num((src / 'sysui.c').read_text(), r'#define SYSUI_PANEL_MEM_ADDR (0x[0-9A-Fa-f]+)'), None),
 }
 claims['mini-dash panel'] = (claims['mini-dash panel'][0], claims['mini-dash panel'][0] + num((src / 'sysui.c').read_text(), r'#define SYSUI_PANEL_MEM_BYTES (0x[0-9A-Fa-f]+)'))
-claims['pak'] = (claims['pak'][0], claims['pak'][0] + (64 << 20))
 claims['persistent log'] = (claims['persistent log'][0], claims['persistent log'][0] + (2 << 20))
 claims['second GPU arena'] = (claims['second GPU arena'][0], claims['second GPU arena'][0] + (num(pool, r'#define V3D_POOL2_MB\s+(\d+)') << 20))
 loader = (src / 'loader.c').read_text()
-slots = re.findall(r'\{ (0x[0-9A-F]+)ULL, (0x[0-9A-F]+)ULL \}', loader[loader.index('slot_mem[SLOT_COUNT]'):])
-assert len(slots) == 6
+slots = re.findall(r'\{ (0x[0-9A-F]+)ULL, (0x[0-9A-F]+)ULL \}', loader[loader.index('slot_mem[SLOT_BG0]'):loader.index('bg_mem[')])
+assert len(slots) == 4
 for n, (b, s) in enumerate(slots): claims['slot %d' % n] = (int(b, 0), int(b, 0) + int(s, 0))
+bgh = (src / 'bgsched.h').read_text()   # background programs: the pool, up to its cap
+claims['background pool (low)'] = (num(bgh, r'#define BGPOOL_LO_BASE\s+(0x[0-9A-Fa-f]+)'), num(bgh, r'#define BGPOOL_LO_END\s+(0x[0-9A-Fa-f]+)'))
+claims['background pool (high)'] = (num(bgh, r'#define BGPOOL_HI_BASE\s+(0x[0-9A-Fa-f]+)'), num(bgh, r'#define BGPOOL_HI_CAP\s+(0x[0-9A-Fa-f]+)'))
 for name, (a, b) in claims.items():
     assert b <= lo or a >= hi, 'the live view range overlaps ' + name
 # not non-cacheable: the CPU composes into it and cleans it to DRAM for the HVS, like .fbmem

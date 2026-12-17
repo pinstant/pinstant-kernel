@@ -1,6 +1,15 @@
 // hvsview.c - see hvsview.h. GPL-2.0-or-later. Agent D.
 #include "hvsview.h"
 
+int hvsview_beside(uint32_t w, uint32_t h, uint32_t panel, struct hvs_view_rect *r)
+{
+    if (!r || !panel || panel >= w || !h) return 0;
+    uint32_t fw = w - panel, fh = ((uint64_t)h * fw + w / 2) / w;
+    if (!fh) return 0;
+    *r = (struct hvs_view_rect){0, (int32_t)((h - fh) / 2), fw, fh};
+    return 1;
+}
+
 // The same display-list fields as hvs.c (vc4_regs.h).
 #define CTL0_VALID          (1u << 30)
 #define CTL0_SIZE(n)        ((uint32_t)(n) << 24)

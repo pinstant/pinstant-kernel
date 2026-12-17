@@ -13,5 +13,6 @@ void        nettime_poll(void);      // cheap; call every frame (kernel UI and i
 int         nettime_source(void);    // NETTIME_SRC_*
 int64_t     nettime_last_sync(void); // Unix seconds of the last sync, 0 = none
 const char *nettime_timezone(void);  // IANA name from system/config/time.json, "UTC" default
+const char *nettime_timezone_now(void);   // the same, loading time.json now if not yet
 
 #endif

@@ -4,7 +4,7 @@
 // A screensaver is an app package with "type": "app" and "category":
 // "Screen savers" (or "screensaver"). It runs in its own memory slot (SLOT_SAVER) NESTED inside
 // the shell's pause point: the shell is frozen where it was, never unloaded,
-// so on any key, button or stick the kernel shows the shell's last frame at
+// so on an unhandled key, button or stick the kernel shows the shell's last frame at
 // once, kills the screensaver without asking it, and the shell carries on.
 // GPL-2.0-or-later (this project).
 #ifndef SCRSAVE_H
@@ -20,12 +20,23 @@
 #define SCRSAVE_MOUSE_PX    12          // mouse travel (|dx| + |dy|) that counts as input ...
 #define SCRSAVE_MOUSE_MS    1000        // ... within this window: jitter and empty reports don't
 
+#define SCRSAVE_MAX 64
+struct scrsave_rotation {
+    int configured, count;
+    char id[SCRSAVE_MAX][65];
+};
 struct scrsave_cfg {
+    struct scrsave_rotation rotation[2];  // regular, audio (an explicit [] disables that rotation)
     int  timeout_min;                   // 0 = off; else minutes of idle (1 2 5 10 15 30)
     char choice[72];                    // app id, or "" = random among the installed ones
+    // "When music plays" (MUSIC-VIZ-PLAN.md 5): while a media session is PLAYING the idle
+    // screensaver is a music visualiser instead. music_on 0 = off (the default);
+    // music_choice = its app id, or "" = random among the installed music visualisers.
+    int  music_on;
+    char music_choice[72];
 };
 
-// Parse system/config/screensaver.json ({"timeout_min": 5, "choice": "random"}).
+// Parse timeout_min, rotation and audio_rotation. Import the legacy single choices.
 // Missing / bad keys keep the defaults. Returns 0 (always fills *c).
 int scrsave_cfg_parse(const char *js, size_t n, struct scrsave_cfg *c);
 
@@ -54,7 +65,7 @@ struct prog;
 
 // abi.c: every event pushed to a program (input or not). value2: a mouse
 // move's dy, a wheel's horizontal clicks.
-void scrsave_event(struct prog *p, int type, int value, int value2);
+int scrsave_event(struct prog *p, int type, int code, int value, int value2);
 // abi.c: every pause point (pump), before the program's lifecycle checks.
 // For the shell this may run the screensaver (returns when it has ended).
 void scrsave_frame(struct prog *p);
@@ -65,10 +76,13 @@ int  scrsave_wake_home(void);
 // the shell's context. Returns its exit code (-9 = woken by input), or < 0
 // PIN_E_* when none could run.
 int  scrsave_run(struct prog *shell, const char *id, int preview);
+int  scrsave_visualiser(struct prog *owner);    // explicit mini-dash action, even when idle start is off
 // Shell-side inhibit (rc7 proposal screensaver_inhibit): 1 = no idle launch.
 void scrsave_inhibit(struct prog *p, int on);
 // 1 while a screensaver is running.
 int  scrsave_running(void);
+// The running screensaver's package id (a shader saver: the package, not its engine); "" when none.
+const char *scrsave_running_id(void);
 
 // ---- background tick (agent D; docs/screensavers.md "Background tick") ---
 // An idle screensaver (not a Preview) steps aside every SCRSAVE_TICK_MS from

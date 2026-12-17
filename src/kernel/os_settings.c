@@ -47,6 +47,7 @@ static void home_add(struct os_settings *s, int which)
 void os_settings_defaults(struct os_settings *s, int devmode)
 {
     s->perf_level = devmode ? PERF_LEVEL_FPS : PERF_LEVEL_OFF;
+    s->game_beside = 0;
     s->perf_corner = PERF_CORNER_TOP_RIGHT;
     s->n_home_keys = 0; s->home_keys_set = 0;
     for (int w = 0; w < OS_HOME_BUILTINS; w++) home_add(s, w);
@@ -54,6 +55,8 @@ void os_settings_defaults(struct os_settings *s, int devmode)
     s->muffle_hz = 300;
     s->muffle_db = 6;
     s->muffle_ramp_ms = 300;
+    s->media_volume = 65536;
+    s->volume = 100;
 }
 
 static int clampi(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
@@ -70,6 +73,8 @@ int os_settings_parse(const char *js, size_t n, struct os_settings *out)
     if (!js || !n) return -1;
     int nt = json_parse(js, n, t, 128);
     if (nt <= 0 || t[0].type != JSON_OBJ) return -1;
+    int fit = json_obj_get(js, t, nt, 0, "game_beside"), beside;
+    if (fit >= 0 && json_bool(js, &t[fit], &beside) == 0) out->game_beside = beside != 0;
     int po = json_obj_get(js, t, nt, 0, "performance_overlay");
     if (po >= 0 && t[po].type == JSON_OBJ) {
         char v[24];
@@ -104,16 +109,26 @@ int os_settings_parse(const char *js, size_t n, struct os_settings *out)
         if (json_get_int(js, t, nt, am, "gain_db", &n) == 0 && n <= 0 && n >= -OS_MUFFLE_DB_MAX) out->muffle_db = (int)-n;
         if (json_get_int(js, t, nt, am, "ramp_ms", &n) == 0 && n >= OS_MUFFLE_RAMP_MIN && n <= OS_MUFFLE_RAMP_MAX) out->muffle_ramp_ms = (int)n;
     }
+    int au = json_obj_get(js, t, nt, 0, "audio");
+    if (au >= 0 && t[au].type == JSON_OBJ) {
+        int64_t n;
+        if (json_get_int(js, t, nt, au, "media_volume", &n) == 0 && n >= 0 && n <= 65536) out->media_volume = (int)n;
+        if (json_get_int(js, t, nt, au, "volume", &n) == 0 && n >= 0 && n <= 100) out->volume = (int)n;
+    }
     return 0;
 }
 
 int os_settings_format(const struct os_settings *s, char *out, size_t n)
 {
     int k = snprintf(out, n, "{\n  \"version\": 1,\n  \"performance_overlay\": { \"level\": \"%s\", \"corner\": \"%s\" },\n"
-                     "  \"audio_muffle\": { \"minidash\": %s, \"cutoff_hz\": %d, \"gain_db\": %d, \"ramp_ms\": %d },\n  \"home_keys\": [",
+                     "  \"game_beside\": %s,\n"
+                     "  \"audio_muffle\": { \"minidash\": %s, \"cutoff_hz\": %d, \"gain_db\": %d, \"ramp_ms\": %d },\n"
+                     "  \"audio\": { \"volume\": %d, \"media_volume\": %d },\n  \"home_keys\": [",
                      os_settings_level_name(s->perf_level), os_settings_corner_name(s->perf_corner),
+                     s->game_beside ? "true" : "false",
                      s->muffle_minidash ? "true" : "false", clampi(s->muffle_hz, OS_MUFFLE_HZ_MIN, OS_MUFFLE_HZ_MAX),
-                     -clampi(s->muffle_db, 0, OS_MUFFLE_DB_MAX), clampi(s->muffle_ramp_ms, OS_MUFFLE_RAMP_MIN, OS_MUFFLE_RAMP_MAX));
+                     -clampi(s->muffle_db, 0, OS_MUFFLE_DB_MAX), clampi(s->muffle_ramp_ms, OS_MUFFLE_RAMP_MIN, OS_MUFFLE_RAMP_MAX),
+                     clampi(s->volume, 0, 100), clampi(s->media_volume, 0, 65536));
     for (int i = 0; i < s->n_home_keys && k > 0 && (size_t)k < n; i++)
         k += snprintf(out + k, n - (size_t)k, "%s\n    { \"page\": %u, \"usage\": %u, \"mode\": \"%s\" }", i ? "," : "",
                       s->home_keys[i].page, s->home_keys[i].usage, s->home_keys[i].mode == OS_HOME_TAP ? "tap" : "press");
@@ -124,8 +139,10 @@ int os_settings_format(const struct os_settings *s, char *out, size_t n)
 // ---- live state ---------------------------------------------------------------
 // Single ints, read anywhere: the overlay on the display path, the mini-dash,
 // the network core's hint. Only the foreground writes level / corner / stored.
-static int cur_level, cur_corner = PERF_CORNER_TOP_RIGHT, stored, devmode_hint;
+static int cur_beside, cur_level, cur_corner = PERF_CORNER_TOP_RIGHT, stored, devmode_hint;
 static int cur_muffle_on = 1, cur_muffle_hz = 300, cur_muffle_db = 6, cur_muffle_ramp = 300;
+static int cur_media_volume = 65536, media_volume_user;
+static int cur_volume = 100, volume_user, load_done;   // volume_user: chosen here (not from the file)
 static uint32_t generation;
 // Home keys: the list is the foreground's (the mini-dash edits it, the store
 // reads it); other cores read only the built-ins' bits.
@@ -162,6 +179,7 @@ int os_settings_perf_corner(void) { return __atomic_load_n(&cur_corner, __ATOMIC
 void os_settings_get(struct os_settings *out)
 {
     out->perf_level = os_settings_perf_level();
+    out->game_beside = os_settings_game_beside();
     out->perf_corner = os_settings_perf_corner();
     home_ready();
     out->n_home_keys = home_list.n_home_keys; out->home_keys_set = 1;
@@ -170,6 +188,8 @@ void os_settings_get(struct os_settings *out)
     out->muffle_hz = __atomic_load_n(&cur_muffle_hz, __ATOMIC_ACQUIRE);
     out->muffle_db = __atomic_load_n(&cur_muffle_db, __ATOMIC_ACQUIRE);
     out->muffle_ramp_ms = __atomic_load_n(&cur_muffle_ramp, __ATOMIC_ACQUIRE);
+    out->media_volume = os_settings_media_volume();
+    out->volume = __atomic_load_n(&cur_volume, __ATOMIC_ACQUIRE);
 }
 int os_settings_muffle_minidash(void) { return __atomic_load_n(&cur_muffle_on, __ATOMIC_ACQUIRE); }
 
@@ -189,6 +209,14 @@ int os_settings_set_perf_level(int level)
     __atomic_store_n(&cur_level, level, __ATOMIC_RELEASE);
     bump();
     return 0;
+}
+
+int os_settings_game_beside(void) { return __atomic_load_n(&cur_beside, __ATOMIC_ACQUIRE); }
+void os_settings_set_game_beside(int on)
+{
+    adopt();
+    __atomic_store_n(&cur_beside, on != 0, __ATOMIC_RELEASE);
+    bump();
 }
 
 int os_settings_set_perf_corner(int corner)
@@ -212,6 +240,36 @@ void os_settings_set_muffle(int minidash, int hz, int db, int ramp_ms)
     adopt();
     muffle_store(minidash, hz, db, ramp_ms);
     bump();
+}
+
+int os_settings_media_volume(void) { return __atomic_load_n(&cur_media_volume, __ATOMIC_ACQUIRE); }
+void os_settings_set_media_volume(int gain)
+{
+    gain = clampi(gain, 0, 65536);
+    if (__atomic_exchange_n(&cur_media_volume, gain, __ATOMIC_ACQ_REL) == gain && media_volume_user) return;
+    media_volume_user = 1;
+    if (load_done) adopt();
+    bump();
+}
+
+int os_settings_volume(void) { return __atomic_load_n(&cur_volume, __ATOMIC_ACQUIRE); }
+void os_settings_set_volume(int pct)
+{
+    pct = clampi(pct, 0, 100);
+    if (__atomic_exchange_n(&cur_volume, pct, __ATOMIC_ACQ_REL) == pct && volume_user) return;
+    volume_user = 1;
+    // Before the file is read, a choice here would make the file's other
+    // settings lose to the defaults (adopt): wait for it (load_done).
+    if (load_done) adopt();
+    bump();
+}
+void os_settings_load_done(void)
+{
+    if (load_done) return;
+    load_done = 1;
+    if (!volume_user && !media_volume_user) return;
+    adopt();                                       // no file: the volume chosen is the first choice
+    bump();                                        // either way it is written
 }
 
 int os_settings_set_home_key(int which, int on)
@@ -245,6 +303,7 @@ int os_settings_adopt_loaded(const struct os_settings *s)
     if (os_settings_stored()) return 0;
     if (s->perf_level < 0 || s->perf_level >= PERF_LEVELS || s->perf_corner < 0 || s->perf_corner >= PERF_CORNERS) return 0;
     __atomic_store_n(&cur_level, s->perf_level, __ATOMIC_RELEASE);
+    __atomic_store_n(&cur_beside, s->game_beside != 0, __ATOMIC_RELEASE);
     __atomic_store_n(&cur_corner, s->perf_corner, __ATOMIC_RELEASE);
     home_ready();
     if (s->home_keys_set && s->n_home_keys >= 0 && s->n_home_keys <= OS_HOME_KEYS_MAX) {   // no list in the file: the defaults stand
@@ -253,6 +312,9 @@ int os_settings_adopt_loaded(const struct os_settings *s)
         home_sync();
     }
     muffle_store(s->muffle_minidash != 0, s->muffle_hz, s->muffle_db, s->muffle_ramp_ms);
+    if (!media_volume_user && s->media_volume >= 0 && s->media_volume <= 65536)
+        __atomic_store_n(&cur_media_volume, s->media_volume, __ATOMIC_RELEASE);
+    if (!volume_user && s->volume >= 0 && s->volume <= 100) __atomic_store_n(&cur_volume, s->volume, __ATOMIC_RELEASE);
     __atomic_store_n(&stored, 1, __ATOMIC_RELEASE);
     bump();
     return 1;

@@ -42,9 +42,6 @@ def main():
     try:
         pk = os.path.join(w, 'pk')
         os.makedirs(pk)
-        kern = os.path.join(w, 'kernel8.img')
-        with open(kern, 'wb') as f:
-            f.write(os.urandom(65536))
         shutil.copy2(CA, os.path.join(pk, 'cacert.pem'))
         bundle_with_date(os.path.join(w, 'old.pem'), 'Mon Jun  1 04:00:00 2026 GMT')
         bundle_with_date(os.path.join(w, 'new.pem'), 'Fri Jan 15 04:00:00 2027 GMT')
@@ -52,6 +49,11 @@ def main():
                     13: ['--ca-bundle', os.path.join(w, 'new.pem')]}
         for v, extra in variants.items():
             dist = os.path.join(w, f'dist{v}')
+            # a kernel carries the version it was built as (build.sh, 7.1.1);
+            # os-package checks it against --version / --version-name
+            kern = os.path.join(w, f'kernel8-{v}.img')
+            with open(kern, 'wb') as f:
+                f.write(os.urandom(65536) + b'PINSTANT-OS-BUILT:%d os.%d\x00' % (v, v))
             r = subprocess.run([sys.executable, MKB, 'os-package', os.path.join(w, f'st{v}'), '--kernel', kern,
                                 '--version', str(v), '--abi', '1.0', '--art', os.path.join(w, 'art'),
                                 '--dist', dist] + extra, capture_output=True, text=True)

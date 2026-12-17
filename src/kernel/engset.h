@@ -40,6 +40,10 @@ struct engset {
 // The manifest's "settings" array. 0 = fine (n may be 0: no "settings");
 // -1 = invalid, err says why and out->n is 0. Values start at the defaults.
 int  engset_parse_manifest(const char *js, size_t len, struct engset *out, char *err, size_t es);
+// flags: ENGSET_GAME = a game's manifest: no "settings" of its own, only the
+// standard ones its "dynamic_resolution" adds (an engine gets those too).
+#define ENGSET_GAME 1
+int  engset_parse_manifest_ex(const char *js, size_t len, struct engset *out, char *err, size_t es, int flags);
 // Is v a valid value for d (a range value must be on a step).
 int  engset_value_ok(const struct engset_def *d, const char *v);
 // The values file: entries that match a setting and are valid replace its
@@ -60,6 +64,9 @@ int  engset_step(struct engset *s, int i, int dir);
 // engine id (also after a resume from the card). NULL = none declared.
 const struct engset *engset_current(void);
 int  engset_load(const char *engine_id, const char *engine_dir);   // n, or -1
+int  engset_load_ex(const char *engine_id, const char *engine_dir, int flags);   // a game: ENGSET_GAME, its folder
+// The screensaver slot's engine: its settings read-only (fresh = read again).
+int  engset_get_ro(const char *engine_id, const char *engine_dir, int fresh, const char *id, char *buf, size_t len);
 void engset_unload(void);                 // writes a change first
 int  engset_get(const char *engine_id, const char *id, char *buf, size_t len);   // length, PIN_E_*
 int  engset_set(int i, const char *v);    // 1 changed, 0 same, -1 invalid

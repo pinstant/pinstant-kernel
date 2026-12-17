@@ -22,7 +22,7 @@
 #include "mmu.h"
 #include "mb.h"
 #include "v3d.h"
-#include "quake_glue.h"
+#include "mdg.h"
 #if USE_AUDIO
 #include "audio.h"         // HDMI audio + mixer (agent F)
 #endif
@@ -32,6 +32,7 @@ void storage_kernel_frame(void);
 #include "sysboot.h"
 #include "wifi.h"                 // onboard Wi-Fi (agent G)
 #include "bgsched.h"              // background microapp ticks (agent F)
+#include "loader.h"               // loader_cur_describe (the panic log)
 #include "watch.h"                // the app watcher heartbeat (agent A)
 #include "smp.h"                  // SMP stage 1 (agent F)
 #if USE_REMOTE
@@ -57,17 +58,8 @@ static void net_then_present(const void *buf, int w, int h, int pitch)
 }
 #endif
 
-// QUAKE: link the Quake port (src/quake); Q on the dashboard starts it.
-// QUAKE_AUTOSTART: start it right after init.
-#ifndef QUAKE
-#define QUAKE 1
-#endif
-#ifndef QUAKE_AUTOSTART
-#define QUAKE_AUTOSTART 0
-#endif
-
 // USE_UI2: the dashboard (src/ui via dash2_frame in dash.c), built whenever
-// pgl is (QUAKE=1). Without it, or if it can't start, the recovery screen
+// pgl is. Without it, or if it can't start, the recovery screen
 // (recovery.c) shows instead: there is no CPU-drawn dashboard any more.
 #ifndef USE_UI2
 #define USE_UI2 0
@@ -257,7 +249,7 @@ void pi_watchdog_emergency(void)
 void pi_watchdog_arm(unsigned int ticks)
 {
     if (__atomic_load_n(&watchdog_emergency, __ATOMIC_SEQ_CST)) pi_watchdog_emergency();
-    if (!spin_live || smp_core_id()==1) {
+    if (!spin_live || smp_on_fg_core()) {
         watch_beat();
         chore_fg_beat();
     } else if (!chore_fg_alive(read_cntpct()*1000/read_cntfrq(),chore_fg_beat_ms())) {
@@ -301,16 +293,24 @@ void pi_poweroff_attempt(void)
     while (read_cntpct() < until) __asm__ volatile("yield" ::: "memory");
 }
 
+void perfboot_before_restart(void) __attribute__((weak));
 void pi_reboot(void)
 {
+    if (!stop_prepared && perfboot_before_restart) perfboot_before_restart();   // an armed overclock trial runs on this restart (perfboot.c)
     pi_stop_prepare();
-    pi_watchdog_arm(2 << 16);      // arm first: logging below may fault
+    // A remote restart can run on core 0 after the foreground stopped
+    // beating. Arm the logging guard without the normal feed's liveness gate.
+    watchdog_arm_raw(2 << 16);
     dbg_log("rebooting (watchdog)...");
     klog_mark(KLOG_F_REBOOT, read_cntpct() * 1000 / read_cntfrq());   // the next boot's "previous log" says why
     console_flush(1000);           // serial log (PIN_SERIAL_LOG) out before the reset
-    pi_watchdog_arm(10);           // full reset in ~150 us
-    while (1) __asm__ volatile("wfi");
+    // The drive is frozen. No other core may extend this countdown and
+    // leave the shell running without its volume. Also covers an in-flight feed.
+    pi_watchdog_emergency();
 }
+
+#define PI_BUILD_STAMP __DATE__ " " __TIME__
+const char pi_kernel_build[] = PI_BUILD_STAMP;
 
 static uint64_t boot_ticks;     // counter value at main() entry
 
@@ -324,7 +324,8 @@ static void check_autoreboot(void)
 
 // Any CPU exception lands here (vectors in boot.S): show it, then wait for
 // the dev auto-reboot (or hang with the info on screen).
-void exc_handler(unsigned long type, unsigned long esr, unsigned long elr, unsigned long far)
+void exc_handler(unsigned long type, unsigned long esr, unsigned long elr, unsigned long far,
+                 unsigned long lr, unsigned long sp)
 {
     appthreads_fault(); // a worker fault cannot return to the foreground context
     static int nested;
@@ -333,6 +334,23 @@ void exc_handler(unsigned long type, unsigned long esr, unsigned long elr, unsig
     dbg_loghex("   ESR ", esr);
     dbg_loghex("   ELR ", elr);
     dbg_loghex("   FAR ", far);
+    // A jump to a bad address leaves ELR useless: LR (x30) is the call site of a
+    // bad blr, SP and the running program say whose stack it was on.
+    dbg_loghex("   LR  ", lr);
+    dbg_loghex("   SP  ", sp);
+    {
+        unsigned long mpidr;
+        __asm__ volatile("mrs %0, mpidr_el1" : "=r"(mpidr));
+        dbg_logdec("   core ", (long)(mpidr & 3));
+    }
+    {
+        int slot = -1;
+        const char *id = loader_cur_describe(&slot);
+        dbg_logdec("   program slot ", slot);
+        dbg_log(id && id[0] ? id : "   (no program)");
+    }
+    if (sp && !(sp & 7) && sp >= 0x1000 && sp < 0x100000000ULL - 64)   // a few words of the stack (return addresses)
+        for (int i = 0; i < 8; i++) dbg_loghex("   [sp] ", ((const volatile unsigned long *)sp)[i]);
     klog_mark(KLOG_F_PANIC, read_cntpct() * 1000 / read_cntfrq());   // kept for the next boot (pinctl logs --previous)
     console_flush(2000);            // serial log (PIN_SERIAL_LOG): synchronous on a panic
     // Every build resets itself after a crash (the log above survives the
@@ -423,7 +441,7 @@ void main(void)
     // Paint the first logo frame before any slow init, so a later stall still
     // leaves something on screen (and the debug log shows where it stopped).
     boot_motion_prepare();
-    dbg_log("pinstant " __DATE__ " " __TIME__);
+    dbg_log("pinstant " PI_BUILD_STAMP);
     if (fb) { dbg_logdec("fb ok: w=", width); dbg_logdec("      h=", height); dbg_logdec("      pages=", fb_pages()); }
     else    dbg_log("fb: mailbox FAILED");
     dbg_logdec("timer hz: ", freq);
@@ -463,6 +481,7 @@ void main(void)
     pi_watchdog_arm(15 << 16);
 #endif
     v3d_init();                     // the dashboard (src/ui) draws with it
+    mdg_init();                     // pgl mini: the mini-dash's GPU memory, reserved before anything else takes the pool (mdg.h)
     sysboot_mark("v3d");
 #endif
     bgsched_init();                 // agent F: GIC + EL2 timer for background ticks (self-tests, else off)
@@ -488,11 +507,6 @@ void main(void)
 #endif
         }
     }
-#endif
-#if QUAKE && QUAKE_AUTOSTART
-    boot_motion_cancel(); // autostart resets the shared libc heap
-    storage_set_busy_hook(0);
-    quake_start();
 #endif
 #if USE_VDEC
     vdec_selftest();                // agent H: decodes sys:/test/*.rvj if present (USE_VDEC=1 builds only)

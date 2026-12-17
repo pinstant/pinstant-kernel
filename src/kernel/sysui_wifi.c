@@ -14,6 +14,7 @@
 // [Other network...]. Off: only the switch.
 enum { R_SWITCH, R_COUNTRY, R_SCAN, R_NETS };
 static struct wifi_bss nets[MAXNET];
+static struct su_list networks, countries_list;
 static int nnet, w_focus, w_top;            // w_top = first visible row
 static char saved[MAXSAVED][33];            // remembered SSIDs (wifi.json, names only)
 static int nsaved;
@@ -41,6 +42,7 @@ static int w_rows(void) { return wifi_enabled() ? R_NETS + nnet + 1 : 1; }
 
 static void wifi_enter(void)
 {
+    networks = (struct su_list){0};
     w_focus = 0; w_top = 0; note[0] = 0;
     load_nets();
     struct wifi_status st;
@@ -102,7 +104,14 @@ static void wifi_input(unsigned nav, int ch)
 {
     (void)ch;
     int n = w_rows();
+    int before = w_focus;
+    int count = wifi_enabled() ? nnet : 0;
+    if (su_list_input(&networks, nav, &w_focus, R_NETS, count, n)) {
+        if (!(networks.active && (nav & SU_ALT))) return;
+    }
     su_list_nav(nav, &w_focus, n);
+    if ((before < R_NETS || before >= R_NETS + count) && w_focus >= R_NETS &&
+        w_focus < R_NETS + count && networks.selected < count) w_focus = R_NETS + networks.selected;
     if (nav & SU_BACK) { su_pop(); return; }
     int net = w_focus >= R_NETS && w_focus < R_NETS + nnet ? w_focus - R_NETS : -1;
     const char *joined = wifi_joined_ssid();
@@ -262,14 +271,22 @@ static void wifi_draw(struct surf *s, long t)
             y += 36;
         } else if (i < R_NETS + nnet) {
             const struct wifi_bss *b = &nets[i - R_NETS];
-            net_row(s, y, b, f, joined[0] && !strcmp(joined, b->ssid));
+            int first = w_top < R_NETS ? R_NETS : w_top;
+            int end = w_top + vis < R_NETS + nnet ? w_top + vis : R_NETS + nnet;
+            if (i == first && !networks.active && w_focus >= R_NETS && w_focus < R_NETS + nnet)
+                su_list_outline(s, y, end - first);
+            net_row(s, y, b, f && networks.active, joined[0] && !strcmp(joined, b->ssid));
             y += step;
         } else y = su_row(s, y, "Other network...", 0, f, 1);
     }
     if (w_top + vis < n) su_text(s, &sysui_f_small, SU_PW / 2 - 8, y - 6, "...", SU_MIST, 0);
     int fn = w_focus - R_NETS;
     int opts = on && fn >= 0 && fn < nnet && (is_saved(nets[fn].ssid) || !strcmp(joined, nets[fn].ssid));
-    su_hints(s, opts ? "[A|Enter] Select [VIEW|Tab] Options [B|Esc] Back" : "[A|Enter] Select [B|Esc] Back [Home|Home] Close");
+    if (on && fn >= 0 && fn < nnet && !networks.active)
+        su_hints(s, "[A|Enter] Browse list [B|Esc] Back");
+    else if (networks.active)
+        su_hints(s, opts ? "[A|Enter] Select [VIEW|Tab] Options [B|Esc] Leave list" : "[A|Enter] Select [B|Esc] Leave list");
+    else su_hints(s, opts ? "[A|Enter] Select [VIEW|Tab] Options [B|Esc] Back" : "[A|Enter] Select [B|Esc] Back [Home|Home] Close");
 }
 
 const struct su_page su_page_wifi = { "Wi-Fi", wifi_enter, wifi_input, wifi_draw, wifi_sig, wifi_anim, 0 };
@@ -354,6 +371,7 @@ static int c_focus, c_top;
 
 static void country_enter(void)
 {
+    countries_list = (struct su_list){0};
     c_focus = 0; c_top = 0;
     const char *cur = wifi_country();
     for (int i = 0; i < NCOUNTRY; i++) if (!strcmp(countries[i].cc, cur)) c_focus = i;
@@ -362,9 +380,10 @@ static void country_enter(void)
 static void country_input(unsigned nav, int ch)
 {
     (void)ch;
-    su_list_nav(nav, &c_focus, NCOUNTRY);
-    if (nav & (SU_LEFT | SU_RIGHT)) {         // page jumps
-        c_focus += nav & SU_LEFT ? -8 : 8;
+    if (su_list_input(&countries_list, nav, &c_focus, 0, NCOUNTRY, NCOUNTRY) &&
+        !(countries_list.active && (nav & (SU_TAB_PREV | SU_TAB_NEXT)))) return;
+    if (nav & (SU_TAB_PREV | SU_TAB_NEXT)) {  // page jumps on the bumpers
+        c_focus += nav & SU_TAB_PREV ? -8 : 8;
         if (c_focus < 0) c_focus = 0;
         if (c_focus >= NCOUNTRY) c_focus = NCOUNTRY - 1;
         su_dirty();
@@ -389,10 +408,12 @@ static void country_draw(struct surf *s, long t)
     if (c_focus < c_top) c_top = c_focus;
     if (c_focus >= c_top + vis) c_top = c_focus - vis + 1;
     const char *cur = wifi_country();
+    if (!countries_list.active) su_list_outline(s, y, NCOUNTRY - c_top < vis ? NCOUNTRY - c_top : vis);
     for (int i = c_top; i < NCOUNTRY && i < c_top + vis; i++)
         y = su_row(s, y, countries[i].name, !strcmp(cur, countries[i].cc) ? "Current" : countries[i].cc,
-                   i == c_focus, 0);
-    su_hints(s, "[A|Enter] Choose [B|Esc] Back [<>|<>] Page");
+                   countries_list.active && i == c_focus, 0);
+    su_hints(s, countries_list.active ? "[A|Enter] Choose [B|Esc] Leave list [LR|Q E] Page" :
+                                      "[A|Enter] Browse list [B|Esc] Back");
 }
 
 const struct su_page su_page_country = { "Country", country_enter, country_input, country_draw, 0, 0, 0 };

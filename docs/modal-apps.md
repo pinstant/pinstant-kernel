@@ -151,6 +151,59 @@ The palette rules:
 
 The rules live in two places: `guest_theme_derive` (kernel) and `pui_theme_default` (SDK).
 
+**Glass (7.2).** The dashboard's Settings › Theme also writes `"glass"` (`"off"`, `"simple"`,
+`"blur"`), `"glass_blur"` and `"glass_dim"`, and the kernel reads them the same way the dashboard
+does (`src/ui/ui.c` `theme_load`):
+
+- `glass_blur` is on the blur's own scale, 0 to 30. 30 is the slider's 100 % (the old scale's
+  30 %; above that the blur barely changed). An older file's 0..100-in-tens value is mapped as
+  the dashboard's `blur_migrate` maps it. `struct pin_theme` gives it in `glass_blur`; 0, or the
+  `GLASS` flag clear, means no blur.
+- `glass_dim` runs from 50 to 100 in fives, dark theme only; 75 is the look from before the
+  setting. The darkening (256 minus the share of the frame that shows) scales with dim / 75.
+  `struct pin_theme` gives it in the field that was `_reserved[1]` (0 from an older kernel = 75).
+- The mini-dash's glass follows both.
+
+## Window glass (7.2)
+
+the project owner, 2026-12-13: "the microapps that open a modal app should have glass backgrounds too". A
+modal app's or microapp's window gets the same glass as the mini-dash's panels: a blurred,
+dimmed copy of what is behind it, with the window's rounded corners. The OS draws it; apps
+only leave their background clear.
+
+How it works (`guest.c` `glass_build`, `sysui_glass.c` `sg_build_window`, `hvs.c`):
+
+1. At the window's first frame (and when it moves or changes size), if the window is ARGB, the
+   theme's glass is on, and the app has not opted out, the kernel reads the planes below the
+   window from `hvs_planes`. It takes the game or dashboard frame, its view, the mini-dash and
+   a pinned guide. It leaves out the window, its scrim, toasts, the transfer card and the
+   pointer.
+2. It samples the window's rectangle (plus 4 small pixels either side) at 1/8 size, blurs it by
+   Glass blur, tints it with the theme's background, and darkens it by Glass dim, exactly as
+   the mini-dash does.
+3. It scales the result up to the window's size, sampling at exact screen positions. It cuts
+   the result to a rounded rectangle with pinui's `pui_window_frame` radius (theme radius x
+   3/2), anti-aliased the way pinui does it.
+4. The result goes into one fixed 8 MB buffer (`0x2D20_0000`, memory map below), big enough for
+   a 1920x1080 window. The HVS shows it as a plane between the scrim and the window, with
+   per-pixel alpha (`hvs_set_guest_backdrop`, +17 dlist words, worst case 394 of 400).
+
+It is a frozen frame. Under a modal window the screen holds still anyway: a paused game, or the
+dashboard under a dialog. The log line `guest: window glass WxH at X,Y from N planes, blur B dim
+D, T us` gives the cost.
+
+- **In a mini-dash tab** there is no separate glass: the window sits on the panel, which has its
+  own. The panel draws nothing in the body while the app runs there, so a clear background shows
+  the panel's glass.
+- **Apps:** `theme_get` sets flag 4 (`GUEST_THEME_WINDOW_GLASS`; pinui `PUI_THEME_WINDOW_GLASS`)
+  for a modal app or microapp that gets glass. pinui's `pui_window_frame` then leaves the
+  background clear and draws only the rim. `pui_window_bg()` gives apps that paint their own
+  background the right fill. Cards and buttons stay opaque. No new ABI slot: the call is
+  `theme_get`, with a flag bit and the field that was reserved.
+- **Opt out:** `"window_glass": false` in pin.json (pinpkg checks it; modal and micro only).
+  Theme glass off gives no glass, and the apps draw their opaque background as before.
+- **XRGB windows** get no glass: it would be hidden.
+
 ## SDK UI kit: pinui (`include/pinstant/pinui.h`, `runtime/libpinui`, MIT)
 
 Link it with `"libs": ["pinui"]`.
@@ -217,7 +270,8 @@ test/bgsched_host/run.sh`).
 
 - The manifest says `"background": true` (microapps only; `pinpkg` checks it).
 - The console starts a **separate background instance** of the app: the same ELF, in its own
-  resident 32 MB slot, launched with `PIN_LAUNCH_BACKGROUND` (9). It shares only the save folder
+  resident memory (32 MB unless the manifest's `"background_memory_mb"` says otherwise, up to 64;
+  see "Memory map"), launched with `PIN_LAUNCH_BACKGROUND` (9). It shares only the save folder
   with the UI instance. The UI instance is unchanged: it runs only over the mini-dash.
 - The background instance does its setup and calls `micro_background(tick)`, which never
   returns. SDK: `pin_micro_is_background()` and `pin_micro_background(tick)` in
@@ -275,8 +329,7 @@ longest slice.
 ### Loading
 
 The dashboard's idle time (`guest_frame` → `bgsched_shell_frame`) loads at most one background
-app every 2 s, into `SLOT_BG0`/`SLOT_BG1` (32 MB each at `0x1400_0000` and `0x1600_0000`, in
-free cached RAM). Apps installed later are picked up after a reboot (for now).
+app every 2 s, into a free record with memory from the background pool (see "Memory map"). Apps installed later are picked up after a reboot (for now).
 
 ### Later: SMP
 
@@ -409,13 +462,31 @@ The quit time runs from `sys_exit` or Home. Hardware numbers will be added here.
 
 ## Memory map
 
+Window glass: `0x2D20_0000`..`0x2D9F_FFFF` (8 MB, `guest.c` `GUEST_GLASS_MEM_ADDR`; PLATFORM_PLAN.md 1a).
+
+
 | Range | Size | What |
 |---|---|---|
 | `0xC000_0000`..`0xEBFF_FFFF` | 704 MB | shell slot (unchanged) |
 | `0xEC00_0000`..`0xF9FF_FFFF` | 224 MB | guest slot: screensavers and modal apps, over the frozen shell (was 256 MB) |
 | `0xFA00_0000`..`0xFBFF_FFFF` | 32 MB | micro slot: microapps over the mini-dash |
-| `0x1400_0000`..`0x15FF_FFFF` | 32 MB | background slot 0 (`SLOT_BG0`): a resident background instance |
-| `0x1600_0000`..`0x17FF_FFFF` | 32 MB | background slot 1 (`SLOT_BG1`) |
+| `0x1400_0000`..`0x17FF_FFFF` | 64 MB | background program pool, low region |
+| `0x3000_0000`..ARM RAM end (the firmware reports `0x3BF0_0000` with `gpu_mem=64`: whole granules to `0x3BBF_FFFF`) | 188 MB | background program pool, high region (never past `0x3C00_0000`) |
+
+Background instances have no fixed slots. Up to 8 records (`SLOT_BG0`..) take their memory
+from a pool of 4 MB granules over the two regions: 63 granules, 252 MB on the 4 GB Pi 400 (boot log: `bgsched: background pool 252 MB`). The
+upper end is the ARM RAM end the firmware reports at boot, so a bigger `gpu_mem` shrinks the
+pool and never collides. Each instance gets the size its manifest declares,
+`"background_memory_mb"`: 32 by default, rounded up to 4 MB, at most 64. It gets one contiguous
+range within one region.
+
+When the pool or the records are full, an app that needs room evicts the least recently used
+instances that aren't playing, buffering, in a media session or holding commands. Among the
+ranges that would fit, the one whose most recently used victim is the oldest wins, then the one
+with the fewest victims. A player is never evicted. Each eviction is logged:
+`bgsched: <id> evicted (least recently used, not playing; <n> MB) to make room for <id> (<n> MB)`.
+An evicted app is loaded again into free memory, or by evicting another only when its UI sends
+it a command. `/v1/perf` `bg` shows each instance's `mem_mb` and the pool's `mb` / `free_mb`.
 
 The 32 MB budget is a default for the user to confirm. The two examples use about 2 MB each,
 mostly the canvas and the font atlas.

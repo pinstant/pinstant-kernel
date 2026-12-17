@@ -13,7 +13,7 @@
 #include "pin_abi.h"
 
 #define MEDIA_SESSIONS 4
-#define MEDIA_INBOXES  4
+#define MEDIA_INBOXES  10             // up to 8 resident background instances pin theirs, plus 2 for the rest
 #define MEDIA_QUEUE    16
 
 void media_reset(void);
@@ -45,10 +45,15 @@ int  media_take(const char *app, struct pin_media_cmd *out, void *data, uint32_t
 // For event delivery (abi.c's pump) and the mini-dash:
 uint32_t    media_serial(void);                      // 0 = no session; changes on any change
 const char *media_active_app(void);                  // NULL = none
+const void *media_active_owner(void);                // its program (NULL = none)
 int         media_waiting(const char *app);          // commands queued for app
-// Relative OS volume controls accumulate before the app acknowledges its
-// last absolute VOLUME command. Delta uses the 0..65536 volume scale.
+// All registered players share one OS mixer gain (0..65536). Mute is
+// temporary. A session only reports metadata, never a volume setting.
+int         media_volume(void);
+int         media_is_muted(void);
+void        media_set_level(int gain, int muted);
 int         media_step_volume(int32_t delta);
+int         media_owner_status(const void *owner, uint32_t *state, uint32_t *caps, int32_t *volume);
 int         media_app_buffering(const char *app);    // resident must keep polling HTTP before its first voice exists
 
 #endif

@@ -23,7 +23,7 @@ uses:
 - Apps may request only `net`.
 - Apps need no age rating.
 - The dashboard groups the Apps tab by category and never lists screen
-  savers as apps to launch. It shows them in Settings › Screensaver instead.
+  savers as apps to launch. It shows them in Settings › Shaders instead.
 
 ## 2. Screensavers
 
@@ -67,7 +67,7 @@ rejects any other value.
   - the mini-dash: Home or guide wakes instead;
   - suspend or quit requests;
   - any other permission.
-- **Wake: the fast path.** The first key press, pad button or stick
+- **Wake: the fast path.** The first unhandled key press, pad button or stick
   movement wakes it. The kernel does all of this itself, without waiting
   for the screensaver:
   1. Inside the screensaver's input poll, the kernel puts the shell's last
@@ -131,18 +131,23 @@ the dashboard, longest X us`. Host test: `test/scrsave_host/run.sh`
 ### 2.2 Settings: `sys:/system/config/screensaver.json`
 
 ```json
-{ "timeout_min": 5, "choice": "random" }
+{
+  "timeout_min": 5,
+  "rotation": ["org.pinstant.saver.clock", "org.pinstant.shader.equaliser-city"],
+  "audio_rotation": ["org.pinstant.shader.equaliser-city"]
+}
 ```
 
-| Key | Values | Default |
-|---|---|---|
-| `timeout_min` | `0` = Off, `1`, `2`, `5`, `10`, `15`, `30` (any 0..1440 accepted) | `5` |
-| `choice` | `"random"`, or an installed screensaver's app id | `"random"` |
+The regular rotation runs on idle without music. Idle while playing and the
+mini-dash visualiser use the audio rotation. Each list holds up to 64 unique
+package IDs in selection order. Only installed, playable members are eligible.
+Audio membership requires `music_visualiser: true` or the `visualiser` tag.
 
-- **Random:** a different screensaver from the last one when there are two
-  or more.
-- **A chosen screensaver that is no longer installed:** the kernel picks
-  one at random.
+The OS advances to the next member on each start. Empty lists stay empty.
+On upgrade, a previous specific choice becomes the first entry. With no
+specific selection the initial lists use ordinary savers and reactive shaders
+respectively. The dashboard writes explicit lists on the next edit.
+
 - **Writing:** the dashboard writes this file into its save root, which is
   `1:/system/config` for a system-drive shell (`PIN_ROOT_SYSTEM`
   `config/screensaver.json` works too). Write it atomically, as `pin_save`
@@ -150,17 +155,18 @@ the dashboard, longest X us`. Host test: `test/scrsave_host/run.sh`
 - **Reading:** the kernel reads the file once per idle stretch, after 50 s
   idle, so changes apply from the next idle period. It never polls.
 
-### 2.3 Settings page (🟪D)
+### 2.3 Settings and playback
 
-Settings › Screensaver:
+Settings → Shaders shows every installed saver. Select one and choose
+**Add to screen saver rotation** or **Remove from screen saver rotation**.
+Audio-reactive shaders also offer **Add to audio rotation** or **Remove from
+audio rotation**. Preview leaves both lists intact.
+Uninstall removes both memberships only after the job succeeds.
 
-- **Start after:** Off / 1 / 2 / 5 / 10 / 15 / 30 minutes.
-- **Screensaver:** Random, or one of the installed screensavers (from
-  manifests with the category above), with each one's card art.
-- **Preview:** calls `screensaver_run(id)`, which returns when the user
-  presses anything. Until 🟧E merges the call, `app_launch(id)` works as a
-  slower stand-in: the shell is unloaded and relaunched, and the input still
-  ends it.
+While music plays, the OS shows the title, artist, album art and input hints
+at the bottom left. Left and Right or LB and RB change tracks. Up advances
+the shader and Down goes back. Transport, media and volume keys keep the
+saver visible. Other wake inputs return control to the owner.
 
 ### 2.4 ABI (proposal, `docs/screensaver-rc7-abi.patch`, applies to SDK a3ad698)
 
@@ -186,7 +192,7 @@ See SDK `apps/screensavers/README.md`. The short version:
 A screensaver package may carry no program: `"type": "app"`, `"category": "Screen savers"`,
 `"requires": {"format": "<format>"}` and `"content": [...]`, exactly like an engine-run game
 (PLATFORM_PLAN.md 6d). It counts as installed and usable (`playable`) while an engine that provides
-the format is installed, and is listed in Settings > Screensaver like any other. When it is its
+the format is installed, and is listed in Settings > Shaders like any other. When it is its
 turn, `scrsave_run` asks `games_saver_engine()` to arm the engine request and starts the **engine's**
 ELF in the screensaver slot; the game folder and the save folder are the screensaver package's own
 (so a cache the engine writes there goes when the package is uninstalled), the engine folder is the

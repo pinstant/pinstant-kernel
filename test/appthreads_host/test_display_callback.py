@@ -9,6 +9,27 @@ source=r'''
 #include <stdint.h>
 #include <string.h>
 #include <stdio.h>
+// (agent D) a game running on under the dashboard (liverun.c) is not part of this test: never one
+#define liverun_is(p) 0
+#define liverun_can(p) 0
+#define liverun_wanted(p) 0
+#define liverun_game() 0
+#define liverun_poll(p) 0
+#define liverun_present(p, pl, n, nowait) 0
+#define liverun_quit(g, ms) 0
+#define liverun_to_front(p) (&(p)->ctx)
+#define liverun_request(p) ((void)(p))
+#define liverun_enter(p) ((void)(p))
+#define liverun_drop(p) ((void)(p))
+#define liverun_pump(p) ((void)(p))
+#define liverun_yield(p) ((void)(p))
+#define liverun_gpu_gate(p) ((void)(p))
+#define liverun_gpu_done(p) ((void)(p))
+#define liverun_wait_flip(p) ((void)(p))
+#define liverun_sleep_until(p, t) ((void)(p))
+#define liverun_front_built() ((void)0)
+#define liverun_front_wait() ((void)0)
+static unsigned vblanks;
 #define APP_PLANES_MAX 4
 #define PIN_E_INVAL -22
 #define PIN_E_AGAIN -11
@@ -17,7 +38,12 @@ source=r'''
 #define PIN_COMMIT_POLL 4u
 #define USE_VDEC 0
 struct pin_plane {int bo_handle;};
-struct prog {struct pin_plane planes[4];uint32_t n_planes;};
+struct prog {struct pin_plane planes[4];uint32_t n_planes;int slot;};
+// (agent D) the hand-over timing log: no hand-over in this test
+#define SLOT_GAME 0
+static uint64_t handover_t0_us,liverun_front_us;
+static uint64_t us_now(void){return 0;}
+static void st_log(const char*f,...){(void)f;}
 struct app_plane_set {int yuv;};
 static struct prog app,*display_owner=&app;
 static int callback,pumped,shown,framed,invalid,covered,sliced;

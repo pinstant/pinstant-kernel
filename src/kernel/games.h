@@ -55,10 +55,26 @@ typedef struct {
     // --- appended (agent F, docs/modal-apps.md) ---
     char presentation[8];      // type app: "" / "full", "modal", "micro"
     int  background;           // microapp with a background tick (bgsched.c)
+    int  background_mb;        // its background instance's memory, "background_memory_mb" (0 = default 32)
     // --- appended (agent A): manifest "suspend": "" / "image", "state", "none" ---
     char suspend[8];
     // --- appended (agent G): manifest "touchpad": "" / "mouse" (default), "app" = the program reads it ---
     char touchpad[8];
+    // --- appended (docs/minidash-tabs.md): a microapp's own mini-dash tab ---
+    // manifest "minidash_tab": { "id", "title", "icon", "compact" }; id "" = none.
+    // Apps with the same id share one tab. "hide_from_apps": off the Apps tab
+    // (only when it has a tab).
+    char mtab_id[24];
+    char mtab_title[24];
+    char mtab_icon[16];
+    int  mtab_compact;         // lays itself out in the tab body (pin_micro_tab); required: no tab without it
+    int  hide_from_apps;
+    int  no_window_glass;      // "window_glass": false: no OS glass under its window (docs/modal-apps.md "Window glass")
+
+    // --- appended (music viz, MUSIC-VIZ-PLAN.md 5): manifest "music_visualiser": true = a screensaver
+    // that draws what is playing (the "When music plays" saver setting picks among these) ---
+    int  duo;                    // native or engine capability, inherited by a game from its selected engine
+    int  music_viz;
 } game_info_t;
 
 // Art keys for games_get_media (manifest "media" keys; "banner" = card).
@@ -78,6 +94,9 @@ game_image_t games_get_media(int i, game_art_t which);
 // retain launch artwork in the registry's lazy display cache.
 game_image_t games_load_launch_art(const char *id,game_art_t which);
 int games_rescan(void);
+uint64_t games_apps_revision(void);
+int games_refresh(void);              // reuse a complete, up-to-date registry
+void games_path_changed(const char *path);  // card writes outside the installer
 // Screensaver entry i (index as games_internal): arm its engine for the next start if it is a
 // data-only package ("requires"). 0 plain program; 1 armed, *run_id / *entry = the engine's;
 // -1 engine missing.

@@ -13,7 +13,7 @@
 #define SETTINGS_TOKENS 1280
 void inputdev_settings_poll(void) {
 #ifndef HOST
-  if (spin_live && (smp_core_id() != 1 || spin_held_by_me(L_NET) ||
+  if (spin_live && (!smp_on_fg_core() || spin_held_by_me(L_NET) ||
                     spin_held_by_me(L_FS) || spin_held_by_me(L_USB)))
     return;
 #endif

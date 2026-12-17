@@ -16,7 +16,7 @@ SECTIONS
     .stack (NOLOAD) : {
         . = ALIGN(16);
         __stack_bottom = .;
-        . = . + 0x100000;    /* 1 MB stack (Quake) */
+        . = . + 0x100000;    /* 1 MB stack */
         __stack_top = .;
     }
     /* DMA-shared memory (mailbox buffer, xHCI rings/contexts): its own 2 MB
@@ -53,5 +53,6 @@ SECTIONS
 __bss_size = (__bss_end - __bss_start)>>3;
 /* Everything up to 0x1200_0000 is the kernel's (PLATFORM_PLAN.md 1a): the
    system drive write queue starts there. The firmware loads id1/pak0.pak at
-   0x1800_0000 (config.txt initramfs; at 0x1000_0000 until 2026-12-06). */
+   0x1800_0000 (config.txt initramfs; at 0x1000_0000 until 2026-12-06); the
+   built-in Quake that read it is retired (OS 7.2), see bgsched.h FW_PAK_ADDR. */
 ASSERT(_end <= 0x12000000, "kernel image + NOLOAD sections overlap the system drive write queue at 288 MB")

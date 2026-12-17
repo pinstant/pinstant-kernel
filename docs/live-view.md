@@ -52,6 +52,32 @@ the base, the still 8 MB in. One game's picture at a time.
 
 `app_suspend_list()` sets `PIN_SUSPEND_F_STILL` (bit 1 of `_reserved[0]`).
 
+## Kept card art (`artcache.c`, OS 7)
+
+A game whose manifest names no card, cover or hero art gets one picture kept
+as its card art, at `/pinstant/art-cache/<id>/screenshot.pst` (the still
+format above):
+
+- **A clean quit** (it returned from `pin_main`, or saved and went after
+  Home > Quit; not a crash, a kill or the watcher's Close): `loader.c` calls
+  `artcache_game_quit()` while the game's planes are still the main planes.
+  `liveview_grab_small()` composes them into the frame buffer and halves them
+  into a malloc'd 960x540 copy (about the cost of a freeze's capture).
+- **A suspend** that reached the card: `suspend.c` hands the still just made
+  (from memory) to `artcache_game_suspended()`, so the picture stays after
+  the snapshot is quit or dropped.
+
+Near-black and near-flat pictures (a fade, a loading screen) are skipped
+(`artcache_plain`). The first good picture is kept; a game that has one is
+not captured again. The zstd pack and the card write are a background job,
+one step at a time: core 0's chore loop (`chore_add("artcache")`), or the
+frame path without one, like `snapdel.c`. One job at a time: a quit while one
+is queued is captured next time. Uninstall removes the folder (`appmgr.c`).
+
+The shell reads it with PLV1 `art_read` (appended to `pin_live_view_api`;
+check `size` first), same contract as `still_read`. The dashboard shows it
+after the manifest's art and before its placeholder.
+
 ## The view set (`hvs.c`)
 
 A second set of planes, shown in a rectangle under or over the front
@@ -88,6 +114,11 @@ cover. Used for a resume from memory and from the card.
 stream), else returns `PIN_E_NOSYS`.
 
 ## Tests
+
+- `test/artcache_host/run.sh` (CC=clang on Windows): kept card art over FatFs
+  on an in-memory card: plain frames refused, the quit writes nothing itself,
+  the file and its pixels, games with art / not on screen / bad ids, the first
+  picture stays, a suspend, uninstall (also of a queued or half-done job).
 
 ```sh
 bash test/still_host/run.sh        # header, sum, downscale

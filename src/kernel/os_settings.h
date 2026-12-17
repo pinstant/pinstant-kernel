@@ -35,6 +35,7 @@ enum { OS_HOME_WINDOWS = 0,         // Windows / Super / GUI, left and right (ke
 
 struct os_settings {
     int perf_level;                 // PERF_LEVEL_*
+    int game_beside;
     int perf_corner;                // PERF_CORNER_*
     int n_home_keys;                // 0..OS_HOME_KEYS_MAX
     struct os_home_key home_keys[OS_HOME_KEYS_MAX];
@@ -43,6 +44,8 @@ struct os_settings {
     int muffle_hz;                  // low-pass cutoff, Hz (default 300)
     int muffle_db;                  // attenuation, dB (default 6)
     int muffle_ramp_ms;             // default ramp (default 300)
+    int media_volume;               // shared media gain, 0..65536
+    int volume;                     // master volume, percent 0..100 (default 100; volume keys, volkeys.c)
 };
 
 // ---- pure part (test/perf_overlay_host) ---------------------------------
@@ -63,6 +66,8 @@ const char *os_settings_corner_name(int corner);    // "top-left" ...
 // defaults for the current developer-mode hint while nothing is stored.
 void os_settings_get(struct os_settings *out);
 int  os_settings_perf_level(void);
+int  os_settings_game_beside(void);
+void os_settings_set_game_beside(int on);
 int  os_settings_perf_corner(void);
 // The user's choice (mini-dash, foreground). Applies at once (the overlay
 // reads it at its next display-list build) and is saved by the next poll.
@@ -79,6 +84,15 @@ int  os_settings_set_home_key(int which, int on);
 // negative argument keeps that value; others are clamped to the limits above.
 int  os_settings_muffle_minidash(void);
 void os_settings_set_muffle(int minidash, int hz, int db, int ramp_ms);
+// Master volume, percent 0..100 (the volume keys set it; volkeys.c applies
+// it to the mixer). Setting it before the file has been read does not
+// replace the file's other settings: they are read, the volume chosen kept.
+int  os_settings_media_volume(void);
+void os_settings_set_media_volume(int gain);
+int  os_settings_volume(void);
+void os_settings_set_volume(int pct);
+// os_settings_store.c only: the file has been looked at (read or missing).
+void os_settings_load_done(void);
 // +1 at every visible change (set, load, hint while nothing is stored).
 uint32_t os_settings_generation(void);
 // 1 once a choice exists (loaded from the file or made by the user).

@@ -91,6 +91,21 @@ __asm__(
     "    b    1b\n");
 void smp_secondary_entry(void);
 
+// Performance overlay: CNTPCT ticks each core spent asleep in WFE with nothing to do
+// (this job loop, and the app-thread scheduler's idle wait on cores 2 and 3).
+static uint64_t idle_ticks[4];
+void smp_idle_add(uint32_t core, uint64_t ticks)
+{
+    if (core < 4) __atomic_store_n(&idle_ticks[core], idle_ticks[core] + ticks, __ATOMIC_RELAXED);   // one writer: that core
+}
+void smp_idle_since(uint64_t t0)
+{
+    uint64_t m, now = read_cntpct();
+    __asm__ volatile("mrs %0, mpidr_el1" : "=r"(m));
+    if (now > t0 && (m & 3)) smp_idle_add((uint32_t)(m & 3), now - t0);
+}
+uint64_t smp_idle_ticks(uint32_t core) { return core < 4 ? __atomic_load_n(&idle_ticks[core], __ATOMIC_RELAXED) : 0; }
+
 void smp_secondary_main(uint32_t id)
 {
     struct cpu *c = &smp_cpu[id];
@@ -98,7 +113,9 @@ void smp_secondary_main(uint32_t id)
     __atomic_store_n(&c->alive, 1, __ATOMIC_RELEASE);
     __asm__ volatile("sev");
     for (;;) {
+        uint64_t t0 = read_cntpct();
         __asm__ volatile("wfe" ::: "memory");
+        smp_idle_add(id, read_cntpct() - t0);
         __atomic_store_n(&c->wakes, c->wakes + 1, __ATOMIC_RELAXED);
         uint64_t j = __atomic_load_n(&c->job, __ATOMIC_ACQUIRE);
         if (j) {
@@ -203,8 +220,12 @@ int smp_init(void)
 #include "gic.h"
 #include "spin.h"
 #include "smpcall.h"
+#include "snapdel.h"
+#include "artcache.h"
 #include "chore.h"
 #include "perf_overlay.h"
+#include "wreq.h"                    // worker requests: core 0 carries them out
+#include "appthreads.h"              // appthreads_watch (the workers chore)
 #if USE_AUDIO
 #include "audio.h"
 #include "hdmi_audio.h"
@@ -305,6 +326,139 @@ static void st_core3(void)
     __atomic_add_fetch(&st_done, 1, __ATOMIC_RELEASE);
 }
 
+// ---- the foreground thread hops between core 1 and core 3 ----------------
+// docs/smp-foreground.md. One thread of control runs the foreground: on
+// core 1 while it runs a game, on core 3 while it runs the system side
+// (dashboard, screensaver, apps). smp_fg_hop moves it. It is the boot
+// hand-over again (the same per-core state follows the thread), done at
+// every change of side: in the order of tens of microseconds.
+//
+// On by default (smp.h); built with USE_FG_CORE3=0, smp_fg_hop does nothing
+// and the foreground stays on core 1.
+#if USE_FG_CORE3
+#include "fg.h"
+#include "clockgov.h"
+static struct ctx hop_thread;               // the thread while it is between cores
+static struct ctx *hop_loop3;               // core 3's worker loop, while the thread runs there
+static volatile uint32_t hop_ready;         // the core that may take the thread (set once its context is saved)
+static struct {
+    uint64_t hcr, cntvoff, fpcr, fpsr, tpidr0, tpidr1;
+    uint64_t cntp_ctl, cntp_cval, cnthp_ctl, cnthp_cval, cntv_ctl, cntv_cval;
+    uint32_t audio_here;                    // the audio refill timer is the foreground's (not core 0's chore)
+} hop;
+static uint64_t hop_count, hop_max_us, hop_refused;
+
+// The source core, after the thread's context is saved: let the other core take it.
+static void hop_left(void)
+{
+    __atomic_store_n(&hop_ready, spin_fg_core, __ATOMIC_RELEASE);
+    __asm__ volatile("sev" ::: "memory");
+}
+
+// The destination core, interrupts masked: everything per-core the thread had.
+static void hop_arrive(uint32_t me)
+{
+    __asm__ volatile("msr hcr_el2, %0; msr cntvoff_el2, %1; isb" :: "r"(hop.hcr), "r"(hop.cntvoff) : "memory");
+    __asm__ volatile("msr fpcr, %0; msr fpsr, %1; msr tpidr_el0, %2; msr tpidr_el1, %3"
+                     :: "r"(hop.fpcr), "r"(hop.fpsr), "r"(hop.tpidr0), "r"(hop.tpidr1) : "memory");
+    // this core's TLB and branch predictor have not seen what the thread mapped or loaded since boot
+    __asm__ volatile("tlbi alle2; dsb nsh; isb" ::: "memory");
+    gic_init_cpu();
+    gic_enable(GIC_PPI_CNTHP, 0xA0);
+    if (hop.audio_here) gic_enable(27, 0xA0);
+    gic_enable(GIC_PPI_CNTP, 0xA0);
+    for (uint32_t n = 1; n < 32; n++) {                  // its peripheral interrupts follow it; core 0's chores stay
+        uint32_t en = *(volatile uint32_t *)(uintptr_t)(0xFF841100UL + 4 * n);
+        for (uint32_t b = 0; en && b < 32; b++)
+            if ((en & (1u << b)) && !chore_irq(32 * n + b)) gic_set_target(32 * n + b, (uint8_t)(1u << me));
+    }
+    // its timers, as they were armed (compare values are absolute; the counter is shared)
+    __asm__ volatile("msr cntp_cval_el0, %0; msr cntp_ctl_el0, %1" :: "r"(hop.cntp_cval), "r"(hop.cntp_ctl & 3) : "memory");
+    __asm__ volatile("msr cnthp_cval_el2, %0; msr cnthp_ctl_el2, %1" :: "r"(hop.cnthp_cval), "r"(hop.cnthp_ctl & 3) : "memory");
+    if (hop.audio_here)
+        __asm__ volatile("msr cntv_cval_el0, %0; msr cntv_ctl_el0, %1" :: "r"(hop.cntv_cval), "r"(hop.cntv_ctl & 3) : "memory");
+    __asm__ volatile("isb" ::: "memory");
+}
+
+// Core 1's job when the thread comes back from core 3.
+static void hop_arrive1(void)
+{
+    hop_arrive(1);
+    ctx_switch(&ho_scratch, &hop_thread);
+    hop_left();                                          // it left again
+}
+
+// Core 3's worker loop calls this every pass (appthreads_platform.c): takes
+// the thread when it has hopped here and runs it until it hops away.
+// Returns 1 if it ran.
+int smp_fg_take(struct ctx *loop)
+{
+    if (__atomic_load_n(&hop_ready, __ATOMIC_ACQUIRE) != 3) return 0;
+    __atomic_store_n(&hop_ready, 0, __ATOMIC_RELEASE);
+    hop_loop3 = loop;
+    hop_arrive(3);
+    ctx_switch(loop, &hop_thread);
+    // the thread left for core 1 (its context is saved): core 1 is in its job loop
+    hop_loop3 = 0;
+    while (smp_run_on(1, hop_arrive1)) __asm__ volatile("yield" ::: "memory");
+    return 1;
+}
+
+int smp_fg_hop(uint32_t to)
+{
+    uint32_t from = smp_core_id();
+    if (!spin_live || from == to || from != spin_fg_core) return 0;
+    if ((to != 1 && to != 3) || !smp_cpu[to].alive) return 0;
+    for (int i = 0; i < SPIN_N; i++)                      // a lock remembers its core: none may travel
+        if (&spin_locks[i] != L_FG && spin_held_by_me(&spin_locks[i])) { hop_refused++; return 0; }
+    if (to == 3 && appthreads_core3_loop()) { hop_refused++; return 0; }   // the loop that will take us
+    uint64_t t0 = read_cntpct(), daif;
+    unsigned depth = fg_wait_begin();
+    __asm__ volatile("mrs %0, daif; msr daifset, #2" : "=r"(daif) :: "memory");
+    __asm__ volatile("mrs %0, hcr_el2; mrs %1, cntvoff_el2" : "=r"(hop.hcr), "=r"(hop.cntvoff));
+    __asm__ volatile("mrs %0, fpcr; mrs %1, fpsr; mrs %2, tpidr_el0; mrs %3, tpidr_el1"
+                     : "=r"(hop.fpcr), "=r"(hop.fpsr), "=r"(hop.tpidr0), "=r"(hop.tpidr1));
+    __asm__ volatile("mrs %0, cntp_ctl_el0; mrs %1, cntp_cval_el0" : "=r"(hop.cntp_ctl), "=r"(hop.cntp_cval));
+    __asm__ volatile("mrs %0, cnthp_ctl_el2; mrs %1, cnthp_cval_el2" : "=r"(hop.cnthp_ctl), "=r"(hop.cnthp_cval));
+    hop.audio_here = !chore_irq(27);
+    if (hop.audio_here) {
+        __asm__ volatile("mrs %0, cntv_ctl_el0; mrs %1, cntv_cval_el0" : "=r"(hop.cntv_ctl), "=r"(hop.cntv_cval));
+        __asm__ volatile("msr cntv_ctl_el0, %0" :: "r"(2ULL) : "memory");
+        gic_disable(27);
+    }
+    __asm__ volatile("msr cntp_ctl_el0, %0; msr cnthp_ctl_el2, %0; isb" :: "r"(2ULL) : "memory");   // masked, off
+    gic_disable(GIC_PPI_CNTHP);                          // this core's bank: it takes no foreground interrupts now
+    gic_disable(GIC_PPI_CNTP);
+    unsigned long e = exc_sp[to];                        // the thread's fault stack goes with it
+    exc_sp[to] = exc_sp[from];
+    exc_sp[from] = e;
+    fg_calls.consumer = to;                              // the call rings' foreground end
+    os_calls.producer = to;
+    spin_fg_core = to;
+    if (from == 1) ctx_switch(&hop_thread, &ho_scratch); // core 1: to its job loop, which publishes us (hop_left)
+    else {
+        struct ctx *loop = hop_loop3;
+        ctx_switch(&hop_thread, loop);                   // core 3: to its worker loop, which hands us to core 1
+    }
+    // ---- from here on: core `to` ----
+    __asm__ volatile("msr daif, %0" :: "r"(daif) : "memory");
+    fg_wait_end(depth);
+    uint64_t us = (read_cntpct() - t0) * 1000000ULL / read_cntfrq();
+    if (us > hop_max_us) hop_max_us = us;
+    hop_count++;
+    return 1;
+}
+int smp_fg_json(char *out, int n)
+{
+    return snprintf(out, (size_t)n, "{\"core\":%u,\"hops\":%llu,\"max_us\":%llu,\"refused\":%llu}", (unsigned)spin_fg_core,
+                    (unsigned long long)hop_count, (unsigned long long)hop_max_us, (unsigned long long)hop_refused);
+}
+#else
+int smp_fg_hop(uint32_t to) { (void)to; return 0; }
+int smp_fg_take(struct ctx *loop) { (void)loop; return 0; }
+int smp_fg_json(char *out, int n) { return snprintf(out, (size_t)n, "{\"core\":1,\"hops\":0}"); }
+#endif
+
 static void core1_take_over(void)
 {
     // per-core state the main thread had on core 0: IRQ routing to EL2, the
@@ -323,7 +477,11 @@ static void core1_take_over(void)
             if ((en & (1u << b)) && !chore_irq(32 * n + b)) { gic_set_target(32 * n + b, 1u << 1); ho_spis++; }
     }
     ctx_switch(&ho_scratch, &ho_main);                   // into smp_handover, now on core 1
+#if USE_FG_CORE3
+    hop_left();                                          // the thread hopped to core 3: back to the job loop
+#else
     for (;;) __asm__ volatile("wfe");
+#endif
 }
 
 static void __attribute__((noreturn)) core0_life(void)
@@ -348,7 +506,13 @@ static void __attribute__((noreturn)) core0_life(void)
     if (SMP_CHORES & CH_NET) chore_add("net", net_kernel_chore);
     if (SMP_CHORES & CH_WIFI) chore_add("wifi", wifi_kernel_frame);
     if (SMP_CHORES & CH_BT) chore_add("bt", bt_kernel_frame);
-    chore_add("perf", perf_overlay_sample);              // idle unless the overlay shows a detail level
+    chore_add("snapdel", snapdel_chore);                 // a quit game's snapshot removed off the frame path
+    chore_add("artcache", artcache_chore);               // a quit game's picture packed and written off the frame path
+    chore_add("storage", storage_chore);                 // sd-stall: an inbox install's card work off the frame path
+    chore_add("perf", perf_overlay_sample);
+    chore_add("clockgov", clockgov_chore);               // the clock governor: 250 ms ticks (docs/performance.md)              // idle unless the overlay shows a detail level
+    chore_add("wreq", wreq_chore);                       // worker requests (wreq.c): one load while none wait
+    chore_add("workers", appthreads_watch);              // a worker that never yields is logged (no preemption)
     chore_loop();
 }
 
@@ -391,6 +555,9 @@ int smp_handover(void)
 }
 #else
 int smp_handover(void) { return 0; }
+int smp_fg_hop(uint32_t to) { (void)to; return 0; }
+int smp_fg_take(struct ctx *loop) { (void)loop; return 0; }
+int smp_fg_json(char *out, int n) { return snprintf(out, (size_t)n, "{\"core\":1,\"hops\":0}"); }
 #endif
 
 int smp_cores_json(char *out, int n)

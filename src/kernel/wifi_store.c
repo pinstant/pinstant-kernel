@@ -316,6 +316,16 @@ static void set_and_save(const char *what, void (*f)(const void *), const void *
     saved(what, read_cntpct(), save());
     clear();
 }
+// The saved country ("" when wifi.json has none): 0 and out set, -1 none.
+int wifi_store_get_country(char out[3])
+{
+    load();
+    int r = country[0] ? 0 : -1;
+    if (!r) memcpy(out, country, 3);
+    clear();
+    return r;
+}
+
 static void put_cc(const void *a) { memcpy(country, a, 3); }
 static void put_en(const void *a) { enabled = *(const int *)a; }
 

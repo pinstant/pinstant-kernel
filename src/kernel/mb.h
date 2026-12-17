@@ -54,5 +54,8 @@ unsigned int mbox_get_temp(void);                   // milli-degrees C
 unsigned int mbox_get_throttled(void);              // get_throttled bits
 #define MBOX_CLK_ARM  3
 #define MBOX_CLK_CORE 4
+#define MBOX_CLK_V3D  5
+unsigned int mbox_get_min_clock(unsigned int id);       // Hz
+unsigned int mbox_get_clock_measured(unsigned int id);  // Hz, measured
 
 #endif

@@ -28,9 +28,13 @@
 #include "../kernel/hvs.h"
 #include "../kernel/usbhid.h"
 #include "../kernel/vinput.h"     // virtual keyboard / pad for /v1/input (agent F)
+#include "../kernel/hidkeys.h"    // consumer-page keys for /v1/input/key (playpause, next, ...)
 #include "../kernel/gamepad.h"
 #include "../kernel/pointer.h"     // POST /v1/pointer (agent F)
 #include "../kernel/sysui.h"
+#include "../kernel/smp.h"
+#include "../kernel/duo.h"                   // Pinstant Duo go/no-go: /v1/debug/duo
+#include "../kernel/fg.h"
 #include "../kernel/scrsave.h"
 #include "../kernel/pin_debug_nav.h"
 #include "../kernel/mb.h"
@@ -50,6 +54,7 @@
 #include "net_guard.h"
 #include "../kernel/chore.h"
 #include "../kernel/fgwork.h"
+#include "../kernel/xfer.h"            // uploads on the transfer card
 
 #include <stddef.h>
 #include <stdio.h>
@@ -132,6 +137,8 @@ struct rconn {
     char fpath[300], ftmp[300];
     int os_deploy;                   // write os.json next to the kernel
     uint32_t os_lost, os_generation;
+    uint32_t xid;                    // the transfer card's id for this upload (0 = none: small, or ended)
+    char xtitle[48];
 };
 
 static struct rconn conns[RC_MAX];
@@ -142,6 +149,7 @@ static struct {
     struct rconn *client;
     uint32_t start, progress, last_pending, lost, generation;
     char reply[256];
+    uint32_t xid;                    // the upload's transfer card, ended here
 } os_flush;
 static int os_boot_unsafe;           // a failed/incomplete upload must never receive a tryboot command
 static int os_upload_busy(void)
@@ -446,6 +454,17 @@ static int tok_check(const char *bearer)
     return ok;
 }
 
+// The pair name of a bearer token (pinctl pair --name, else the PC's host name).
+static void tok_name(const char *bearer, char *out, size_t n)
+{
+    out[0] = 0;
+    uint8_t raw[32], h[32];
+    if (strlen(bearer) != 64 || unhex(bearer, raw, 32)) return;
+    sha256(raw, 32, h);
+    for (int i = 0; i < MAX_TOKENS; i++)
+        if (toks[i].used && !memcmp(h, toks[i].hash, 32)) { snprintf(out, n, "%s", toks[i].name); return; }
+}
+
 static int tok_new(const char *name, char token_hex[65], char id_out[12])
 {
     int slot = -1;
@@ -551,6 +570,7 @@ static void listen_start(void)
 }
 
 static void conn_close(struct rconn *c, int abort_it);
+static void xf_end(struct rconn *c, uint32_t state, const char *detail);
 
 static void listen_stop(void)
 {
@@ -648,6 +668,7 @@ static void conn_close(struct rconn *c, int abort_it)
     if (c->audio_on) { view_audio_close(); c->audio_on = 0; }
     if (c->view_on) { view_close(); c->view_on = 0; }      // agent H
     if (c->f_open) { f_close(&c->f); c->f_open = 0; if (c->ftmp[0]) f_unlink(c->ftmp); c->ftmp[0] = 0; }
+    xf_end(c, PIN_XFER_FAILED, "The PC disconnected");
     rxq_clear(&c->rx);
     if (c->shot_own) { free(c->shot_own); c->shot_own = 0; }
     if (c->pcb) {
@@ -738,6 +759,10 @@ static void os_flush_step(void)
     os_flush.active = 0;
     os_flush.client = 0;
     sysdrive_prefer_writes(0);
+    if (os_flush.xid)
+        xfer_report("", os_flush.xid, PIN_XFER_UPLOAD, error ? PIN_XFER_FAILED : PIN_XFER_DONE, 0, 1, 1, 0,
+                    error ? "The system drive did not take it" : "Saved: the new OS starts at the next restart");
+    os_flush.xid = 0;
     if (error) {
         dbg_log("remote: OS upload flush failed; no success receipt");
         if (c) reply_err(c, 503, error);
@@ -869,12 +894,17 @@ static char program_snapshot[2048] = ",\"program\":{\"front\":null,\"behind\":[]
 static void program_capture(char out[2048])
 {
     char b[2048]={0}; int n=0;
-    static const char *const slot_names[SLOT_COUNT] = { "game", "shell", "saver", "micro", "background", "background" };
+    static const char *const slot_names[SLOT_COUNT] = { "game", "shell", "saver", "micro", "background", "background", "background", "background" };
     static const char *const st_names[6] = { "free", "running", "suspended", "exited", "hung", "parked" };
     const char *fid = 0;
     int fs = loader_front(&fid);
+    // SLOT_SAVER also holds modal apps (a DLNA window): "saver" only while a screensaver runs,
+    // with its package id (a shader saver's front id is its engine)
+    int saving = scrsave_running();
     n += snprintf(b + n, sizeof b - (size_t)n, ",\"program\":{\"front\":");
-    if (fs >= 0) n += snprintf(b + n, sizeof b - (size_t)n, "{\"id\":\"%s\",\"kind\":\"%s\"}", fid, slot_names[fs]);
+    if (fs == SLOT_SAVER && saving)
+        n += snprintf(b + n, sizeof b - (size_t)n, "{\"id\":\"%s\",\"kind\":\"saver\",\"saver\":\"%s\"}", fid, scrsave_running_id());
+    else if (fs >= 0) n += snprintf(b + n, sizeof b - (size_t)n, "{\"id\":\"%s\",\"kind\":\"%s\"}", fid, fs == SLOT_SAVER ? "modal" : slot_names[fs]);
     else n += snprintf(b + n, sizeof b - (size_t)n, "null");
     const char *bid[SLOT_COUNT];
     int bsl[SLOT_COUNT], bst[SLOT_COUNT];
@@ -882,7 +912,7 @@ static void program_capture(char out[2048])
     n += snprintf(b + n, sizeof b - (size_t)n, ",\"behind\":[");
     for (int i = 0; i < nb && n < (int)sizeof b - 160; i++)
         n += snprintf(b + n, sizeof b - (size_t)n, "%s{\"id\":\"%s\",\"kind\":\"%s\",\"state\":\"%s\"}", i ? "," : "",
-                      bid[i], slot_names[bsl[i]], bst[i] >= 0 && bst[i] < 6 ? st_names[bst[i]] : "?");
+                      bid[i], bsl[i] == SLOT_SAVER && !saving ? "modal" : slot_names[bsl[i]], bst[i] >= 0 && bst[i] < 6 ? st_names[bst[i]] : "?");
 
     const char *sus = loader_suspended_id();
     snprintf(b+n,sizeof b-(size_t)n,"],\"suspended\":%s%s%s}",sus?"\"":"",sus?sus:"null",sus?"\"":"");
@@ -898,12 +928,12 @@ static void h_status(struct rconn *c)
     if (u >= 0) clock_format_iso8601(u, iso);
     static char b[4096];
     int n = snprintf(b, sizeof b,
-        "{\"ok\":true,\"kernel\":{\"build\":\"%s %s\",\"abi\":\"%d.%d\",\"features\":[\"net\"%s%s]},"
+        "{\"ok\":true,\"kernel\":{\"build\":\"%s\",\"abi\":\"%d.%d\",\"features\":[\"net\"%s%s]},"
         "\"uptime_ms\":%u,\"utc\":\"%s\",\"fps\":%.1f,\"frame_us_max\":%u,"
         "\"arm_mhz\":%u,\"temp_c\":%.1f,\"throttled\":%u,"
         "\"net\":{\"ip\":\"%s\",\"mac\":\"%02x:%02x:%02x:%02x:%02x:%02x\",\"link_mbps\":%d,\"rx\":%u,\"tx\":%u,\"rx_errors\":%u},"
         "\"remote\":{\"enabled\":%s,\"devmode\":%s,\"devmode_forced\":%s,\"tokens_persisted\":%s,\"sysdrive\":%s}",
-        __DATE__, __TIME__, PIN_ABI_MAJOR, PIN_ABI_MINOR,
+        pi_kernel_build, PIN_ABI_MAJOR, PIN_ABI_MINOR,
         ",\"storage\"",
 #if REMOTE_FORCE_ON
         ",\"remote-forced\"",
@@ -1282,6 +1312,20 @@ static int do_key(int usage, int mods, const char *action, int hold)
     return 0;
 }
 
+// Consumer-page keys (hidkeys.h), as a media keyboard's own consumer
+// interface sends them: a remote-owned device's held set, released by
+// /v1/input/release. A tap presses and lets go at once.
+static uint32_t remote_ck;
+static int consumer_key(const char *k)
+{
+    static const struct { const char *n; int hk; } names[] = {
+        { "playpause", HK_PLAY_PAUSE }, { "nexttrack", HK_NEXT }, { "prevtrack", HK_PREV }, { "stop", HK_STOP },
+        { "mute", HK_MUTE }, { "volumeup", HK_VOL_UP }, { "volumedown", HK_VOL_DOWN },
+    };
+    for (unsigned i = 0; i < sizeof names / sizeof names[0]; i++) if (!strcasecmp(k, names[i].n)) return names[i].hk;
+    return -1;
+}
+
 static void h_key(struct rconn *c, int pad)
 {
     static json_tok_t t[48];
@@ -1306,8 +1350,15 @@ static void h_key(struct rconn *c, int pad)
             else if (json_streq(c->jbody, &t[e], "gui")) mods |= 0x08;
         }
     int usage = key_usage(key);
-    if (usage < 0 && !mods) { reply_err(c, 400, "unknown key"); return; }
     if (strcmp(action, "tap") && strcmp(action, "down") && strcmp(action, "up")) { reply_err(c, 400, "action: tap|down|up"); return; }
+    int ck = usage < 0 ? consumer_key(key) : -1;
+    if (ck >= 0) {
+        if (strcmp(action, "up")) hidkeys_report(&remote_ck, remote_ck | 1u << ck);
+        if (strcmp(action, "down")) hidkeys_report(&remote_ck, remote_ck & ~(1u << ck));
+        reply_ok(c);
+        return;
+    }
+    if (usage < 0 && !mods) { reply_err(c, 400, "unknown key"); return; }
     do_key(usage < 0 ? 0 : usage, mods, action, (int)hold);
     reply_ok(c);
 }
@@ -1367,6 +1418,7 @@ static void h_release(struct rconn *c)
     inq_n = 0;
     pq_n = 0;
     memset(held_rep, 0, sizeof held_rep);
+    if (remote_ck) hidkeys_report(&remote_ck, 0);   // consumer keys let go too
     vinput_remote_release();                     // every remote-owned virtual device lets go and goes away
     reply_ok(c);
 }
@@ -1391,6 +1443,8 @@ static void h_os_confirm(struct rconn *c)
                                     : "{\"ok\":true,\"confirmed\":false}\n");
 }
 
+static int reboot_no_save;
+extern void safestop_request_stop(int how, int flags) __attribute__((weak));
 static void h_reboot(struct rconn *c)
 {
     if (migration_busy()) { reply_err(c, 503, "storage migration is active; reboot is paused"); return; }
@@ -1400,8 +1454,15 @@ static void h_reboot(struct rconn *c)
     int n = c->jlen ? json_parse(c->jbody, c->jlen, t, 16) : 0;
     if (n > 0) { int v = json_obj_get(c->jbody, t, n, 0, "tryboot"); if (v >= 0) json_bool(c->jbody, &t[v], &tb); }
     if (tb && os_boot_unsafe) { reply_err(c, 409, "last OS upload did not finish safely; upload it again before tryboot"); return; }
+    // (agent D) save first, as the mini-dash's Restart does: a game that is open or held in memory
+    // reaches the card before the reset. {"save":false} is the escape for a console that is wedged.
+    int save = 1;
+    if (n > 0) { int v = json_obj_get(c->jbody, t, n, 0, "save"); if (v >= 0) json_bool(c->jbody, &t[v], &save); }
+    reboot_no_save = !save;
     dbg_log(tb ? "remote: tryboot request received" : "remote: reboot request received");
-    reply(c, 200, "application/json", tb ? "{\"ok\":true,\"reboot\":\"tryboot\"}\n" : "{\"ok\":true,\"reboot\":\"normal\"}\n");
+    char rb[96];
+    snprintf(rb, sizeof rb, "{\"ok\":true,\"reboot\":\"%s\",\"save\":%s}\n", tb ? "tryboot" : "normal", save ? "true" : "false");
+    reply(c, 200, "application/json", rb);
     c->after = tb ? A_TRYBOOT : A_REBOOT;
 }
 
@@ -1453,6 +1514,7 @@ static void h_rm(struct rconn *c)
     int e = map_path(p, fp, sizeof fp);
     if (e) { path_err(c, e); return; }
     FRESULT r = f_unlink(fp);
+    if (r == FR_OK) guest_theme_path_changed(fp);
     if (r == FR_OK) reply_ok(c); else reply_err(c, r == FR_NO_FILE || r == FR_NO_PATH ? 404 : 409, "delete failed");
 }
 
@@ -1475,6 +1537,33 @@ static void mkparents(const char *fp)
         if (*s == '/') { *s = 0; f_mkdir(t); *s = '/'; }
 }
 
+// ---- the transfer card (xfer.c): "Receiving kernel8.img from DevKit01" ----
+#define XFER_MIN_UPLOAD (256u * 1024u)       // smaller files come and go too fast to be worth a card
+static void xf_start(struct rconn *c, const char *fp)
+{
+    c->xid = 0;
+    if (c->clen < XFER_MIN_UPLOAD) return;
+    const char *b = strrchr(fp, '/');
+    b = b ? b + 1 : fp;
+    char who[40], app[65] = "", name[48];
+    tok_name(c->auth, who, sizeof who);
+    // a package: its app id now, its display title once the card knows it (xfer.c, the registry)
+    int pkg = xfer_pkg_app(b, app, sizeof app);
+    snprintf(name, sizeof name, "%s", pkg ? app : b);
+    if (who[0]) snprintf(c->xtitle, sizeof c->xtitle, "%.*s%cfrom %.20s", (int)(sizeof c->xtitle - 7 - (strlen(who) < 20 ? strlen(who) : 20)),
+                         name, XFER_SRC_SEP, who);
+    else snprintf(c->xtitle, sizeof c->xtitle, "%s", name);
+    c->xid = xfer_new_id();
+    xfer_report("", c->xid, PIN_XFER_UPLOAD, PIN_XFER_RUNNING, 0, 0, c->clen, c->xtitle, 0);
+    if (pkg) xfer_set_app("", c->xid, app);
+}
+static void xf_end(struct rconn *c, uint32_t state, const char *detail)
+{
+    if (!c->xid) return;
+    xfer_report("", c->xid, PIN_XFER_UPLOAD, state, 0, c->got, c->clen, 0, detail);
+    c->xid = 0;
+}
+
 // Body -> <path>.tmp, then rename over <path> once complete.
 static void put_done(struct rconn *c);
 static int put_begin(struct rconn *c, const char *fp)
@@ -1492,6 +1581,7 @@ static int put_begin(struct rconn *c, const char *fp)
     sha256_init(&c->fsha);
     c->body_kind = B_FILE;
     c->on_body_done = put_done;
+    xf_start(c, fp);
     return 0;
 }
 
@@ -1500,9 +1590,9 @@ static void put_done(struct rconn *c)
     if (c->os_deploy) dbg_log("remote: OS upload body complete; closing and renaming");
     f_close(&c->f);
     c->f_open = 0;
-    if (c->got != c->clen) { f_unlink(c->ftmp); c->ftmp[0] = 0; reply_err(c, 400, "short body"); return; }
+    if (c->got != c->clen) { f_unlink(c->ftmp); c->ftmp[0] = 0; xf_end(c, PIN_XFER_FAILED, "The upload was cut short"); reply_err(c, 400, "short body"); return; }
     f_unlink(c->fpath);
-    if (f_rename(c->ftmp, c->fpath) != FR_OK) { f_unlink(c->ftmp); c->ftmp[0] = 0; reply_err(c, 500, "rename failed"); return; }
+    if (f_rename(c->ftmp, c->fpath) != FR_OK) { f_unlink(c->ftmp); c->ftmp[0] = 0; xf_end(c, PIN_XFER_FAILED, "Could not save the file"); reply_err(c, 500, "rename failed"); return; }
     guest_theme_path_changed(c->fpath);
     c->ftmp[0] = 0;
     uint8_t d[32];
@@ -1534,6 +1624,11 @@ static void put_done(struct rconn *c)
         // (agent E) A kernel is only "ok" once it is on the key, not just in
         // the write queue: pinctl reboots right after this reply.
         dbg_log("remote: OS upload metadata written; asynchronously flushing system drive");
+        if (c->xid) {                              // still on the card until the key has it all
+            xfer_report("", c->xid, PIN_XFER_UPLOAD, PIN_XFER_RUNNING, 0, c->got, c->clen, 0, "Saving to the system drive...");
+            os_flush.xid = c->xid;
+            c->xid = 0;
+        }
         os_flush.active = 1;
         os_flush.client = c;
         os_flush.start = os_flush.progress = now_ms();
@@ -1546,6 +1641,10 @@ static void put_done(struct rconn *c)
         return;                                    // no success reply until the key is durable
     }
     reply(c, 200, "application/json", b);
+    if (c->after == A_INSTALL && c->xid) {          // the install follows on the same card (xfer.c follows storage)
+        xfer_follow_install("", c->xid, 0);        // (the title stays: the app's, once known)
+        c->xid = 0;
+    } else xf_end(c, PIN_XFER_DONE, 0);
     if (c->after == A_INSTALL) {
         c->after = A_NONE;
         if (network_core()) {
@@ -1734,6 +1833,7 @@ static void h_tokens(struct rconn *c)
 }
 
 int bgsched_perf_json(char *out, int n) __attribute__((weak));   // src/kernel/bgsched.c (agent F)
+int liverun_perf_json(char *out, int n) __attribute__((weak));   // src/kernel/liverun.c (agent D)
 int v3d_perf_json(char *out,int n) __attribute__((weak));
 
 int v3d_jobs_json(int part,char *out,int n) __attribute__((weak));
@@ -1768,6 +1868,10 @@ static void h_perf(struct rconn *c)
         o += snprintf(b + o, sizeof b - o, ",\"overlay\":{\"level\":%u,\"paint_us\":%u,\"paint_us_max\":%u,\"paints\":%u}",
                       level, last_us, max_us, paints);
     }
+    if (o > 0 && o < (int)sizeof b - 128) {     // agent D: which core the foreground thread is on, and what its hops cost
+        char fgj[96];
+        if (smp_fg_json(fgj, (int)sizeof fgj) > 0) o += snprintf(b + o, sizeof b - o, ",\"fg\":%s", fgj);
+    }
 #if USE_AUDIO
     if (o > 0 && o < (int)sizeof b - 160) {     // the owner filter: what muffling costs (docs/audio-filter.md)
         struct ax_filter_info fi;
@@ -1790,6 +1894,14 @@ static void h_perf(struct rconn *c)
         int added=bgsched_perf_json(b+o,cap);
         // Nested writers report capacity-1 when they truncate. Do not emit
         // a partial JSON object; keep the base health counters valid.
+        if(added<=0||added>=cap-1)o=base;
+        else o+=added;
+    }
+    if (o > 0 && o < (int)sizeof b - 8 && liverun_perf_json) {   // agent D: a game running under the dashboard
+        int base=o;
+        o += snprintf(b + o, sizeof b - o, ",\"live\":");
+        int cap=(int)sizeof b-o-3;
+        int added=liverun_perf_json(b+o,cap);
         if(added<=0||added>=cap-1)o=base;
         else o+=added;
     }
@@ -2062,6 +2174,20 @@ static void h_udpsink(struct rconn *c)
     reply(c, 200, "application/json", b);
 }
 
+// Read-only pair and contention statistics. The dashboard owns launch.
+static void h_duo(struct rconn *c)
+{
+    char b[768];
+    if (strcmp(c->method, "GET")) { reply_err(c, 405, "GET only"); return; }
+    int o = duo_json(b, 320);
+    char fgj[320];
+    if (o > 0 && fg_json(fgj, (int)sizeof fgj) > 0) {
+        b[o - 1] = 0;                                    // drop the closing brace
+        snprintf(b + o - 1, sizeof b - (size_t)o + 1, ",\"fg\":%s}", fgj);
+    }
+    reply(c, 200, "application/json", b);
+}
+
 static int is(struct rconn *c, const char *m, const char *p) { return !strcmp(c->method, m) && !strcmp(c->path, p); }
 
 // Developer Bluetooth control (paired tokens only): GET lists what the
@@ -2225,6 +2351,116 @@ static void h_audio_filter(struct rconn *c)
 #endif
 }
 
+// ---- frame burst (agent D): what the screen showed over a run of flips ----
+// A screenshot takes longer than the 360 ms of the dashboard's morph, so the
+// morph could never be looked at. This records the composed planes (the
+// front program's, the view set under or over them, the overlays) at
+// successive flips of the front program into memory, at 1/scale size, and
+// hands the frames out afterwards.
+//   POST /v1/debug/burst?frames=N&every=K&scale=S&start=now|front
+//        start=front: from the first flip after the program in front changes
+//   GET  /v1/debug/burst            {"armed","captured","frames","w","h","t_ms":[...]}
+//   GET  /v1/debug/burst?frame=i    that frame, P6
+//   DELETE /v1/debug/burst          frees it
+// Captured on the foreground core at the flip (remote_burst_flip, abi.c).
+#define BURST_MAX 240
+static struct {
+    volatile int armed;                  // 1 waiting for its start, 2 recording
+    int want, every, scale, start_front, front0;
+    volatile int got;
+    unsigned w, h, flips;
+    uint32_t *px;                        // want * w * h
+    uint32_t t_ms[BURST_MAX];
+    uint64_t t0;
+} burst;
+static void burst_one(uint32_t *o, unsigned W, unsigned H, unsigned S)
+{
+    struct hvs_plane pl[16];
+    int np = hvs_planes(pl, 16);
+    memset(o, 0, (size_t)W * H * 4);
+    for (int k = 0; k < np; k++) {
+        const struct hvs_plane *q = &pl[k];
+        if (!shot_plane_ok(q) || !q->dw || !q->dh) continue;
+        inval_range(q->buf, (size_t)(q->sh - 1) * q->pitch + q->sw * 4);
+        uint32_t a = q->alpha12 > 0xFFF ? 0xFFF : q->alpha12;
+        for (unsigned oy = 0; oy < H; oy++) {
+            int sy = (int)(oy * S + S / 2) - q->y;                     // in the plane's rectangle on the screen
+            if (sy < 0 || sy >= (int)q->dh) continue;
+            const uint32_t *src = (const uint32_t *)((const uint8_t *)q->buf + (size_t)((unsigned)sy * q->sh / q->dh) * q->pitch);
+            uint32_t *dst = o + (size_t)oy * W;
+            for (unsigned ox = 0; ox < W; ox++) {
+                int sx = (int)(ox * S + S / 2) - q->x;
+                if (sx < 0 || sx >= (int)q->dw) continue;
+                uint32_t s = src[(unsigned)sx * q->sw / q->dw], d = dst[ox];
+                uint32_t pa = q->argb ? (s >> 24) * a / 0xFFF : a * 255 / 0xFFF, r = 0;
+                if (pa >= 255) { dst[ox] = s & 0xFFFFFF; continue; }
+                for (int sh = 0; sh < 24; sh += 8)
+                    r |= ((((s >> sh) & 0xFF) * pa + ((d >> sh) & 0xFF) * (255 - pa)) / 255) << sh;
+                dst[ox] = r;
+            }
+        }
+    }
+}
+void remote_burst_flip(void)
+{
+    if (!burst.armed || !burst.px) return;
+    if (burst.armed == 1) {
+        if (burst.start_front && loader_front(0) == burst.front0) return;
+        burst.armed = 2; burst.flips = 0; burst.t0 = now_ms();
+    }
+    if (burst.flips++ % (unsigned)burst.every) return;
+    int i = burst.got;
+    if (i >= burst.want) { burst.armed = 0; return; }
+    burst_one(burst.px + (size_t)i * burst.w * burst.h, burst.w, burst.h, (unsigned)burst.scale);
+    burst.t_ms[i] = (uint32_t)(now_ms() - burst.t0);
+    burst.got = i + 1;
+    if (burst.got >= burst.want) burst.armed = 0;
+}
+static void h_burst(struct rconn *c)
+{
+    char v[16];
+    if (!strcmp(c->method, "DELETE")) {
+        burst.armed = 0;
+        uint32_t *p = burst.px; burst.px = 0; burst.got = 0;
+        free(p);
+        reply(c, 200, "application/json", "{\"ok\":true}\n"); return;
+    }
+    if (!strcmp(c->method, "POST")) {
+        if (burst.armed) { reply_err(c, 409, "a burst is being recorded"); return; }
+        int n = qparam(c->query, "frames", v, sizeof v) ? 30 : atoi(v);
+        int ev = qparam(c->query, "every", v, sizeof v) ? 1 : atoi(v);
+        int sc = qparam(c->query, "scale", v, sizeof v) ? 4 : atoi(v);
+        if (n < 1 || n > BURST_MAX || ev < 1 || ev > 60 || (sc != 2 && sc != 3 && sc != 4 && sc != 6 && sc != 8)) { reply_err(c, 400, "frames 1..240, every 1..60, scale 2|3|4|6|8"); return; }
+        unsigned w = 1920, h = 1080;
+        hvs_screen_size(&w, &h);
+        w /= (unsigned)sc; h /= (unsigned)sc;
+        free(burst.px);
+        burst.px = 0; burst.got = 0;
+        uint32_t *p = malloc((size_t)n * w * h * 4);
+        if (!p) { reply_err(c, 503, "no memory for that many frames (fewer, or a larger scale)"); return; }
+        burst.w = w; burst.h = h; burst.want = n; burst.every = ev; burst.scale = sc;
+        burst.start_front = !qparam(c->query, "start", v, sizeof v) && !strcmp(v, "front");
+        burst.front0 = loader_front(0);
+        burst.px = p;
+        burst.armed = 1;
+        reply(c, 200, "application/json", "{\"ok\":true,\"armed\":true}\n"); return;
+    }
+    if (!qparam(c->query, "frame", v, sizeof v)) {
+        int i = atoi(v);
+        if (!burst.px || i < 0 || i >= burst.got) { reply_err(c, 404, "no such frame"); return; }
+        c->shot_own = malloc((size_t)burst.w * burst.h * 4);
+        if (!c->shot_own) { reply_err(c, 503, "capture allocation failed"); return; }
+        memcpy(c->shot_own, burst.px + (size_t)i * burst.w * burst.h, (size_t)burst.w * burst.h * 4);
+        shot_response(c, burst.w, burst.h, burst.w * 4, 1, 0, 0);
+        return;
+    }
+    char b[2600];
+    int k = snprintf(b, sizeof b, "{\"ok\":true,\"armed\":%d,\"captured\":%d,\"frames\":%d,\"w\":%u,\"h\":%u,\"t_ms\":[", burst.armed, burst.got, burst.want, burst.w, burst.h);
+    for (int i = 0; i < burst.got && k < (int)sizeof b - 16; i++) k += snprintf(b + k, sizeof b - (size_t)k, "%s%u", i ? "," : "", burst.t_ms[i]);
+    snprintf(b + k, sizeof b - (size_t)k, "]}\n");
+    reply(c, 200, "application/json", b);
+}
+
 static void dispatch(struct rconn *c)
 {
     if (network_core()) {
@@ -2251,6 +2487,7 @@ static void dispatch(struct rconn *c)
     else if (is(c, "GET", "/v1/logs")) h_logs(c);
     else if (is(c, "GET", "/v1/logs/stream")) h_logs_ws(c);
     else if (is(c, "GET", "/v1/screenshot")) h_shot(c);
+    else if (!strcmp(c->path, "/v1/debug/burst")) h_burst(c);
     else if (is(c, "POST", "/v1/input/key")) h_key(c, 0);
     else if (is(c, "POST", "/v1/input/pad")) h_key(c, 1);
     else if (is(c, "POST", "/v1/input/release")) h_release(c);
@@ -2258,6 +2495,7 @@ static void dispatch(struct rconn *c)
     else if (is(c, "POST", "/v1/input/mouse")) h_mouse(c);
     else if (is(c, "POST", "/v1/reboot")) h_reboot(c);
     else if (!strcmp(c->path, "/v1/debug/udpsink")) h_udpsink(c);
+    else if (!strcmp(c->path, "/v1/debug/duo")) h_duo(c);
     else if (!strcmp(c->path, "/v1/debug/bt")) h_bt(c);
     else if (is(c, "GET", "/v1/tokens")) h_tokens(c);
     else if (!strcmp(c->method, "DELETE") && !strncmp(c->path, "/v1/tokens/", 11)) {
@@ -2335,7 +2573,7 @@ static void fg_execute(struct fgwork *w,void *arg)
     (void)w;
     struct remote_fg_job *j=arg;
     struct rconn *c=j->copy;
-    assert_core(1,"remote foreground request");
+    assert_core(spin_fg_core,"remote foreground request");
     switch(j->kind) {
     case FG_KEY: h_key(c,0); break;
     case FG_PAD: h_key(c,1); break;
@@ -2425,6 +2663,7 @@ static int parse_head(struct rconn *c)
     char *q = strchr(target, '?');
     if (q) { *q++ = 0; snprintf(c->query, sizeof c->query, "%s", q); } else c->query[0] = 0;
     snprintf(c->path, sizeof c->path, "%s", target);
+    if (c->xid) xf_end(c, PIN_XFER_GONE, 0);       // (an upload this connection never finished)
     c->clen = 0; c->got = 0; c->auth[0] = c->ws_key[0] = c->upgrade[0] = c->conn_hdr[0] = 0;
     c->keepalive = 1; c->after = A_NONE;
     for (char *l = e + 2; *l; ) {
@@ -2620,12 +2859,14 @@ static void conn_step(struct rconn *c, uint64_t end)
                 UINT w = 0;
                 sha256_update(&c->fsha, buf, n);
                 if (f_write(&c->f, buf, n, &w) != FR_OK || w != n) {
+                    xf_end(c, PIN_XFER_FAILED, "Could not write it (card full?)");
                     f_close(&c->f); c->f_open = 0; f_unlink(c->ftmp); c->ftmp[0] = 0;
                     c->keepalive = 0; c->body_kind = B_DISCARD; reply_err(c, 500, "write failed (card full?)");
                 }
             }
             c->got += n;
         }
+        if (c->xid) xfer_report("", c->xid, PIN_XFER_UPLOAD, PIN_XFER_RUNNING, 0, c->got, c->clen, 0, 0);
         if (c->got < c->clen) {
             if (c->rx_eof) conn_close(c, 0);
             return;
@@ -2757,6 +2998,11 @@ static void run_action(int a,const char *arg)
             set_reboot_flags(1);
         }
         else dbg_log("remote: reboot");
+        if (!reboot_no_save && safestop_request_stop) {
+            // nobody at the console asked: it never asks, and a game that can't be saved puts the restart off
+            safestop_request_stop(1 /* SAFESTOP_RESTART */, 4 | 8 /* SAFESTOP_F_UNATTENDED | SAFESTOP_F_TIMEOUT: put off a minute at most */);
+            return;
+        }
         pi_reboot();
     }
     if (a == A_LAUNCH) {
@@ -2813,7 +3059,7 @@ void remote_poll(uint64_t end)
 
 void remote_foreground_poll(int idle)
 {
-    if (!(chore_moved & CH_NET) || smp_core_id()!=1) return;
+    if (!(chore_moved & CH_NET) || !smp_on_fg_core()) return;
     // A file busy hook or foreground callback can reenter a pause point.
     // Never drain the SPSC consumer recursively or while holding a leaf lock.
     static int draining;

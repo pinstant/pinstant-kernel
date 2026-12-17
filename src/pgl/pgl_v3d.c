@@ -30,11 +30,11 @@
 #include "v3d_cl.h"
 #include "pgl_shaders.h"
 
-// platform hooks (src/kernel/quake_glue.c)
-void quake_glue_present(const void *buf, int w, int h, int pitch);
+// platform hooks (src/kernel/pgl_plat.c, hvs.c)
+void hvs_present_scaled(const void *buf, unsigned w, unsigned h, unsigned pitch);
 void plat_print(const char *s);
 extern int pgl_clip_vk;
-extern char quake_hud[160];
+char pgl_hud[160];                       // the last frame's GPU stats (one line)
 static int n_tex, n_tex_fail, n_upd, n_nobe;
 extern int pgl_tex_overflow;
 
@@ -731,7 +731,7 @@ void pglb_end_frame(void)
         .qma = talloc_bo.offset, .qms = talloc_bo.size,
         .qts = tsda_bo.offset,
     };
-    snprintf(quake_hud, sizeof quake_hud, "gpu %d.%dms cpu %d.%dms draws %d vb %uK rec %uK tex %d fail %d upd %d nobe %d pool %u/%uM",
+    snprintf(pgl_hud, sizeof pgl_hud, "gpu %d.%dms cpu %d.%dms draws %d vb %uK rec %uK tex %d fail %d upd %d nobe %d pool %u/%uM",
              (int)gpu_ms, (int)(gpu_ms * 10) % 10, (int)cpu_ms, (int)(cpu_ms * 10) % 10,
              frame_draws, vb_used >> 10, rec_used >> 10, n_tex, n_tex_fail + pgl_tex_overflow + n_retire_drop,
              n_upd, n_nobe,
@@ -746,7 +746,7 @@ void pglb_end_frame(void)
     }
     retire_flush();
     if (pgl_present_override) pgl_present_override(f->out.map, W, H, W * 4);
-    else quake_glue_present(f->out.map, W, H, W * 4);
+    else hvs_present_scaled(f->out.map, (unsigned)W, (unsigned)H, (unsigned)W * 4);
     cur = (cur + 1) % NFRAMES;
 }
 

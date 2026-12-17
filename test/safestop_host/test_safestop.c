@@ -86,6 +86,15 @@ int main(void)
     safestop_request(&s, SAFESTOP_RESTART, SAFESTOP_F_UNATTENDED, SS_GAME_FRONT, 0);
     CHECK(safestop_request(&s, SAFESTOP_RESTART, SAFESTOP_F_UNATTENDED, SS_GAME_HELD, 0) == SS_DO_DEFER && s.deferred, "still not possible: waits again");
     CHECK(safestop_deferred_due(&s, SS_GAME_NONE) && safestop_request(&s, SAFESTOP_RESTART, SAFESTOP_F_UNATTENDED | SAFESTOP_F_FORCE, SS_GAME_NONE, 0) == SS_DO_FINISH, "then goes");
+    // a PC's restart (SAFESTOP_F_TIMEOUT) is put off a minute at most, then the game is closed
+    memset(&s, 0, sizeof s);
+    CHECK(safestop_request(&s, SAFESTOP_RESTART, SAFESTOP_F_UNATTENDED | SAFESTOP_F_TIMEOUT, SS_GAME_FRONT, 0) == SS_DO_DEFER, "a PC's restart over a game that can't be saved: put off");
+    CHECK(safestop_deferred_timeout(&s, SAFESTOP_DEFER_MAX_MS - 1) == 0 && s.deferred, "under a minute: still waiting");
+    CHECK(safestop_deferred_timeout(&s, SAFESTOP_DEFER_MAX_MS) == SAFESTOP_RESTART && !s.deferred, "a minute: the restart goes ahead");
+    CHECK(safestop_request(&s, SAFESTOP_RESTART, SAFESTOP_F_TOLD, SS_GAME_FRONT, 0) == SS_DO_CLOSE_GAME, "... closing the game with its quit window");
+    memset(&s, 0, sizeof s);
+    safestop_request(&s, SAFESTOP_RESTART, SAFESTOP_F_UNATTENDED, SS_GAME_FRONT, 0);
+    CHECK(safestop_deferred_timeout(&s, 3600000) == 0 && s.deferred, "a system update's restart never times out: it waits for the game");
     puts(fails ? "safe stop: FAILED" : "safe stop: no game, front game, held game, write failure, card full, no-snapshot game, go back, stop anyway, forced reset, unattended put-off and retry PASS");
     return fails != 0;
 }

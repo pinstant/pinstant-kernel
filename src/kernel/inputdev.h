@@ -45,6 +45,8 @@ _Static_assert(sizeof(struct input_player_state) == 112,
 uint32_t inputdev_connect(const char *key, int kind, int source, int backend,
                           uint16_t vid, uint16_t pid, const char *name,
                           int default_player);
+// A late descriptor only changes the display label, never routing or settings.
+void inputdev_set_name(uint32_t id, const char *name);
 void inputdev_disconnect(uint32_t id);
 int inputdev_enable(uint32_t id, int on);
 int inputdev_list(struct input_device *out, int max, int include_disconnected);
@@ -90,6 +92,8 @@ int inputdev_set_kbd_layout(uint32_t id, int layout);
 int inputdev_text_layout(void);
 // keylayout.c: the character a key types (ASCII; 0 = none), '\b' and '\r' too.
 int keylayout_char(int layout, unsigned usage, unsigned mods);
+// The same, as a Unicode code point: also the keys that type £ ß é ü € ... (the OS keyboard, osk_core.c).
+int keylayout_cp(int layout, unsigned usage, unsigned mods);
 const char *keylayout_name(int layout);
 int inputdev_pad_player(int slot);
 void inputdev_player_colour(int player, uint8_t rgb[3]);

@@ -66,7 +66,48 @@ int engset_value_ok(const struct engset_def *d, const char *v)
     return 0;
 }
 
+// "dynamic_resolution": true or {"default": bool, "min": 25..100 in steps of 5}
+// adds the standard settings "dynres" (toggle) and "dynres_min" (range, %),
+// docs/engine-settings.md. 0 = added or absent, -1 = invalid (err says why).
+static int add_dynres(const char *js, const json_tok_t *t, int n, int root, struct engset *out, char *err, size_t es)
+{
+    int v = json_obj_get(js, t, n, root, "dynamic_resolution");
+    if (v < 0) return 0;
+    int on = 0, b = 0;
+    int64_t mn = 50;
+    if (t[v].type == JSON_BOOL && json_bool(js, &t[v], &b) == 0) { if (!b) return 0; }   // false: not added
+    else if (t[v].type == JSON_OBJ) {
+        int d = json_obj_get(js, t, n, v, "default"), m = json_obj_get(js, t, n, v, "min");
+        if (d >= 0 && json_bool(js, &t[d], &on)) return err_(err, es, "dynamic_resolution: \"default\" is true or false", -1);
+        if (m >= 0 && (json_int(js, &t[m], &mn) || mn < 25 || mn > 100 || mn % 5))
+            return err_(err, es, "dynamic_resolution: \"min\" is 25..100 in steps of 5", -1);
+    } else return err_(err, es, "dynamic_resolution is true or an object", -1);
+    if (engset_find(out, "dynres") >= 0 || engset_find(out, "dynres_min") >= 0)
+        return err_(err, es, "dynamic_resolution: \"dynres\" / \"dynres_min\" are declared as well", -1);
+    if (out->n + 2 > ENGSET_MAX) return err_(err, es, "dynamic_resolution adds two settings: at most 6 others", -1);
+    struct engset_def *d = &out->d[out->n];
+    memset(d, 0, 2 * sizeof *d);
+    snprintf(d[0].id, sizeof d[0].id, "dynres");
+    snprintf(d[0].label, sizeof d[0].label, "Dynamic resolution");
+    d[0].type = ENGSET_TOGGLE;
+    snprintf(d[0].def, sizeof d[0].def, "%s", on ? "true" : "false");
+    snprintf(d[1].id, sizeof d[1].id, "dynres_min");
+    snprintf(d[1].label, sizeof d[1].label, "Lowest resolution (%%)");
+    d[1].type = ENGSET_RANGE;
+    d[1].min = 25; d[1].max = 100; d[1].step = 5;
+    snprintf(d[1].def, sizeof d[1].def, "%ld", (long)mn);
+    snprintf(out->val[out->n], sizeof out->val[0], "%s", d[0].def);
+    snprintf(out->val[out->n + 1], sizeof out->val[0], "%s", d[1].def);
+    out->n += 2;
+    return 0;
+}
+
 int engset_parse_manifest(const char *js, size_t len, struct engset *out, char *err, size_t es)
+{
+    return engset_parse_manifest_ex(js, len, out, err, es, 0);
+}
+
+int engset_parse_manifest_ex(const char *js, size_t len, struct engset *out, char *err, size_t es, int flags)
 {
     memset(out, 0, sizeof *out);
     if (err && es) err[0] = 0;
@@ -79,8 +120,8 @@ int engset_parse_manifest(const char *js, size_t len, struct engset *out, char *
     int root = 0;
     int m = json_obj_get(js, t, n, 0, "manifest");          // a pin.json: the manifest is one level down
     if (m >= 0 && t[m].type == JSON_OBJ) root = m;
-    int sa = json_obj_get(js, t, n, root, "settings");
-    if (sa < 0) { free(t); return 0; }
+    int sa = (flags & ENGSET_GAME) ? -1 : json_obj_get(js, t, n, root, "settings");   // a game: only the standard ones
+    if (sa < 0) goto dynres;
     if (t[sa].type != JSON_ARR) { rc = err_(err, es, "must be an array", -1); goto out; }
     if (t[sa].size > ENGSET_MAX) { rc = err_(err, es, "at most 8 settings", -1); goto out; }
     for (int i = 0; i < t[sa].size; i++) {
@@ -136,6 +177,8 @@ int engset_parse_manifest(const char *js, size_t len, struct engset *out, char *
         snprintf(out->val[i], sizeof out->val[i], "%s", d->def);
         out->n = i + 1;
     }
+dynres:
+    rc = add_dynres(js, t, n, root, out, err, es);
 out:
     free(t);
     if (rc) { out->n = 0; return rc; }
@@ -276,6 +319,7 @@ static void save_now(void)
         written = engset_generation();
 }
 int  engset_load(const char *engine_id, const char *engine_dir) { (void)engine_dir; return engset_load_text(engine_id, 0, 0); }
+int  engset_load_ex(const char *engine_id, const char *engine_dir, int flags) { (void)flags; return engset_load(engine_id, engine_dir); }
 #else
 #include "storage_int.h"
 #include "subsystem_guard.h"
@@ -296,30 +340,54 @@ static void save_now(void)
     if (n > 0 && st_write_atomic(path, js, (size_t)n) == 0) { written = g; st_log("engset: %s saved", live.engine); }
 }
 
-int engset_load(const char *engine_id, const char *engine_dir)
+// The declared settings of <dir>/manifest.json with the stored values.
+static void read_set(struct engset *s, const char *id, const char *dir, int flags)
+{
+    char path[200], err[96];
+    size_t len = 0;
+    snprintf(path, sizeof path, "%s/manifest.json", dir ? dir : "");
+    char *js = dir ? st_read_file(path, 256 * 1024, &len) : 0;
+    if (engset_parse_manifest_ex(js, js ? len : 0, s, err, sizeof err, flags)) st_log("engset: %s: %s (ignored)", id, err);
+    free(js);
+    if (s->n && sysdrive_mounted()) {
+        path_for(path, sizeof path, id);
+        js = st_read_file(path, 4096, &len);
+        if (js) engset_parse_values(js, len, s);
+        free(js);
+    }
+    snprintf(s->engine, sizeof s->engine, "%s", id);
+}
+
+int engset_load_ex(const char *engine_id, const char *engine_dir, int flags)
 {
     if (!engine_id || !engine_id[0]) return -1;
     if (live_loaded && !strcmp(live.engine, engine_id)) return live.n;
     engset_unload();
     struct engset s;
-    char path[200], err[96];
-    size_t len = 0;
-    snprintf(path, sizeof path, "%s/manifest.json", engine_dir ? engine_dir : "");
-    char *js = engine_dir ? st_read_file(path, 256 * 1024, &len) : 0;
-    if (engset_parse_manifest(js, js ? len : 0, &s, err, sizeof err)) st_log("engset: %s: %s (ignored)", engine_id, err);
-    free(js);
-    if (s.n && sysdrive_mounted()) {
-        path_for(path, sizeof path, engine_id);
-        js = st_read_file(path, 4096, &len);
-        if (js) engset_parse_values(js, len, &s);
-        free(js);
-    }
-    snprintf(s.engine, sizeof s.engine, "%s", engine_id);
+    read_set(&s, engine_id, engine_dir, flags);
     live = s;
     live_loaded = 1;
     written = engset_generation();
     if (s.n) st_log("engset: %s has %d settings", engine_id, s.n);
     return s.n;
+}
+int engset_load(const char *engine_id, const char *engine_dir) { return engset_load_ex(engine_id, engine_dir, 0); }
+
+// A screensaver run by an engine reads its engine's settings but cannot open
+// the mini-dash: a read-only copy, read again at each start (`fresh`).
+static struct engset ro;
+static int ro_loaded;
+int engset_get_ro(const char *engine_id, const char *engine_dir, int fresh, const char *id, char *buf, size_t len)
+{
+    if (!engine_id || !engine_id[0]) return PIN_E_NOENT;
+    if (fresh || !ro_loaded || strcmp(ro.engine, engine_id)) {
+        read_set(&ro, engine_id, engine_dir, 0);
+        ro_loaded = 1;
+    }
+    int i = engset_find(&ro, id);
+    if (i < 0) return PIN_E_NOENT;
+    if (buf && len) snprintf(buf, len, "%s", ro.val[i]);
+    return (int)strlen(ro.val[i]);
 }
 #endif
 

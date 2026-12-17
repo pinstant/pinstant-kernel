@@ -40,8 +40,7 @@ static void pick_draw(struct surf *s, const struct engset *es)
 {
     const struct engset_def *d = &es->d[focus];
     int n = d->nopt, cur = engset_choice_index(es, focus);
-    for (int yy = 0; yy < s->h; yy++)
-        for (int xx = 0; xx < s->w; xx++) { uint32_t *p = &s->px[yy * s->stride + xx]; *p = su_mix(*p, SU_VOID, 170); }
+    su_dim(s, SU_VOID, 170);
     int gap = 8, rh = (s->h - 148) / n - gap;
     if (rh > 54) rh = 54;
     if (rh < 32) rh = 32;

@@ -21,15 +21,27 @@ void perf_overlay_sample(void);
 // microseconds since that level began, and repaints since boot.
 void perf_overlay_cost(uint32_t *level, uint32_t *last_us, uint32_t *max_us, uint32_t *paints);
 
+// abi.c (PDR1, pin_dynres_abi.h): the game or screensaver on screen renders at
+// a dynamic resolution, scale_x10 tenths of a percent of its full width, w x h
+// now; 0 = off. A report older than 3 s is not shown.
+void perf_overlay_dynres(uint32_t scale_x10, uint32_t w, uint32_t h, uint32_t min_x10);   // min_x10 0 = not told
+// PDR1 report3: also the GPU's share of the frame budget (gpu_x10, 0 = not told) and flags
+// (PIN_DYNRES_F_CPU_BOUND); perf_overlay_dynres_more reads them back.
+void perf_overlay_dynres2(uint32_t scale_x10, uint32_t w, uint32_t h, uint32_t min_x10, uint32_t gpu_x10, uint32_t flags);
+int  perf_overlay_dynres_get(uint32_t *scale_x10, uint32_t *w, uint32_t *h, uint32_t *min_x10);   // 1 = shown
+void perf_overlay_dynres_more(uint32_t *gpu_x10, uint32_t *flags);
+
 // ---- geometry (pure; test/perf_overlay_host) ---------------------------------
 #define PERF_OV_SLOT      7        // hvs.c overlay slot (OV_FPS)
 #define PERF_MARGIN_X     48       // 2.5 % of 1920: inside the action-safe area, the toasts' inset
 #define PERF_MARGIN_Y     12       // the old badge's: the compact levels (38 px) end above the dashboard's header row at 54
 #define PERF_GAP          12       // kept clear of another OS plane
-#define PERF_MAX_W        420
-#define PERF_MAX_PIXELS   (340 * 436)
+#define PERF_MAX_W        580      // the strip with its clocks text
+#define PERF_MAX_PIXELS   (340 * 588)      // the full level with its clock graph, Governor, Resolution and Dynamic rows
 struct perf_rect { int x, y, w, h; };
 void perf_overlay_size(int level, int *w, int *h);
+// The same with the dynamic resolution row (detail and full levels) when dynres.
+void perf_overlay_size_dyn(int level, int dynres, int *w, int *h);
 // Where a w x h overlay goes on a sw x sh screen: its corner at the safe-area
 // margin, moved clear of the other OS planes in ob[0..n) (down / up past a
 // card, sideways past a full-height panel). 1 = *x,*y set and inside the safe
@@ -61,12 +73,32 @@ struct perf_counters {
     int      sys_busy_pct;         // core 0 chore loop, last second; -1 = not running
     int      workers;              // 1 = worker_us is counted (app-thread cores 2 and 3)
     uint64_t worker_us[2];         // time those cores ran an app worker thread
+    int      cores;                // 1 = idle_us and fg_core are known (secondary cores running)
+    int      fg_core;              // the core the foreground thread runs on (1: a game, 3: the system side)
+    uint64_t idle_us[4];           // time each core slept in WFE with nothing to do (cores 1-3)
 };
 void     perf_src_counters(struct perf_counters *c);
 uint32_t perf_src_temp_mc(void);            // firmware SoC temperature, 0 = no answer
 uint32_t perf_src_throttled(void);          // firmware get_throttled bits
 uint32_t perf_src_clock_hz(int v3d);        // 0 ARM, 1 V3D; 0 = no answer
 int      perf_src_hidden(void);             // 1 while launch artwork owns the screen
+// The clock governor (clockgov.h; docs/performance.md): its live view and its
+// history, two samples a second, oldest first. No firmware call: the governor
+// already made them on core 0.
+struct perf_gov_view {
+    int      have;                 // the governor has ticked
+    int      mode, state;          // PERF_MODE_*, PERF_ST_* (src/lib/perfgov.h)
+    int      arm_lo, arm_hi, v3d_lo, v3d_hi, back_off_c;
+    uint32_t arm_mhz, v3d_mhz;     // measured; 0 = not known
+    int      temp_mc;
+    uint32_t throttled;
+};
+#define PERF_HIST 160
+#define PERF_HIST_GOV 1u           // marks: the governor stepped down
+#define PERF_HIST_FW  2u           //        the firmware throttles / under-voltage
+struct perf_hist { uint16_t arm, v3d, temp_dc; uint8_t marks, _pad; };
+void     perf_src_gov(struct perf_gov_view *v);
+unsigned perf_src_history(struct perf_hist *out, unsigned max);
 
 // What the detail levels show; -1 / 0 mean "no value" (drawn as "--").
 struct perf_sample {
@@ -76,6 +108,8 @@ struct perf_sample {
     uint32_t gpu_jobs_s;
     uint32_t pool_used_kb, pool_size_kb;
     int      sys_pct, main_pct, worker_pct[2];
+    int      fg_core;              // 0 = unknown: the rows fall back to main / worker times
+    int      core_pct[4];          // real busy share of cores 1-3 (100 - idle, minus the vblank wait on the fg core)
     uint32_t temp_mc;              // 0 = none
     int      have_throttled;
     uint32_t throttled;

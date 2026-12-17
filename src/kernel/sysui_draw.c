@@ -1,6 +1,7 @@
 // sysui_draw.c - the mini-dash's drawing kit (sysui_draw.h). GPL-2.0-or-later. Agent G.
 #include <string.h>
 #include "sysui_draw.h"
+#include "mdg.h"
 #include "guest.h"
 #include "../ui/ui_atlas.h"
 #include "../ui/ui_tokens.h"
@@ -63,8 +64,14 @@ void su_pal_from_theme(const struct guest_theme *t)
     su_pal = p;
 }
 
+// A GPU frame: the primitive goes to it, clipped to this surface.
+uint32_t su_gpu_px[1];
+struct mdg_rec *su_gpu_rec;
+static inline struct mdg_rec *gpu(struct surf *s) { struct mdg_rec *r = SU_REC(s); if (r) mdg_clip(r, s->w, s->h); return r; }
+
 void su_fill(struct surf *s, int x, int y, int w, int h, uint32_t c)
 {
+    if (gpu(s)) { mdg_fill(SU_REC(s), x, y, w, h, c, 255); return; }
     int x0 = x < 0 ? 0 : x, x1 = x + w > s->w ? s->w : x + w;
     int y0 = y < 0 ? 0 : y, y1 = y + h > s->h ? s->h : y + h;
     for (int j = y0; j < y1; j++) {
@@ -76,6 +83,7 @@ void su_fill(struct surf *s, int x, int y, int w, int h, uint32_t c)
 static void rrect_any(struct surf *s, int x, int y, int w, int h, int r, uint32_t c0, uint32_t c1, int grad)
 {
     if (w <= 0 || h <= 0) return;
+    if (gpu(s)) { mdg_rrect(SU_REC(s), x, y, w, h, r, c0, c1, grad); return; }
     if (r * 2 > h) r = h / 2;
     if (r * 2 > w) r = w / 2;
     for (int j = 0; j < h; j++) {
@@ -151,14 +159,26 @@ static void icons_take(void)
     ic_state = 1;
 }
 
-int su_icon(struct surf *s, int icon, int x, int y, uint32_t c)
+int su_icon_split(struct surf *s, int icon, int x, int y, int n, uint32_t upper, uint32_t lower)
 {
     if (!ic_state) icons_take();
     if (ic_state < 0 || icon < 0 || icon >= UI_ICON_COUNT) return -1;
     const unsigned char *a = ic_a[icon];
-    for (int j = 0; j < SU_ICON; j++)
-        for (int i = 0; i < SU_ICON; i++) put(s, x + i, y + j, c, a[j * SU_ICON + i]);
+    if (n < 0) n = 0;
+    if (n > SU_ICON || upper == lower) n = SU_ICON;
+    struct mdg_rec *rec = gpu(s);
+    if (rec) {
+        if (n) mdg_mask(rec, x, y, SU_ICON, n, a, SU_ICON, upper, 1);
+        if (n < SU_ICON) mdg_mask(rec, x, y + n, SU_ICON, SU_ICON - n, a + n * SU_ICON, SU_ICON, lower, 1);
+    } else {
+        for (int j = 0; j < SU_ICON; j++)
+            for (int i = 0; i < SU_ICON; i++) put(s, x + i, y + j, j < n ? upper : lower, a[j * SU_ICON + i]);
+    }
     return 0;
+}
+int su_icon(struct surf *s, int icon, int x, int y, uint32_t c)
+{
+    return su_icon_split(s, icon, x, y, SU_ICON, c, c);
 }
 
 void su_focus_ring(struct surf *s, int x, int y, int w, int h, int r, uint32_t gap)
@@ -175,10 +195,13 @@ static const struct sfont_glyph *glyph(const struct sfont *f, unsigned char ch)
     return &f->g[ch - 32];
 }
 
+// UTF-8 "\xC2\xB7" (a middle dot) is drawn as the font's 0xB7, not "?" + dot
+static int utf8_lead(const char *t) { return (unsigned char)t[0] == 0xC2 && (unsigned char)t[1] == 0xB7; }
+
 int su_text_w(const struct sfont *f, const char *t)
 {
     int w = 0;
-    for (; *t; t++) w += glyph(f, (unsigned char)*t)->adv;
+    for (; *t; t++) if (!utf8_lead(t)) w += glyph(f, (unsigned char)*t)->adv;
     return w;
 }
 
@@ -186,6 +209,7 @@ static int draw_glyph(struct surf *s, const struct sfont *f, int x, int y, unsig
 {
     const struct sfont_glyph *g = glyph(f, ch);
     const unsigned char *m = f->px + g->off;
+    if (gpu(s)) { mdg_mask(SU_REC(s), x + g->ox, y + g->oy, g->w, g->h, m, g->w, c, 1); return g->adv; }
     for (int j = 0; j < g->h; j++)
         for (int i = 0; i < g->w; i++)
             if (m[j * g->w + i]) put(s, x + g->ox + i, y + g->oy + j, c, m[j * g->w + i]);
@@ -197,6 +221,7 @@ int su_text(struct surf *s, const struct sfont *f, int x, int y, const char *t, 
     if (xmax > 0 && x + su_text_w(f, t) > xmax) {
         int dots = 3 * glyph(f, '.')->adv;
         for (; *t; t++) {
+            if (utf8_lead(t)) continue;
             int a = glyph(f, (unsigned char)*t)->adv;
             if (x + a + dots > xmax) break;
             x += draw_glyph(s, f, x, y, (unsigned char)*t, c);
@@ -204,7 +229,7 @@ int su_text(struct surf *s, const struct sfont *f, int x, int y, const char *t, 
         for (int i = 0; i < 3; i++) x += draw_glyph(s, f, x, y, '.', c);
         return x;
     }
-    for (; *t; t++) x += draw_glyph(s, f, x, y, (unsigned char)*t, c);
+    for (; *t; t++) if (!utf8_lead(t)) x += draw_glyph(s, f, x, y, (unsigned char)*t, c);
     return x;
 }
 
@@ -242,12 +267,15 @@ void su_signal(struct surf *s, int x, int y, int rssi, uint32_t on, uint32_t off
 void su_lock(struct surf *s, int x, int y, uint32_t c)
 {
     // shackle: a ring's upper half, then the body
+    struct su_cov k;
+    su_cov_begin(&k, s, x, y, 14, 9, c);
     for (int j = 0; j < 9; j++)
         for (int i = 0; i < 14; i++) {
             float dx = i + 0.5f - 7, dy = j + 0.5f - 8;
             float d = sq_root(dx * dx + dy * dy);
-            if (d > 3.2f && d < 5.6f) put(s, x + i, y + j, c, 255);
+            if (d > 3.2f && d < 5.6f) su_cov_put(&k, i, j, 255);
         }
+    su_cov_end(&k);
     su_rrect(s, x, y + 8, 14, 10, 2, c);
 }
 
@@ -270,4 +298,59 @@ void su_spinner(struct surf *s, int cx, int cy, int r, long t, uint32_t c)
         uint32_t col = blend(SU_SLATE, c, (unsigned)(255 - age * 30));
         su_rrect(s, cx + ux[k] * r / 100 - 3, cy + uy[k] * r / 100 - 3, 6, 6, 3, col);
     }
+}
+
+// ---- pixels both ways (sysui_draw.h) -------------------------------------------
+void su_cov_begin(struct su_cov *k, struct surf *s, int x, int y, int w, int h, uint32_t c)
+{
+    *k = (struct su_cov){ s, x, y, w > 0 ? w : 0, h > 0 ? h : 0, c, 0 };
+    if (SU_REC(s) && k->w && k->h) {
+        k->m = mdg_scratch(SU_REC(s), (uint32_t)(k->w * k->h));
+        if (!k->m) k->w = k->h = 0;              // the frame is over its budget: it is redrawn by the CPU
+    }
+}
+void su_cov_end(struct su_cov *k)
+{
+    if (k->m && gpu(k->s)) mdg_mask(SU_REC(k->s), k->x, k->y, k->w, k->h, k->m, k->w, k->c, 0);
+    k->m = 0;
+}
+
+void su_img_begin(struct su_img *k, struct surf *s, int x, int y, int w, int h)
+{
+    *k = (struct su_img){ s, x, y, w > 0 ? w : 0, h > 0 ? h : 0, 0 };
+    if (SU_REC(s) && k->w && k->h) {
+        k->m = mdg_scratch(SU_REC(s), (uint32_t)(k->w * k->h) * 4u);
+        if (!k->m) k->w = k->h = 0;
+    }
+}
+void su_img_put(struct su_img *k, int i, int j, uint32_t argb)
+{
+    if ((unsigned)i >= (unsigned)k->w || (unsigned)j >= (unsigned)k->h) return;
+    if (k->m) { k->m[j * k->w + i] = argb; return; }
+    if (!SU_REC(k->s)) put(k->s, k->x + i, k->y + j, argb & 0xFFFFFF, argb >> 24);
+}
+void su_img_end(struct su_img *k)
+{
+    if (k->m && gpu(k->s))
+        mdg_image(SU_REC(k->s), k->x, k->y, k->w, k->h, k->m, k->w, k->h, k->w, 0, 0, (float)k->w, (float)k->h, 1);
+    k->m = 0;
+}
+
+void su_dim(struct surf *s, uint32_t c, unsigned a255)
+{
+    if (gpu(s)) { mdg_fill(SU_REC(s), 0, 0, s->w, s->h, c, a255); return; }
+    for (int yy = 0; yy < s->h; yy++)
+        for (int xx = 0; xx < s->w; xx++) { uint32_t *p = &s->px[yy * s->stride + xx]; *p = su_mix(*p, c, a255); }
+}
+
+void su_backdrop(struct surf *s, const uint32_t *full, const uint32_t *small, int sw, int sh, int cx, int cw)
+{
+    if (gpu(s)) {
+        if (small && sw > 0 && sh > 0 && cw > 0)
+            mdg_image(SU_REC(s), 0, 0, s->w, s->h, small, sw, sh, sw, (float)cx, 0, (float)(cx + cw), (float)sh, 0);
+        else su_fill(s, 0, 0, s->w, s->h, SU_CARBON);
+        return;
+    }
+    if (full) for (int j = 0; j < s->h; j++) memcpy(s->px + (size_t)j * s->stride, full + (size_t)j * s->w, (size_t)s->w * 4);
+    else su_fill(s, 0, 0, s->w, s->h, SU_CARBON);
 }

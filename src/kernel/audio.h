@@ -130,6 +130,16 @@ int64_t ax_stream_queued(const void *owner, int v);                             
 int     ax_stream_end(const void *owner, int v);
 int     ax_stream_flush(const void *owner, int v);
 int     ax_owner_playing(const void *owner);   // a voice of owner plays (bgsched.c, media session)
+// The OS volume of one program (volume keys, volkeys.c): gain 0..65536 on
+// everything it plays, its voices and the kernel streams it feeds, ramped
+// over ramp_ms. The program is not told. Unity again at ax_owner_gone.
+int     ax_owner_volume(const void *owner, uint32_t gain, uint32_t ramp_ms);   // 0, PIN_E_INVAL, PIN_E_NOMEM
+// Programs with a media session share a mixer gain across all voices,
+// streams and tracks. Attach on publication, detach on end or teardown.
+void ax_media_volume(uint32_t gain);
+void ax_media_owner(const void *owner, int enabled);
+uint32_t ax_owner_volume_get(const void *owner);
+int     ax_owner_streaming(const void *owner);  // a stream with sound to put out, or a looping sound (not one-shots)
 int     ax_stream_mark(const void *owner, int v, uint32_t kind, uint32_t id);   // PIN_MARK_* at what is written so far
 int     ax_stream_play_buffer(const void *owner, const void *data, uint32_t bytes, const struct pin_audio_fmt *f,
                               const struct pin_voice_cfg *c);
